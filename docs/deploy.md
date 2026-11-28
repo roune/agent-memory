@@ -126,6 +126,7 @@ The PyPI package exists from v0.2.0. Until then, and for the unreleased main, in
 - **mise:** `mise use -g pipx:roune-agent-memory`. mise's pipx backend uses uv when uv is installed.
   - With `mise activate`, `PATH` holds a versioned folder, `…/mise/installs/pipx-roune-agent-memory/<version>/bin`. After a `mise upgrade`, run `agent-memory install` again, so the hooks point at the new version.
   - Use `mise activate`, not mise's shims. mise installs through uv, with links in `…/installs/pipx-roune-agent-memory/<version>/bin`, so with `mise activate` on `PATH`, `install` accepts the command. A shim is a link to the mise binary, so `install` refuses it. (Checked against mise's pipx backend and a real wheel. A later release could let `install` accept a shim.)
+- **Keep one install.** Two installs can sit side by side, for example a clone's `./scripts/install` in `~/.local/bin` and Homebrew's in `$(brew --prefix)/bin`. A plain `agent-memory` then runs whichever comes first on `PATH`, and the hooks run whichever one `agent-memory install` last pointed them at. Remove the one you don't use, such as `brew uninstall agent-memory`, then run `agent-memory install` with the one you keep. To try the other in the meantime, call it by its full path, such as `$(brew --prefix)/bin/agent-memory --version`.
 
 `setup` does what `./scripts/setup` does in a clone, with the published image. It checks everything first and writes nothing until every check has passed:
 
