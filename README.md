@@ -34,21 +34,46 @@ flowchart LR
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/) and Docker with Compose. Install the CLI, then let it start the server:
+You need Docker with Compose. Install the CLI one of these ways, then let it start the server.
+
+**Homebrew** (macOS and Linux):
+
+```
+brew install roune/tap/agent-memory
+```
+
+**uv:**
 
 ```
 uv tool install roune-agent-memory
+```
+
+**pipx:**
+
+```
+pipx install roune-agent-memory
+```
+
+**Install script**, if you have neither Homebrew nor uv. It asks before it installs uv, and never runs `setup` or `install` for you. Read it first: it is `scripts/install.sh`, attached to each release.
+
+```
+curl -LsSf https://github.com/roune/agent-memory/releases/latest/download/install.sh | sh
+```
+
+Then start the server:
+
+```
 agent-memory setup
 ```
 
-That is on PyPI from v0.2.0. These work too:
+More ways, and the details, are in [deploy.md](docs/deploy.md#other-ways-to-install-the-cli):
 
-- **Homebrew** (from v0.2.0): `brew install roune/tap/agent-memory`. To install it by its short name, `brew tap roune/tap`, then `brew trust --formula roune/tap/agent-memory`, then `brew install agent-memory`. See [deploy.md](docs/deploy.md#other-ways-to-install-the-cli).
-- **pipx:** `pipx install roune-agent-memory`.
-- **The install script**, if you have neither uv nor Homebrew (from v0.2.0): `curl -LsSf https://github.com/roune/agent-memory/releases/latest/download/install.sh | sh`. It installs uv if you say yes, then this release of the CLI, and prints the next steps. It runs neither `setup` nor `install`. Read the script first, it is short: `scripts/install.sh`, attached to each release. To skip the question about uv, end the command with `| sh -s -- --yes`.
-- **mise:** `mise use -g pipx:roune-agent-memory`. Use `mise activate`, not mise's shims, and run `agent-memory install` again after each `mise upgrade`. See [deploy.md](docs/deploy.md#other-ways-to-install-the-cli).
+- **Homebrew by short name:** `brew tap roune/tap`, then `brew trust --formula roune/tap/agent-memory`, then `brew install agent-memory`.
+- **mise:** `mise use -g pipx:roune-agent-memory`, with `mise activate`, not mise's shims.
 - **Unreleased main:** `uv tool install git+https://github.com/roune/agent-memory`.
-- **Try it without installing:** `uvx --from roune-agent-memory agent-memory setup`. `agent-memory install` refuses a run like that, so install the CLI before you connect hooks.
+- **Try it without installing:** `uvx --from roune-agent-memory agent-memory setup`.
+
+Keep one install. With two on `PATH`, plain `agent-memory` runs whichever comes first.
 
 `setup` writes the release's `compose.yaml` into `~/.local/share/agent-memory/server/` (`--dir` picks another folder), pulls the published image `ghcr.io/roune/agent-memory-server` and Qdrant, starts them, waits for `/v1/health`, and writes `~/.config/agent-memory/server` with `url = http://127.0.0.1:8765` if that file is missing. Auth is off locally, and only loopback can reach the server. After you upgrade the CLI, run `agent-memory setup` again: it keeps your data and moves the server to the new version.
 
@@ -84,7 +109,7 @@ With `--yes` and `--git-repo`, also pass `--install-git-hooks true` or `false`. 
 To build the memory for one repository:
 
 ```
-uv tool install roune-agent-memory                  # put agent-memory on PATH (from v0.2.0; see Install)
+brew install roune/tap/agent-memory                 # put agent-memory on PATH (or uv, pipx: see Install)
 agent-memory setup                                  # start Qdrant and the server
 agent-memory install --git-repo /path/to/repo       # editor hooks, and git hooks for that repo
 agent-memory land /path/to/repo --since 2026-01-01  # file its git history, grouped by PR
