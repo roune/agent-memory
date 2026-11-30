@@ -665,3 +665,35 @@ def snapshot(path):
     finally:
         copy.close()
     return documents, rejections
+
+
+def supersedes_first(results):
+    """results in score order, except that a superseded hit never comes before its newer hit.
+
+    A hit moves only when its superseded_by is a hit that scored lower: then it
+    goes to just after that newer hit. So it only ever moves down, nothing is
+    dropped, no score changes, and the others keep their order. A chain
+    v1 -> v2 -> v3, scored in that order, comes out v3, v2, v1 at v3's place.
+    When the newer hit already comes first, or isn't a hit, the old one keeps
+    its place; its superseded_by says to get the newer one. Because a move
+    always points further down the list, links that loop can't move a hit
+    twice.
+    """
+    position = {hit["document_id"]: index for index, hit in enumerate(results)}
+    older = {}
+    for index, hit in enumerate(results):
+        newer = hit.get("superseded_by")
+        if position.get(newer, -1) > index:
+            older.setdefault(newer, []).append(hit)
+    moved = {hit["document_id"] for hits in older.values() for hit in hits}
+    ordered = []
+
+    def place(hit):
+        ordered.append(hit)
+        for old in older.get(hit["document_id"], ()):
+            place(old)
+
+    for hit in results:
+        if hit["document_id"] not in moved:  # a moved hit is placed after its newer hit
+            place(hit)
+    return ordered

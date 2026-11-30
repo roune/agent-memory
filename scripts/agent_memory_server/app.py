@@ -223,6 +223,22 @@ def create_app(settings, store, embedding, retry_seconds=None):
             return JSONResponse({"error": "no memory with that id"}, status_code=404)
         return JSONResponse(found)
 
+    async def list_repos(request):
+        await caller(request, "read")
+        return JSONResponse({"repos": await run_in_threadpool(store.repo_counts)})
+
+    async def post_search(request):
+        """The MCP search tool over /v1, for a client that isn't an MCP session (agent-memory mcp)."""
+        await caller(request, "read")
+        query, limit, filters = rules.search_from_body(await _body(request))
+        try:
+            answer = await run_in_threadpool(lambda: mcp_tools.search(store, embedding, query, limit=limit, **filters))
+        except mcp_tools.QueryRefused as error:
+            return JSONResponse({"error": str(error)}, status_code=400)
+        except mcp_tools.QueryError as error:
+            return JSONResponse({"error": str(error)}, status_code=503)
+        return JSONResponse(answer)
+
     async def post_memory(request):
         who = await caller(request, "write")
         document = rules.memory_from_body(auth.pin_identity(who, await _body(request)))
@@ -329,6 +345,8 @@ def create_app(settings, store, embedding, retry_seconds=None):
             Route("/v1/memories", list_memories, methods=["GET"]),
             Route("/v1/memories", post_memory, methods=["POST"]),
             Route("/v1/memories/{memory_id:str}", get_memory, methods=["GET"]),
+            Route("/v1/repos", list_repos, methods=["GET"]),
+            Route("/v1/search", post_search, methods=["POST"]),
             Route("/v1/rejections", post_rejections, methods=["POST"]),
             Route("/v1/commits/status", commits_status, methods=["POST"]),
             Route("/v1/admin/import", admin_import, methods=["POST"]),

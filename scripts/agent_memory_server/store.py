@@ -258,6 +258,21 @@ class ServerStore(Store):
         finally:
             connection.close()
 
+    def repo_counts(self):
+        """[{repo, memories, last_occurred_at}] for each repo that has a memory, by repo. Reads only.
+
+        The (repo, occurred_at) index covers this, so it doesn't read the rows."""
+        connection = self._open_existing()
+        if connection is None:
+            return []
+        try:
+            rows = connection.execute(
+                "SELECT repo, count(*), max(occurred_at) FROM memory GROUP BY repo ORDER BY repo"
+            ).fetchall()
+        finally:
+            connection.close()
+        return [{"repo": repo, "memories": count, "last_occurred_at": last} for repo, count, last in rows]
+
     def memories_by_ids(self, ids):
         """{id: row in get_memory's shape} for the ids that exist. Reads only.
 

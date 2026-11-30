@@ -184,6 +184,30 @@ class ClientTest(HomeCase):
             self.assertEqual(headers["user-agent"], "agent-memory-cli")
         self.assertEqual(stub.requests[1]["body"], {"repo": REPO, "shas": [sha(1)]})
 
+    def test_search_and_repos(self):
+        stub = self.stub(token="am_t")
+        for session, repo, text in (("s1", REPO, "deploy with make"), ("s2", OTHER, "deploy by hand"), ("s3", REPO, "tests need docker")):
+            document = {
+                "kind": "learning", "domain": "code", "text": text, "repo": repo, "tool": "git", "session_id": session,
+                "org": "Org", "team": "Team", "occurred_at": f"2026-11-2{session[1]}T10:00:00+00:00",
+            }
+            self.assertEqual(stub.post_memory(document)[0], 201)
+        client = server_client.Client(stub.url, "am_t")
+        found = client.search("deploy", repo=REPO, limit=5, kind=None)
+        self.assertEqual([hit["text"] for hit in found["results"]], ["deploy with make"])
+        self.assertEqual(stub.requests[-1]["body"], {"query": "deploy", "repo": REPO, "limit": 5}, "None filters are left out")
+        # By repo: github.com/example/other sorts before github.com/example/proj.
+        self.assertEqual(
+            client.repos(),
+            [
+                {"repo": OTHER, "memories": 1, "last_occurred_at": "2026-11-22T10:00:00+00:00"},
+                {"repo": REPO, "memories": 2, "last_occurred_at": "2026-11-23T10:00:00+00:00"},
+            ],
+        )
+        with self.assertRaises(server_client.ServerError) as caught:
+            client.search("  ")
+        self.assertEqual(caught.exception.status, 400)
+
     def test_no_token_sends_no_authorization(self):
         stub = self.stub()
         server_client.Client(stub.url).whoami()
@@ -544,6 +568,22 @@ class MigrateIntoTheRealServerTest(HomeCase):
 
     def client_for(self, url, token):
         return server_client.Client(url, token, opener=self.opener)
+
+    def test_search_and_repos_through_the_real_app(self):
+        code, out = migrate(client_for=self.client_for)
+        self.assertEqual(code, 0, out)
+        client = self.client_for("http://127.0.0.1:8765", None)
+        repos = {row["repo"]: row["memories"] for row in client.repos()}
+        self.assertEqual(sum(repos.values()), 86)
+        self.assertIn(REPO, repos)
+        found = client.search("a note", repo=REPO, limit=3)
+        self.assertEqual(set(found), {"query", "filter", "results", "not_yet_searchable"})
+        self.assertEqual(found["filter"], {"repo": REPO})
+        self.assertEqual(len(found["results"]), 3)
+        self.assertTrue(all(hit["repo"] == REPO and "score" in hit for hit in found["results"]))
+        with self.assertRaises(server_client.ServerError) as caught:
+            client.search("x", tool="git")
+        self.assertEqual(caught.exception.status, 400)
 
     def test_migrate_verifies_against_the_real_server(self):
         code, out = migrate(client_for=self.client_for)

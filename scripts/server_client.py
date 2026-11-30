@@ -286,6 +286,24 @@ class Client:
                 return None
             raise
 
+    def search(self, query, limit=None, **filters):
+        """POST /v1/search: {query, filter, results, not_yet_searchable}, best match first."""
+        body = {"query": query, **{key: value for key, value in filters.items() if value is not None}}
+        if limit is not None:
+            body["limit"] = limit
+        answer = self.request("POST", "/v1/search", body)
+        if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+            raise ServerUnreachable(f"{self.url}/v1/search answered without results; is that the agent-memory server?")
+        return answer
+
+    def repos(self):
+        """GET /v1/repos: [{repo, memories, last_occurred_at}], by repo."""
+        answer = self.request("GET", "/v1/repos")
+        repos = answer.get("repos") if isinstance(answer, dict) else None
+        if not isinstance(repos, list):
+            raise ServerUnreachable(f"{self.url}/v1/repos answered without repos; is that the agent-memory server?")
+        return repos
+
     def commits_status(self, repo, shas):
         answer = self.request("POST", "/v1/commits/status", {"repo": repo, "shas": list(shas)})
         commits = answer.get("commits") if isinstance(answer, dict) else None

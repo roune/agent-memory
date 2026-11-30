@@ -36,6 +36,7 @@ if HAVE_STARLETTE:
     from starlette.testclient import TestClient
 
     from agent_memory_server.app import create_app, transport_security
+    from agent_memory_server import mcp_tools
 
 A = "a" * 40
 B = "b" * 40
@@ -88,7 +89,7 @@ class AppCase(unittest.TestCase):
 
 class BrowserRulesTest(AppCase):
     def test_each_rule_on_v1_and_on_mcp(self):
-        for path in ("/v1/memories", "/v1/admin/import", "/mcp"):
+        for path in ("/v1/memories", "/v1/admin/import", "/v1/search", "/mcp"):
             with self.subTest(path=path):
                 plain = self.client.post(path, content=b"{}", headers={"Content-Type": "text/plain"})
                 self.assertEqual(plain.status_code, 415)
@@ -225,6 +226,70 @@ class ReadRouteTest(AppCase):
         self.assertEqual(self.client.put("/v1/memories", json={}).status_code, 405)
 
 
+class SearchAndReposRouteTest(AppCase):
+    """POST /v1/search and GET /v1/repos: the read routes agent-memory mcp calls."""
+
+    def test_search_answers_as_the_mcp_tool_does(self):
+        self.post("/v1/memories", body(session_id="s1", text="the deploy needs a token from vault"))
+        self.post("/v1/memories", body(session_id="s2", text="the deploy needs a token", repo="github.com/example/other"))
+        answer = self.post("/v1/search", {"query": "deploy token", "repo": REPO, "limit": 5})
+        self.assertEqual(answer.status_code, 200, answer.text)
+        found = answer.json()
+        self.assertEqual(set(found), {"query", "filter", "results", "not_yet_searchable"})
+        self.assertEqual((found["query"], found["filter"], found["not_yet_searchable"]), ("deploy token", {"repo": REPO}, 0))
+        self.assertEqual([hit["document_id"] for hit in found["results"]], ["tester-learning-s1"])
+        self.assertIn("score", found["results"][0])
+        self.assertEqual(found["results"][0]["text"], "the deploy needs a token from vault")
+        same = mcp_tools.search(self.store, self.embedding, "deploy token", limit=5, repo=REPO)
+        self.assertEqual(found, json.loads(json.dumps(same)))
+
+    def test_search_puts_the_newer_side_of_a_supersede_first(self):
+        self.post("/v1/memories", body(session_id="old", text="deploy with the old script"))
+        self.post("/v1/memories", body(session_id="new", text="deploy with make", supersedes="tester-learning-old"))
+        hits = self.post("/v1/search", {"query": "deploy with the old script"}).json()["results"]
+        self.assertEqual([hit["document_id"] for hit in hits], ["tester-learning-new", "tester-learning-old"])
+
+    def test_a_caller_mistake_is_a_400(self):
+        for payload, said in (
+            ({"query": "  "}, "query is blank"),
+            ({}, "query is blank"),
+            ({"query": "x" * 2001}, "longer than"),
+            ({"query": "x", "limit": "many"}, "whole number"),
+            ({"query": "x", "tool": "git"}, "unknown field: tool"),
+            ({"query": "x", "transcript_path": "/tmp/t"}, "transcripts never leave"),
+            (["x"], "JSON object"),
+        ):
+            with self.subTest(payload=payload):
+                answer = self.post("/v1/search", payload)
+                self.assertEqual(answer.status_code, 400, answer.text)
+                self.assertIn(said, answer.json()["error"])
+
+    def test_server_trouble_is_a_503(self):
+        self.post("/v1/memories", body())
+        self.fake.down = True
+        down = self.post("/v1/search", {"query": "a note"})
+        self.assertEqual(down.status_code, 503)
+        self.assertIn("get and list still work", down.json()["error"])
+        self.fake.down = False
+        self.fake.collections.clear()
+        missing = self.post("/v1/search", {"query": "a note"})
+        self.assertEqual(missing.status_code, 503)
+        self.assertIn("is not in Qdrant yet", missing.json()["error"])
+
+    def test_repos_counts_each_repo_with_its_latest_occurred_at(self):
+        self.assertEqual(self.client.get("/v1/repos").json(), {"repos": []})
+        self.post("/v1/memories", body(session_id="s1", occurred_at="2026-11-01T09:00:00+00:00"))
+        self.post("/v1/memories", body(session_id="s2", occurred_at="2026-11-20T09:00:00+00:00"))
+        self.post("/v1/memories", body(session_id="s3", repo="github.com/example/api"))
+        self.assertEqual(
+            self.client.get("/v1/repos").json()["repos"],
+            [
+                {"repo": "github.com/example/api", "memories": 1, "last_occurred_at": "2026-11-20T10:00:00+00:00"},
+                {"repo": REPO, "memories": 2, "last_occurred_at": "2026-11-20T09:00:00+00:00"},
+            ],
+        )
+
+
 class ImportRouteTest(AppCase):
     def row(self, text, updated_at):
         return {**body(text=text), "id": "miguel-learning-old", "person": "miguel", "updated_at": updated_at, "commits": []}
@@ -355,6 +420,8 @@ class AuthOnTest(AppCase):
             ("get", "/v1/whoami"),
             ("get", "/v1/memories"),
             ("get", "/v1/memories/x-learning-y"),
+            ("get", "/v1/repos"),
+            ("post", "/v1/search"),
             ("post", "/v1/memories"),
             ("post", "/v1/rejections"),
             ("post", "/v1/commits/status"),
@@ -370,6 +437,12 @@ class AuthOnTest(AppCase):
 
     def test_read_cant_write_and_write_cant_import(self):
         self.assertEqual(self.client.get("/v1/memories", headers=self.as_(self.reader)).status_code, 200)
+        self.assertEqual(self.client.get("/v1/repos", headers=self.as_(self.reader)).status_code, 200)
+        # A search reaches the store once a write has made the collection; the read scope is enough for it.
+        self.client.post("/v1/memories", json=self.anonymous_body(session_id="seed"), headers=self.as_(self.writer))
+        searched = self.client.post("/v1/search", json={"query": "a note"}, headers=self.as_(self.reader))
+        self.assertEqual(searched.status_code, 200, searched.text)
+        self.assertEqual([hit["document_id"] for hit in searched.json()["results"]], ["miguel-learning-seed"])
         denied = self.client.post("/v1/memories", json=self.anonymous_body(), headers=self.as_(self.reader))
         self.assertEqual(denied.status_code, 403)
         self.assertIn("write scope", denied.json()["error"])
@@ -377,7 +450,7 @@ class AuthOnTest(AppCase):
         imported = self.client.post("/v1/admin/import", json={"memories": []}, headers=self.as_(self.writer))
         self.assertEqual(imported.status_code, 403)
         self.assertEqual(self.client.post("/v1/admin/import", json={"memories": []}, headers=self.as_(self.admin)).status_code, 200)
-        self.assertEqual(self.store.count_memories(), 0)
+        self.assertEqual(self.store.count_memories(), 1)
 
     def test_the_token_pins_person_and_records_who_wrote_it(self):
         created = self.client.post("/v1/memories", json=self.anonymous_body(), headers=self.as_(self.writer))

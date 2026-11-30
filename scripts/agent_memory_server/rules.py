@@ -48,6 +48,17 @@ def _object(body, allowed, what="the body"):
     return body
 
 
+# POST /v1/search: the MCP search tool's arguments.
+SEARCH_KEYS = frozenset({"query", "limit", "repo", "domain", "kind", "org", "team", "person"})
+
+
+def search_from_body(body):
+    """POST /v1/search -> (query, limit, filters). mcp_tools.search checks each value."""
+    body = _object(body, SEARCH_KEYS)
+    filters = {key: value for key, value in body.items() if key not in {"query", "limit"}}
+    return body.get("query"), body.get("limit"), filters
+
+
 def memory_from_body(body):
     """POST /v1/memories -> the document build_document makes. With auth off, identity comes from the body."""
     body = _object(body, MEMORY_KEYS)
