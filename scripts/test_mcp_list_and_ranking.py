@@ -23,6 +23,7 @@ from agent_memory_server.mcp_tools import QueryError
 from agent_memory_server.qdrant import Qdrant
 from agent_memory_server.store import ServerStore
 from server_doubles import FakeQdrant, HashEmbedder
+import store_core
 
 import test_server_mcp
 
@@ -182,44 +183,57 @@ class SupersedesFirstTest(unittest.TestCase):
             found["superseded_by"] = superseded_by
         return found
 
+    def test_it_lives_in_store_core_which_needs_no_server_package(self):
+        # agent-memory mcp (C4a) ranks with it on the laptop, where the server extra isn't installed.
+        import subprocess
+
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import store_core; "
+             "store_core.supersedes_first([]); print(sorted(m for m in sys.modules if m.startswith(('agent_memory_server', 'starlette', 'mcp'))))",
+             str(Path(__file__).resolve().parent)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "[]"), done.stderr)
+        self.assertIs(mcp_tools.supersedes_first, store_core.supersedes_first)
+
     def test_a_superseded_hit_moves_to_just_after_its_newer_hit(self):
         results = [self.hit("x", 0.9), self.hit("v1", 0.8, "v2"), self.hit("y", 0.7), self.hit("v2", 0.6)]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["x", "y", "v2", "v1"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["x", "y", "v2", "v1"])
 
     def test_scores_and_hits_are_unchanged(self):
         results = [self.hit("v1", 0.8, "v2"), self.hit("v2", 0.6)]
-        ordered = mcp_tools.supersedes_first(results)
+        ordered = store_core.supersedes_first(results)
         self.assertEqual(sorted(ordered, key=lambda hit: hit["document_id"]), results)
 
     def test_without_its_newer_hit_a_superseded_hit_keeps_its_place(self):
         results = [self.hit("v1", 0.8, "elsewhere"), self.hit("x", 0.7)]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["v1", "x"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["v1", "x"])
 
     def test_a_chain_comes_out_newest_first_at_the_newest_place(self):
         results = [self.hit("v1", 0.9, "v2"), self.hit("x", 0.8), self.hit("v2", 0.7, "v3"), self.hit("v3", 0.6)]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["x", "v3", "v2", "v1"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["x", "v3", "v2", "v1"])
 
     def test_two_old_hits_of_one_newer_keep_their_score_order(self):
         results = [self.hit("a", 0.9, "new"), self.hit("b", 0.8, "new"), self.hit("new", 0.5)]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["new", "a", "b"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["new", "a", "b"])
 
     def test_an_old_hit_below_its_newer_hit_never_moves_up(self):
         # Opus review: v1 used to be pulled up to second place, above x and y.
         results = [self.hit("v2", 0.9), self.hit("x", 0.8), self.hit("y", 0.7), self.hit("v1", 0.6, "v2")]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["v2", "x", "y", "v1"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["v2", "x", "y", "v1"])
         chain = [self.hit("v3", 0.9), self.hit("x", 0.8), self.hit("v2", 0.5, "v3"), self.hit("v1", 0.95, "v2")]
         chain.sort(key=lambda hit: hit["score"], reverse=True)
-        self.assertEqual(ids(mcp_tools.supersedes_first(chain)), ["v3", "x", "v2", "v1"])
+        self.assertEqual(ids(store_core.supersedes_first(chain)), ["v3", "x", "v2", "v1"])
 
     def test_an_old_hit_already_below_its_newer_hit_stays_put(self):
         results = [self.hit("new", 0.9), self.hit("x", 0.8), self.hit("a", 0.7, "new"), self.hit("b", 0.6, "zz")]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["new", "x", "a", "b"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["new", "x", "a", "b"])
 
     def test_links_that_loop_move_a_hit_at_most_once(self):
         results = [self.hit("a", 0.9, "b"), self.hit("x", 0.8), self.hit("b", 0.7, "a"), self.hit("s", 0.6, "s")]
-        self.assertEqual(ids(mcp_tools.supersedes_first(results)), ["x", "b", "a", "s"])
+        self.assertEqual(ids(store_core.supersedes_first(results)), ["x", "b", "a", "s"])
         into = [self.hit("c", 0.9, "a"), self.hit("a", 0.8, "b"), self.hit("b", 0.7, "a")]
-        self.assertEqual(ids(mcp_tools.supersedes_first(into)), ["b", "a", "c"])
+        self.assertEqual(ids(store_core.supersedes_first(into)), ["b", "a", "c"])
 
 
 class SearchSupersedeTest(StoreCase):

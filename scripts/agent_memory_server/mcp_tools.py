@@ -18,7 +18,7 @@ suite tests it. build_server() needs the server extra.
 import logging
 
 from embedder import EmbedderError
-from store_core import StoreError, supersedes_first  # noqa: F401  (search ranks with it; tests import it here)
+from store_core import StoreError, supersedes_first
 
 from agent_memory_server import rules
 from agent_memory_server.qdrant import QdrantError, QdrantUnavailable
@@ -77,7 +77,7 @@ def clamp_limit(limit, bounds):
         raise QueryRefused(f"limit must be a whole number, not {limit!r}")
     try:
         number = int(limit)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise QueryRefused(f"limit must be a whole number, not {limit!r}") from None
     return min(max(number, 1), maximum)
 

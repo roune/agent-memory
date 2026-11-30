@@ -53,8 +53,18 @@ SEARCH_KEYS = frozenset({"query", "limit", "repo", "domain", "kind", "org", "tea
 
 
 def search_from_body(body):
-    """POST /v1/search -> (query, limit, filters). mcp_tools.search checks each value."""
+    """POST /v1/search -> (query, limit, filters), with the types MCP's search tool takes.
+
+    query and each filter are a string or null, and limit a whole number or
+    null, as the tool's schema says; anything else is a 400 here, so a client's
+    bug can't become a search for "['x']". mcp_tools.search checks the values."""
     body = _object(body, SEARCH_KEYS)
+    for key, value in body.items():
+        if key == "limit":
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"limit must be a whole number, not {value!r}")
+        elif value is not None and not isinstance(value, str):
+            raise ValueError(f"{key} must be a string, not {value!r}")
     filters = {key: value for key, value in body.items() if key not in {"query", "limit"}}
     return body.get("query"), body.get("limit"), filters
 

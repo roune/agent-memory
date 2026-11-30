@@ -258,11 +258,27 @@ class SearchAndReposRouteTest(AppCase):
             ({"query": "x", "tool": "git"}, "unknown field: tool"),
             ({"query": "x", "transcript_path": "/tmp/t"}, "transcripts never leave"),
             (["x"], "JSON object"),
+            ({"query": ["a note"]}, "query must be a string"),
+            ({"query": 42}, "query must be a string"),
+            ({"query": "x", "repo": ["github.com/x/y"]}, "repo must be a string"),
+            ({"query": "x", "repo": True}, "repo must be a string"),
+            ({"query": "x", "limit": 5.9}, "limit must be a whole number"),
+            ({"query": "x", "limit": True}, "limit must be a whole number"),
         ):
             with self.subTest(payload=payload):
                 answer = self.post("/v1/search", payload)
                 self.assertEqual(answer.status_code, 400, answer.text)
                 self.assertIn(said, answer.json()["error"])
+
+    def test_a_limit_too_big_for_a_whole_number_is_a_400_not_a_500(self):
+        for raw in (b'{"query": "a note", "limit": 1e400}', b'{"query": "a note", "limit": Infinity}'):
+            with self.subTest(raw=raw):
+                answer = self.client.post("/v1/search", content=raw, headers={"Content-Type": "application/json"})
+                self.assertEqual(answer.status_code, 400, answer.text)
+                self.assertIn("limit must be a whole number", answer.json()["error"])
+        # MCP's own check: an infinite limit is refused, not an OverflowError.
+        with self.assertRaisesRegex(mcp_tools.QueryRefused, "whole number"):
+            mcp_tools.clamp_limit(float("inf"), (10, 50))
 
     def test_server_trouble_is_a_503(self):
         self.post("/v1/memories", body())
@@ -443,6 +459,14 @@ class AuthOnTest(AppCase):
         searched = self.client.post("/v1/search", json={"query": "a note"}, headers=self.as_(self.reader))
         self.assertEqual(searched.status_code, 200, searched.text)
         self.assertEqual([hit["document_id"] for hit in searched.json()["results"]], ["miguel-learning-seed"])
+        # Scopes don't imply each other: a write-only token can't read through the new routes.
+        _, write_only = self.store.create_token("bot", "Acme", "Platform", ("write",))
+        for denied in (
+            self.client.get("/v1/repos", headers=self.as_(write_only)),
+            self.client.post("/v1/search", json={"query": "a note"}, headers=self.as_(write_only)),
+        ):
+            self.assertEqual(denied.status_code, 403)
+            self.assertIn("read scope", denied.json()["error"])
         denied = self.client.post("/v1/memories", json=self.anonymous_body(), headers=self.as_(self.reader))
         self.assertEqual(denied.status_code, 403)
         self.assertIn("write scope", denied.json()["error"])
