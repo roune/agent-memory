@@ -3978,7 +3978,8 @@ def build_parser():
             "and point the CLI at http://127.0.0.1:8765 if no server is configured. The folder holds compose.yaml, "
             ".env and data/. Every check runs before anything is written, and a refusal changes nothing. Run it again "
             "after you upgrade the CLI: it rewrites compose.yaml for the new version, keeps .env and data/, pulls and "
-            "restarts. In a clone, use ./scripts/setup instead."
+            "restarts. --name and --port run another server beside it, with its own folder, data and port. In a clone, "
+            "use ./scripts/setup instead."
         ),
     )
     setup_parser.add_argument(
@@ -3994,6 +3995,18 @@ def build_parser():
         "--no-input", action="store_true", help="never ask; only print the editor commands"
     )
     setup_parser.add_argument("--print-dir", action="store_true", help="print the server's folder and exit")
+    setup_parser.add_argument(
+        "--name",
+        default="",
+        help="run another server beside the default one, in server-<name>/ as the compose project "
+        "agent-memory-server-<name>; a rerun needs only --name",
+    )
+    setup_parser.add_argument(
+        "--port", type=int, default=None, help="with --name: the port it publishes on 127.0.0.1 (required the first time)"
+    )
+    setup_parser.add_argument(
+        "--list", dest="list_instances", action="store_true", help="list the servers setup runs, and exit"
+    )
     setup_parser.set_defaults(func=setup_cmd)
 
     migrate_parser = sub.add_parser("migrate", help="copy the local memories.sqlite to the connected server")

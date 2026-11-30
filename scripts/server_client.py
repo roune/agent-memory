@@ -312,36 +312,84 @@ def _version_tuple(value):
         return None
 
 
-def _is_local_server(url):
-    """True for http(s)://127.0.0.1:8765 or localhost:8765, the server agent-memory setup runs."""
+DEFAULT_PORT = 8765
+
+
+def setup_record():
+    """~/.config/agent-memory/setup as {key: value}, which agent-memory setup writes.
+
+    `dir` is the default server's folder when --dir chose it; `dir.<name>` and
+    `port.<name>` are a named server's. Only a whole line starting with # is a
+    comment, because a folder's name may hold a #. The last key wins.
+    """
+    try:
+        lines = (config_dir() / "setup").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    found = {}
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and not line.lstrip().startswith("#") and key.strip():
+            found[key.strip()] = value.strip()
+    return found
+
+
+def recorded_ports(record=None):
+    """{name: port} for each named server agent-memory setup recorded."""
+    record = setup_record() if record is None else record
+    ports = {}
+    for key, value in record.items():
+        if key.startswith("port.") and value.isdigit():
+            ports[key[len("port.") :]] = int(value)
+    return ports
+
+
+def local_instance(url):
+    """The setup server url names: "" for the default one on 8765, a name for a
+    named one on its recorded port, None for any other url (a team or remote server)."""
     parts = urlsplit(url or "")
     try:
-        return parts.hostname in {"127.0.0.1", "localhost"} and parts.port == 8765
+        if parts.hostname not in {"127.0.0.1", "localhost"} or parts.port is None:
+            return None
+        port = parts.port
     except ValueError:
-        return False
+        return None
+    if port == DEFAULT_PORT:
+        return ""
+    for name, recorded in recorded_ports().items():
+        if recorded == port:
+            return name
+    return None
+
+
+def _is_local_server(url):
+    """True for a server agent-memory setup runs: 127.0.0.1 or localhost on 8765, or on a named server's port."""
+    return local_instance(url) is not None
 
 
 def version_line(health, cli, url=None):
     """One line when the server's /v1/health version differs from the CLI's, else "".
 
     A health answer with no version comes from a server older than 0.2.0. The
-    advice to run `agent-memory setup` fits only the local server: a newer
+    advice to run `agent-memory setup` fits only a server setup runs: a newer
     server needs a newer CLI, and another URL is a team or remote server that
-    setup doesn't manage. url is that server's URL; None means the local one.
+    setup doesn't manage. url is that server's URL; None means the default local one.
     """
     if not isinstance(health, dict):
         return ""
     seen = health.get("version")
     if seen == cli:
         return ""
-    local = url is None or _is_local_server(url)
+    name = "" if url is None else local_instance(url)
     shown = seen or "a version older than 0.2.0"
-    if not local:
+    if name is None:
         return f"the server at {url} runs {shown} and this CLI is {cli}"
     old, new = _version_tuple(seen), _version_tuple(cli)
+    which = f"the server {name}" if name else "the server"
     if old is not None and new is not None and old > new:
-        return f"the server runs {seen} and this CLI is {cli}: upgrade this CLI"
-    return f"the server runs {shown} and this CLI is {cli}: run `agent-memory setup` to upgrade the server"
+        return f"{which} runs {seen} and this CLI is {cli}: upgrade this CLI"
+    command = f"agent-memory setup --name {name}" if name else "agent-memory setup"
+    return f"{which} runs {shown} and this CLI is {cli}: run `{command}` to upgrade the server"
 
 
 def explain(error):

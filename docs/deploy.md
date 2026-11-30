@@ -146,6 +146,25 @@ Then it writes, pulls and starts:
 
 `data/server/memories.sqlite` in that folder is the store. Back it up. `setup` never runs `docker compose down -v` and never deletes `data/`. It is safe to run again, and running it again is the upgrade step.
 
+### Several servers on one machine
+
+`setup` runs more than one server: the default one on 8765, and named ones beside it. A named server is for memories that must stay apart, such as another client's. Each one has its own folder, compose project, `data/`, Qdrant and port:
+
+```
+agent-memory setup --name globex --port 8766
+agent-memory setup --list
+```
+
+- **Name and port.** A name is lower-case letters, digits and `-`, at most 32 characters; `default` is the server without `--name`. `--port` is required the first time, and can't be 8765 or another server's port. `--port` without `--name` is refused: the default server keeps 8765.
+- **Where it lives.** The folder is `${XDG_DATA_HOME:-~/.local/share}/agent-memory/server-<name>/`, or the one `--dir` names. The compose project is `agent-memory-server-<name>`. `~/.config/agent-memory/setup` records its folder and port, so a rerun needs only `--name`: `agent-memory setup --name globex`.
+- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there.
+- **The port reaches compose two ways.** It is written as `AGENT_MEMORY_PORT` in the folder's `.env`, so a `docker compose` command you run by hand there publishes the same port. Setup also passes it to every `docker compose` call, so an `AGENT_MEMORY_PORT` exported in your shell can't move a server. The default server always gets 8765.
+- **The CLI's config is left alone.** Setup prints the `connect` commands that send a repo's memories to the named server, in per-repo mode, as in [Point the CLI at both](#a-second-stack-by-hand). It doesn't offer to add MCP to your editors for it.
+- **`setup --list`** prints each server: its name, URL, whether its project runs, and its folder.
+- **`--print-dir --name <name>`** prints a named server's folder.
+- **Upgrades:** after you upgrade the CLI, run `agent-memory setup` and `agent-memory setup --name <name>` once for each server.
+- **Logs and stop:** the closing lines give that server's commands, such as `docker compose -p agent-memory-server-globex -f <folder>/compose.yaml logs`.
+
 The commands for logs and for stopping are printed at the end. They look like this, with your folder:
 
 ```
@@ -193,7 +212,7 @@ To upgrade by hand, download `compose.yaml` from the new tag, then run `docker c
 
 ### A second stack by hand
 
-One machine can run more than one stack, for example one for each client whose memories must stay apart. Each stack is its own folder, with its own compose project, `data/` and port:
+`agent-memory setup --name` (see [Several servers on one machine](#several-servers-on-one-machine)) does this for you. By hand, each stack is its own folder, with its own compose project, `data/` and port:
 
 ```
 mkdir ~/globex-memory && cd ~/globex-memory
@@ -206,10 +225,10 @@ curl -s http://127.0.0.1:8766/v1/health
 ```
 
 - **`AGENT_MEMORY_PORT` comes after v0.2.0.** v0.2.0's `compose.yaml` always publishes 8765. Until the next release, take the file from `main`, as above. It runs the same published image.
-- **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container. Put it in `.env`, not in your shell: compose prefers a variable from the shell, which would move every stack you start from that shell, `setup`'s included.
+- **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container. Put it in `.env`, not in your shell: compose prefers a variable from the shell, which would move every stack you start from that shell, the clone's `scripts/setup` included. `agent-memory setup` passes each server's port itself.
 - **The allowed hosts follow the port.** Here they are `127.0.0.1:8766` and `localhost:8766`, plus `127.0.0.1:8765`, which the image's health check sends from inside the container. If you set `AGENT_MEMORY_ALLOWED_HOSTS` yourself, keep `127.0.0.1:8765` in it.
-- **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server`, which is `setup`'s project.
-- **`agent-memory setup` and the clone's `scripts/setup` manage one stack, on 8765.** Don't set `AGENT_MEMORY_PORT` in their folder.
+- **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server` or `agent-memory-server-<name>`, which are `setup`'s projects.
+- **The clone's `scripts/setup` manages one stack, on 8765.** Don't set `AGENT_MEMORY_PORT` in the clone's `.env`. `agent-memory setup` passes the port itself, so a line in its folders is overridden.
 - **Point the CLI at both with per-repo mode.** Repos you list go to the second server, and every other repo to the first:
 
   ```
@@ -233,8 +252,8 @@ curl -s http://127.0.0.1:8766/v1/health
 | `install.sh` (from v0.2.0) | run the install command again, which installs the latest release. `uv tool upgrade` doesn't work here: the script pins the version with `==`, and upgrade stays inside the pin | `agent-memory setup` |
 | a clone | `git pull` | `./scripts/setup` |
 
-- **`setup` is the upgrade for the server.** It rewrites `compose.yaml` for the new version, keeps `.env` and `data/`, pulls the new image and restarts. The server moves to the new image only then.
-- **The CLI tells you when they differ.** `/v1/health` reports the server's `version`. `agent-memory setup` and `agent-memory review` compare it with the CLI's own, and print one line when they differ: `the server runs 0.2.0 and this CLI is 0.3.0: run agent-memory setup to upgrade the server`. A server whose `/v1/health` has no version is older than 0.2.0, and the line says so. `capture`, `git-hook` and `sync --quiet` never ask, so the hooks stay fast and silent. `review` asks with a short timeout and says nothing when the server doesn't answer.
+- **`setup` is the upgrade for the server.** It rewrites `compose.yaml` for the new version, keeps `.env` and `data/`, pulls the new image and restarts. The server moves to the new image only then. Run `agent-memory setup --name <name>` too, once for each named server; `agent-memory setup --list` names them.
+- **The CLI tells you when they differ.** `/v1/health` reports the server's `version`. `agent-memory setup` and `agent-memory review` compare it with the CLI's own, and print one line when they differ: `the server runs 0.2.0 and this CLI is 0.3.0: run agent-memory setup to upgrade the server`. A server whose `/v1/health` has no version is older than 0.2.0, and the line says so. A named server's line names it and its command: `the server globex runs 0.2.0 and this CLI is 0.3.0: run agent-memory setup --name globex to upgrade the server`. `capture`, `git-hook` and `sync --quiet` never ask, so the hooks stay fast and silent. `review` asks with a short timeout and says nothing when the server doesn't answer.
 - **A server you started another way** (the manual steps, a team host) is upgraded the way you started it.
 - **The hooks keep working.** They run the command as it was called, which Homebrew's `$(brew --prefix)/bin` and uv's and pipx's bin links keep across an upgrade; mise is the exception (see [mise](#other-ways-to-install-the-cli)). See [Git hooks in a folder Cursor manages](#git-hooks-in-a-folder-cursor-manages).
 
