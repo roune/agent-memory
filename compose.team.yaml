@@ -45,7 +45,8 @@ services:
     ports:
       # Loopback, for a reverse proxy on this host. Set AGENT_MEMORY_BIND to
       # publish on another address, and only behind TLS: tokens are sent on
-      # every request.
-      - "${AGENT_MEMORY_BIND:-127.0.0.1}:8765:8765"
+      # every request. AGENT_MEMORY_PORT moves the port on this host; the
+      # server still listens on 8765 inside the container.
+      - "${AGENT_MEMORY_BIND:-127.0.0.1}:${AGENT_MEMORY_PORT:-8765}:8765"
     volumes:
       - ./data/server:/data

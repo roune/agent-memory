@@ -7,6 +7,9 @@
 # off. Qdrant has no ports: the server reaches it as http://qdrant:6333 on the
 # compose network, and nothing on the laptop talks to it. A server other
 # machines reach is compose.team.yaml, with auth on.
+#
+# A second stack on this machine is another folder with its own compose
+# project and AGENT_MEMORY_PORT in its .env (docs/deploy.md).
 
 services:
   qdrant:
@@ -39,14 +42,17 @@ services:
       AGENT_MEMORY_AUTH: "off"
       AGENT_MEMORY_QDRANT_URL: http://qdrant:6333
       # Set these in .env. Switching the embedder also needs a reindex
-      # (docs/server.md, "Commands"). If you publish another port, add it to
-      # the allowed hosts and keep 127.0.0.1:8765, which the health check uses.
+      # (docs/server.md, "Commands"). The allowed hosts follow
+      # AGENT_MEMORY_PORT. If you set them yourself, keep 127.0.0.1:8765: the
+      # image's health check sends it from inside the container.
       AGENT_MEMORY_EMBEDDER: ${AGENT_MEMORY_EMBEDDER:-fastembed}
       AGENT_MEMORY_EMBED_MODEL: ${AGENT_MEMORY_EMBED_MODEL:-BAAI/bge-small-en-v1.5}
-      AGENT_MEMORY_ALLOWED_HOSTS: ${AGENT_MEMORY_ALLOWED_HOSTS:-127.0.0.1:8765,localhost:8765}
+      AGENT_MEMORY_ALLOWED_HOSTS: ${AGENT_MEMORY_ALLOWED_HOSTS:-127.0.0.1:8765,127.0.0.1:${AGENT_MEMORY_PORT:-8765},localhost:${AGENT_MEMORY_PORT:-8765}}
       AGENT_MEMORY_ALLOWED_ORIGINS: ${AGENT_MEMORY_ALLOWED_ORIGINS:-}
       AGENT_MEMORY_QDRANT_API_KEY: ${AGENT_MEMORY_QDRANT_API_KEY:-}
     ports:
-      - "127.0.0.1:8765:8765"
+      # AGENT_MEMORY_PORT, from .env, moves the port on this machine. The
+      # server still listens on 8765 inside the container.
+      - "127.0.0.1:${AGENT_MEMORY_PORT:-8765}:8765"
     volumes:
       - ./data/server:/data

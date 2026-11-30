@@ -187,9 +187,39 @@ agent-memory install
 - **Create `data/server` first, and write `.env`.** On Linux, Docker creates a missing bind folder owned by root, and the server runs as the ids in `.env` (1000:1000 without them), so it couldn't write `memories.sqlite`. `scripts/setup` does both in a clone.
 - **`data/` next to `compose.yaml` is the store.** Back up `data/server/memories.sqlite`.
 - **`connect` writes `~/.config/agent-memory/server`.** `scripts/setup` writes it in a clone.
-- **Don't run it beside `setup`'s server.** Both publish port 8765. The folder is called `my-agent-memory`, not `agent-memory-server`, because compose names its project after the folder, and `agent-memory-server` is the project name `setup` uses. `setup` refuses to start when it sees that project running from another folder, and says which one. Pass `--dir` with this folder to let `setup` manage it.
+- **Don't run it beside `setup`'s server on the same port.** Both publish port 8765 unless you set `AGENT_MEMORY_PORT` (see [A second stack by hand](#a-second-stack-by-hand)). The folder is called `my-agent-memory`, not `agent-memory-server`, because compose names its project after the folder, and `agent-memory-server` is the project name `setup` uses. `setup` refuses to start when it sees that project running from another folder, and says which one. Pass `--dir` with this folder to let `setup` manage it.
 
 To upgrade by hand, download `compose.yaml` from the new tag, then run `docker compose pull` and `docker compose up -d`. Then upgrade the CLI as the table below says.
+
+### A second stack by hand
+
+One machine can run more than one stack, for example one for each client whose memories must stay apart. Each stack is its own folder, with its own compose project, `data/` and port:
+
+```
+mkdir ~/globex-memory && cd ~/globex-memory
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/main/compose.yaml
+mkdir -p data/server data/qdrant
+printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\nAGENT_MEMORY_PORT=8766\n' "$(id -u)" "$(id -g)" > .env
+docker compose -p globex-memory pull
+docker compose -p globex-memory up -d
+curl -s http://127.0.0.1:8766/v1/health
+```
+
+- **`AGENT_MEMORY_PORT` comes after v0.2.0.** v0.2.0's `compose.yaml` always publishes 8765. Until the next release, take the file from `main`, as above. It runs the same published image.
+- **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container.
+- **The allowed hosts follow the port.** Here they are `127.0.0.1:8766` and `localhost:8766`, plus `127.0.0.1:8765`, which the image's health check sends from inside the container. If you set `AGENT_MEMORY_ALLOWED_HOSTS` yourself, keep `127.0.0.1:8765` in it.
+- **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server`, which is `setup`'s project.
+- **`agent-memory setup` and the clone's `scripts/setup` manage one stack, on 8765.** Don't set `AGENT_MEMORY_PORT` in their folder.
+- **Point the CLI at both with per-repo mode.** Repos you list go to the second server, and every other repo to the first:
+
+  ```
+  agent-memory connect --url http://127.0.0.1:8765 --mode per-repo
+  agent-memory connect --url http://127.0.0.1:8766 --repo github.com/globex/app
+  agent-memory connect --editor claude-code,cursor,codex
+  ```
+
+  `connect --editor` registers each server in the editors, as `agent-memory` and `agent-memory-127-0-0-1`.
+- **Each stack is upgraded on its own:** a new `compose.yaml` in its folder, then `docker compose -p <project> pull` and `up -d`.
 
 ## Upgrades
 
@@ -226,7 +256,7 @@ docker compose -p agent-memory-server up -d --no-build
 
 `compose.yaml` sets `AGENT_MEMORY_AUTH=off`. Two things make that safe on a laptop:
 
-- It publishes the port as `127.0.0.1:8765:8765`, so no other machine can connect.
+- It publishes the port on `127.0.0.1` only (`127.0.0.1:8765:8765`, or another host port with `AGENT_MEMORY_PORT`), so no other machine can connect.
 - The server's [browser rules](server.md#browser-rules) keep web pages on this machine out. A `Host` it doesn't know gets a 421, an `Origin` gets a 403, and a POST must be JSON.
 
 The server can't see how Docker publishes its port. If you change that mapping to `8765:8765` or `0.0.0.0`, anyone on the network can write memories as anyone. A server other machines reach is a team server, with `compose.team.yaml`.
@@ -254,7 +284,7 @@ docker compose -f compose.team.yaml up -d
 
 - **Auth is on**, because `compose.team.yaml` doesn't set `AGENT_MEMORY_AUTH`. Every route but `/v1/health` needs a bearer token.
 - **`AGENT_MEMORY_ALLOWED_HOSTS`** is required. It holds the host names people use, comma-separated, as the proxy passes them on in `Host`: `memory.acme.internal`, with no port for HTTPS on 443. The file adds `127.0.0.1:8765` in front, which the image's health check sends. A `Host` that isn't listed gets a 421.
-- **The port is published on `127.0.0.1:8765`**, for a proxy on the same host. To publish on another address, set `AGENT_MEMORY_BIND`. Do that only behind TLS, because every request carries a token.
+- **The port is published on `127.0.0.1:8765`**, for a proxy on the same host. To publish on another address, set `AGENT_MEMORY_BIND`. Do that only behind TLS, because every request carries a token. `AGENT_MEMORY_PORT` moves the port on the host, for example for a second team server on the same machine. The proxy then forwards to that port.
 - **Qdrant has no published port.** `AGENT_MEMORY_QDRANT_API_KEY`, `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` work as in [server.md](server.md#settings).
 
 The proxy keeps the original `Host` and forwards to `127.0.0.1:8765`. With Caddy, which gets a certificate on its own:

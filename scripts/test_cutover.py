@@ -1018,7 +1018,7 @@ class ComposeTest(unittest.TestCase):
         self.assertNotIn("6333:", text)
         self.assertNotIn("data/shared", text)
         self.assertNotIn("profiles", text)
-        self.assertIn('- "127.0.0.1:8765:8765"', server)
+        self.assertIn('- "127.0.0.1:${AGENT_MEMORY_PORT:-8765}:8765"', server)
 
 
 if __name__ == "__main__":
