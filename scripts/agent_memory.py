@@ -4286,6 +4286,17 @@ def connect_found_editors(tools):
     )
 
 
+def mcp_cmd(args):
+    """agent-memory mcp: the local read-only MCP server an editor starts, over stdio (mcp_local.py)."""
+    import io
+
+    import mcp_local
+
+    stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+    stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n")
+    return mcp_local.serve(stdin, stdout, git_remote=git_remote_repo_id, version_of_cli=cli_version())
+
+
 def setup_cmd(args):
     # Imported here, so the hooks, which must stay fast, never load it.
     import server_setup
@@ -4444,6 +4455,18 @@ def build_parser():
     shown.add_argument("--yes", action="store_true", help="with --editor: write without prompting")
     connect_parser.set_defaults(func=connect_cmd)
 
+    mcp_parser = sub.add_parser(
+        "mcp",
+        help="a local read-only MCP server over stdio, for an editor: search, get, list and repos on the servers a repo reads",
+        description=(
+            "Run by an editor, not by hand: one JSON-RPC message per line on stdin and stdout. It reads "
+            "servers.toml and read-tokens.json in ~/.config/agent-memory/, finds the project (the project "
+            "argument, CLAUDE_PROJECT_DIR, or a git repo in the working folder), and asks each server that "
+            "project's route reads. It never writes."
+        ),
+    )
+    mcp_parser.set_defaults(func=mcp_cmd)
+
     server_parser = sub.add_parser("server", help="add, list and remove the agent-memory servers the CLI knows")
     server_actions = server_parser.add_subparsers(dest="server_action", required=True)
     add_parser = server_actions.add_parser("add", help="check a server with /v1/whoami, then add it, or replace its url")
@@ -4594,7 +4617,9 @@ def main():
         raise SystemExit(2)
     parser = build_parser()
     args = parser.parse_args()
-    move_old_state()
+    # A process an editor starts (agent-memory mcp) doesn't move the CLI's files.
+    if args.func is not mcp_cmd:
+        move_old_state()
     result = args.func(args)
     raise SystemExit(0 if result is None else result)
 

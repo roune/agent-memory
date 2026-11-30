@@ -220,6 +220,38 @@ It uses the servers that `connect --url` already wrote. Each editor gets an entr
 - **Uninstall.** What it added is recorded in `~/.config/agent-memory/editors`. `agent-memory uninstall` removes those entries, and only while they still point where they were written: an entry you added or re-pointed by hand stays. The read tokens stay valid until revoked, so it prints one `agent-memory-server token revoke <id>` for each, with the server that minted it.
 - Restart the editor after a change. This repo's `.mcp.json` keeps its `agent-memory-dev` entry, so it never hides the user entry named `agent-memory`.
 
+### `agent-memory mcp`: one local entry for every server a repo reads
+
+`agent-memory mcp` is a read-only MCP server that an editor starts and talks to over stdio. Instead of one HTTP entry per server, an editor gets one entry, and each call asks the servers the project's route reads: home first, then the others (`agent-memory route set … --read`). `connect --editor` writes that entry in a later PR of [multi-server-plan.md](multi-server-plan.md); until then it runs by hand.
+
+- **Tools:** `search`, `get`, `list`, as on the server's `/mcp`, plus `repos`, which lists each server and the repos it holds, so an agent can find another repo's remote id. Every hit carries `server`, the name of the server it came from, and `get` takes that `server`. Each tool also takes an optional `project`.
+- **Which project:**
+  1. the `project` argument (a folder or a remote id);
+  2. `CLAUDE_PROJECT_DIR`, which Claude Code sets;
+  3. the working folder, when it's a git repo and not your home folder (Codex starts the server in the thread's folder).
+  
+  Without one, it asks the `*` route's servers, or answers an error that lists the routes. Cursor shares one process between windows, so the instructions tell the agent to pass its workspace folder.
+- **Fan-out:**
+  - Every server is asked at once, with 8 seconds each.
+  - A server that fails is listed under `unavailable`, with the fix for a 401, while the others answer. Only when all of them fail is the result an error.
+  - Search merges by score when every server reports the same embedder in `/v1/health`, and otherwise takes each server's best in turn. Then the newer side of a supersede goes first, within each server.
+  - `list` merges newest first, and asks each server for at most `offset + limit` rows, up to 2000.
+- **What it reads:** only `servers.toml` and `read-tokens.json` (`{url: {"token", "token_id"}}`, mode 0600), never `tokens` or the old `server` file. So the process an editor starts holds no write token. A server with auth off needs no read token.
+- **It never writes,** and it doesn't run the state move every other command runs first.
+- **The protocol:**
+  - one JSON-RPC message per line;
+  - the `initialize` handshake of the 2024-11-05 to 2025-11-25 revisions, with `structuredContent` from 2025-06-18;
+  - `-32601` for anything else, `server/discover` included, so a client that speaks a later revision falls back.
+  
+  Stdout carries only JSON-RPC, logs go to stderr, and it exits when stdin closes.
+
+To try it by hand:
+
+```
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repos","arguments":{"project":"."}}}' | agent-memory mcp
+```
+
 ## Auth and tokens
 
 With auth on, every route but `/v1/health` needs `Authorization: Bearer am_…`. A token is minted by a server command, shown once, and stored only as its sha256.

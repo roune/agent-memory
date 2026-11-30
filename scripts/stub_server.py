@@ -38,6 +38,8 @@ class StubServer:
         self.fail_next = None
         # What /v1/health reports as "version"; None leaves the field out, as a server older than 0.2.0 does.
         self.version = None
+        # What /v1/health reports as "embedder", such as {"collection": "memories-x"}; None leaves it out.
+        self.embedder = None
         # path -> (status, payload), answered every time until removed.
         self.fail_path = {}
         self.redirect_to = None
@@ -78,6 +80,8 @@ class StubServer:
                         health = {"status": "ok", "memories": len(stub.rows)}
                         if stub.version:
                             health["version"] = stub.version
+                        if stub.embedder:
+                            health["embedder"] = stub.embedder
                         return self._answer(200, health)
                     if stub.token and self.headers.get("Authorization") != f"Bearer {stub.token}":
                         return self._answer(401, {"error": "unknown or revoked token"})
@@ -219,7 +223,8 @@ class StubServer:
             hits = [self.hit(row) for row in self.rows.values()]
             if "repo" in query:
                 hits = [hit for hit in hits if hit["repo"] == query["repo"][0]]
-            return 200, {"memories": hits[: int(query.get("limit", ["20"])[0])]}
+            offset = int(query.get("offset", ["0"])[0])
+            return 200, {"memories": hits[offset : offset + int(query.get("limit", ["20"])[0])]}
         if path.startswith("/v1/memories/") and method == "GET":
             found = self.rows.get(unquote(path[len("/v1/memories/") :]))
             return (200, self.hit(found)) if found else (404, {"error": "no memory with that id"})

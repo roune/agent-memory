@@ -667,7 +667,7 @@ def snapshot(path):
     return documents, rejections
 
 
-def supersedes_first(results):
+def supersedes_first(results, key=None, newer=None):
     """results in score order, except that a superseded hit never comes before its newer hit.
 
     A hit moves only when its superseded_by is a hit that scored lower: then it
@@ -678,22 +678,28 @@ def supersedes_first(results):
     its place; its superseded_by says to get the newer one. Because a move
     always points further down the list, links that loop can't move a hit
     twice.
+
+    key and newer name a hit and the hit it is superseded by; by default its
+    document_id and superseded_by. Results merged from several servers pass
+    (server, id) for both, since a supersede links two memories on one server.
     """
-    position = {hit["document_id"]: index for index, hit in enumerate(results)}
+    key = key or (lambda hit: hit["document_id"])
+    newer = newer or (lambda hit: hit.get("superseded_by"))
+    position = {key(hit): index for index, hit in enumerate(results)}
     older = {}
     for index, hit in enumerate(results):
-        newer = hit.get("superseded_by")
-        if position.get(newer, -1) > index:
-            older.setdefault(newer, []).append(hit)
-    moved = {hit["document_id"] for hits in older.values() for hit in hits}
+        target = newer(hit)
+        if target is not None and position.get(target, -1) > index:
+            older.setdefault(target, []).append(hit)
+    moved = {key(hit) for hits in older.values() for hit in hits}
     ordered = []
 
     def place(hit):
         ordered.append(hit)
-        for old in older.get(hit["document_id"], ()):
+        for old in older.get(key(hit), ()):
             place(old)
 
     for hit in results:
-        if hit["document_id"] not in moved:  # a moved hit is placed after its newer hit
+        if key(hit) not in moved:  # a moved hit is placed after its newer hit
             place(hit)
     return ordered
