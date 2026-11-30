@@ -16,6 +16,7 @@ import io
 import json
 import os
 import socket
+import shutil
 import stat
 import subprocess
 import sys
@@ -966,6 +967,59 @@ class NamedServerTest(SetupCase):
         self.assertIn("recorded for the server globex", self.refuse(name="initech", port=8766))
         self.assertIn("the server globex's folder", self.refuse(name="initech", port=8767, dir=str(self.named)))
         self.assertIn("the default server's folder", self.refuse(name="initech", port=8767, dir=str(self.folder)))
+
+    def test_the_default_server_cant_take_a_named_servers_folder(self):
+        self.succeed(name="globex", port=8766)
+        self.docker.calls.clear()
+        self.assertIn("the server globex's folder", self.refuse(dir=str(self.named)))
+        self.assertEqual(self.docker.calls, [])
+        self.assertNotIn("dir", self.record())
+
+    def test_a_folder_in_another_case_is_the_same_folder_where_the_disk_ignores_case(self):
+        self.succeed(name="globex", port=8766)
+        upper = self.named.with_name(self.named.name.upper())
+        if not upper.exists():
+            self.skipTest("this file system tells case apart")
+        self.assertIn("the server globex's folder", self.refuse(name="initech", port=8767, dir=str(upper)))
+        self.assertIn("the server globex's folder", self.refuse(dir=str(upper)))
+
+    def test_another_project_running_from_this_folder_refuses(self):
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": str(self.folder / "compose.yaml")}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        message = self.refuse()
+        self.assertIn("agent-memory-server-globex compose project runs from", message)
+        self.assertIn("docker compose -p agent-memory-server-globex down", message)
+
+    def test_a_moved_port_says_so_and_how_to_repoint_the_cli(self):
+        self.succeed(name="globex", port=8766)
+        server_setup.server_client.write_config("http://127.0.0.1:8766")
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("The server globex moved from http://127.0.0.1:8766 to http://127.0.0.1:8770.", out)
+        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
+        self.assertNotIn("--mode per-repo", out)
+
+    def test_a_moved_port_names_each_repo_mapped_to_the_old_url(self):
+        self.succeed(name="globex", port=8766)
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://localhost:8766")
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770 --repo github.com/globex/app\n", out)
+        self.assertNotIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
+
+    def test_a_per_repo_config_that_already_uses_it_says_so(self):
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://127.0.0.1:8766")
+        out = self.succeed(name="globex", port=8766)
+        self.assertIn("Per-repo mode already sends some repos to http://127.0.0.1:8766", out)
+        self.assertNotIn("--mode per-repo", out)
+
+    def test_a_deleted_folder_frees_its_name_and_port(self):
+        self.succeed(name="typo", port=8766)
+        shutil.rmtree(self.xdg / "agent-memory" / "server-typo")
+        result, out, err = self.setup(list_instances=True)
+        self.assertIn("typo  http://127.0.0.1:8766  folder missing; its name and port are free", out)
+        self.succeed(name="globex", port=8766)
+        self.assertEqual(self.record()["port.globex"], "8766")
 
     def test_a_port_held_by_another_compose_project_names_it(self):
         self.holder = "agent-memory"

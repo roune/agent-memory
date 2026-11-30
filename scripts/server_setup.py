@@ -162,6 +162,7 @@ class Instance:
     folder: Path
     chosen: bool = False  # --dir named the folder
     moved: bool = False  # a named server's port differs from the one recorded
+    old_port: int = 0  # the recorded port, when moved
 
     @property
     def project(self):
@@ -228,6 +229,43 @@ def remember(instance):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def same_folder(one, other):
+    """True when two paths name one folder: the same file when both exist (so case and links don't matter), else the same real path."""
+    one, other = Path(one), Path(other)
+    if one.exists() and other.exists():
+        try:
+            return os.path.samefile(one, other)
+        except OSError:
+            pass
+    return os.path.realpath(one) == os.path.realpath(other)
+
+
+def live(folder):
+    """A recorded server still exists while its folder holds compose.yaml. A deleted folder frees its name and port."""
+    return (Path(folder) / COMPOSE).exists()
+
+
+def recorded_servers(record):
+    """{name: (folder, port)} for each named server in the record, live or not."""
+    return {
+        name: (recorded_dir(name, record) or default_dir(name), port)
+        for name, port in server_client.recorded_ports(record).items()
+    }
+
+
+def refuse_a_taken_folder(name, folder, record):
+    """Another server's folder can't be this one's: two stacks on one data/ would share Qdrant's storage."""
+    others = {"": recorded_dir("", record) or default_dir()} if name else {}
+    for other, (other_folder, _port) in recorded_servers(record).items():
+        if other != name and live(other_folder):
+            others[other] = other_folder
+    for other, other_folder in others.items():
+        if same_folder(other_folder, folder):
+            which = f"the server {other}" if other else "the default server"
+            mine = f"--name {name}" if name else "the default server"
+            raise SetupFailed(f"{folder} is {which}'s folder. Pass --dir with another folder for {mine}.")
+
+
 def pick_instance(options):
     """The server these options name, or SetupFailed. Checks only the options and the record; writes nothing."""
     name = (getattr(options, "name", "") or "").strip()
@@ -239,6 +277,8 @@ def pick_instance(options):
                 "--port <port> for another server beside it."
             )
         folder, chosen = pick_dir(options.dir)
+        if not options.print_dir:
+            refuse_a_taken_folder("", folder, server_client.setup_record())
         return Instance("", PORT, folder, chosen)
     if name == "default":
         raise SetupFailed("default is the server agent-memory setup starts without --name. Leave --name out to use it.")
@@ -261,19 +301,13 @@ def pick_instance(options):
         raise SetupFailed(f"--port must be from 1024 to 65535, not {port}.")
     if port == PORT:
         raise SetupFailed(f"{PORT} is the default server's port. Pick another one for {name}.")
-    for other, other_port in server_client.recorded_ports(record).items():
-        if other != name and other_port == port:
+    for other, (other_folder, other_port) in recorded_servers(record).items():
+        if other != name and other_port == port and live(other_folder):
             raise SetupFailed(f"Port {port} is recorded for the server {other}. Pick another one, or run agent-memory setup --list.")
-    taken = {"": recorded_dir("", record) or default_dir()}
-    for key, value in record.items():
-        if key.startswith("dir.") and key != dir_key(name) and os.path.isabs(value):
-            taken[key[len("dir.") :]] = Path(value)
-    for other, other_folder in taken.items():
-        if os.path.realpath(other_folder) == os.path.realpath(folder):
-            which = f"the server {other}" if other else "the default server"
-            raise SetupFailed(f"{folder} is {which}'s folder. Pass --dir with another folder for {name}.")
+    refuse_a_taken_folder(name, folder, record)
     instance.port = port
     instance.moved = recorded is not None and recorded != port
+    instance.old_port = recorded if instance.moved else 0
     return instance
 
 
@@ -482,6 +516,11 @@ def check_port(instance, deps):
     own = os.path.realpath(instance.folder / COMPOSE)
     projects = compose_projects(deps)
     for name, status, files in projects:
+        if name != instance.project and any(os.path.realpath(path) == own for path in files):
+            raise SetupFailed(
+                f"The {name} compose project runs from {instance.folder}, so this folder belongs to another server. "
+                f"Pass --dir with another folder, or stop it with `docker compose -p {name} down`."
+            )
         if name != instance.project:
             continue
         if any(os.path.realpath(path) == own for path in files):
@@ -709,13 +748,29 @@ def connect_named(instance, deps):
         deps.out(f"Left {path} as it is: {error}.")
         return CliConfig(False, "the CLI's server config can't be read")
     url = instance.url
+    if instance.moved:
+        old = {f"http://127.0.0.1:{instance.old_port}", f"http://localhost:{instance.old_port}"}
+        deps.out(f"The server {instance.name} moved from http://127.0.0.1:{instance.old_port} to {url}.")
+        stale = [remote for remote, mapped in sorted(server_client.read_servers().items()) if mapped in old]
+        if (config is not None and config["url"] in old) or stale:
+            deps.out("The CLI still sends memories to the old URL. To point it at the new one, run:")
+            if config is not None and config["url"] in old:
+                deps.out(f"  agent-memory connect --url {url}")
+            for remote in stale:
+                deps.out(f"  agent-memory connect --url {url} --repo {remote}")
+            deps.out("Items queued in the outbox for the old URL wait until something answers there.")
+            return CliConfig(False, "the CLI still points at the server's old URL")
     if config is None:
         deps.out(f"The CLI has no server yet. To make this one its server, run: agent-memory connect --url {url}")
         return CliConfig(False, "the CLI's server config names no server")
     if config["url"] in {url, f"http://localhost:{instance.port}"}:
         deps.out(f"Left {path} as it is. It already points at {config['url']}.")
         return CliConfig(True)
-    deps.out(f"Left {path} as it is. It sends every repo to {config['url']}.")
+    if url in set(server_client.read_servers().values()):
+        deps.out(f"Left {path} as it is. Per-repo mode already sends some repos to {url}.")
+        return CliConfig(False, f"the CLI's default server is {config['url']}")
+    sends = "Its default server is" if config["mode"] == "per-repo" else "It sends every repo to"
+    deps.out(f"Left {path} as it is. {sends} {config['url']}.")
     deps.out("To send a repo's memories to this server instead, use per-repo mode:")
     if config["mode"] != "per-repo":
         # connect rewrites the server file, so a token there must be given again.
@@ -807,8 +862,8 @@ def instances(record=None):
     default = Instance("", PORT, recorded_dir("", record) or default_dir())
     if (default.folder / COMPOSE).exists():
         found.append(default)
-    for name, port in sorted(server_client.recorded_ports(record).items()):
-        found.append(Instance(name, port, recorded_dir(name, record) or default_dir(name)))
+    for name, (folder, port) in sorted(recorded_servers(record).items()):
+        found.append(Instance(name, port, folder))
     return found
 
 
@@ -825,7 +880,9 @@ def list_instances(deps):
         deps.err(str(error))
         projects = None
     for instance in servers:
-        if projects is None:
+        if not live(instance.folder):
+            state = "folder missing; its name and port are free"
+        elif projects is None:
             state = "unknown"
         else:
             own = os.path.realpath(instance.folder / COMPOSE)

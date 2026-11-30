@@ -157,7 +157,9 @@ agent-memory setup --list
 
 - **Name and port.** A name is lower-case letters, digits and `-`, at most 32 characters; `default` is the server without `--name`. `--port` is required the first time, and can't be 8765 or another server's port. `--port` without `--name` is refused: the default server keeps 8765.
 - **Where it lives.** The folder is `${XDG_DATA_HOME:-~/.local/share}/agent-memory/server-<name>/`, or the one `--dir` names. The compose project is `agent-memory-server-<name>`. `~/.config/agent-memory/setup` records its folder and port, so a rerun needs only `--name`: `agent-memory setup --name globex`.
-- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there.
+- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. When the CLI's config still names the old URL, setup prints the `connect` commands that point it at the new one.
+- **One folder per server.** Setup refuses a folder another server uses, the default server's included, because two stacks on one `data/` would share Qdrant's storage.
+- **A server you no longer want:** stop it with its `down` command, then delete its folder. Its name and port are free again, and `setup --list` marks it `folder missing`.
 - **The port reaches compose two ways.** It is written as `AGENT_MEMORY_PORT` in the folder's `.env`, so a `docker compose` command you run by hand there publishes the same port. Setup also passes it to every `docker compose` call, so an `AGENT_MEMORY_PORT` exported in your shell can't move a server. The default server always gets 8765.
 - **The CLI's config is left alone.** Setup prints the `connect` commands that send a repo's memories to the named server, in per-repo mode, as in [Point the CLI at both](#a-second-stack-by-hand). It doesn't offer to add MCP to your editors for it.
 - **`setup --list`** prints each server: its name, URL, whether its project runs, and its folder.
