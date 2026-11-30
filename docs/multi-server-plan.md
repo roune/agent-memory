@@ -7,9 +7,12 @@ This plan covers two things:
 - **Several server stacks on one machine.** Today one machine runs one agent-memory server: one compose project, one folder, one Qdrant, port 8765. A person who works for two clients, or keeps work and personal memories apart, can't run a second one without editing files by hand.
 - **A repo that reads more than one server.** Today the CLI sends each repo to one server, through per-repo mode (`servers` and `tokens` in `~/.config/agent-memory/`). The editor sees every server as a separate MCP entry, with no hint of which repos each one holds. From the backend repo you can't easily ask how something is done in the frontend repo when the frontend's memories live on another server.
 
-It ends in an ordered list of PRs, in the style of [server-plan.md](server-plan.md) and [distribution-plan.md](distribution-plan.md). The server-side PRs (S1–S3) and the client-side PRs (C1–C4) are separate. Each PR can be reviewed on its own, and `python3 -m unittest discover -s scripts -p 'test_*.py'` and `scripts/test-server` pass at every commit.
+It ends in an ordered list of PRs, in the style of [server-plan.md](server-plan.md) and [distribution-plan.md](distribution-plan.md). The server-side PRs (S1–S3) and the client-side PRs (C1–C4b) are separate. Each PR can be reviewed on its own, and `python3 -m unittest discover -s scripts -p 'test_*.py'` and `scripts/test-server` pass at every commit.
 
-This plan supersedes the per-repo parts of [server-plan.md](server-plan.md): the `servers` file, `mode = per-repo`, and its promise that "the MCP instructions text says which repos each server holds", which never shipped.
+This plan supersedes two parts of [server-plan.md](server-plan.md):
+
+- **Its per-repo parts:** the `servers` file, `mode = per-repo`, and its promise that "the MCP instructions text says which repos each server holds", which never shipped.
+- **With C4b, its editor entries:** the HTTP entries `connect --editor` writes and their per-editor `editor-<tool>` tokens give way to one local `agent-memory mcp` entry. The server's `/mcp` stays, for direct HTTP clients such as this repo's `agent-memory-dev`.
 
 ## What stays locked
 
@@ -86,7 +89,7 @@ How a user-level stdio MCP server learns the project it serves:
 - **The MCP spec moved on, the editors haven't yet.** The current revision, 2026-07-28, drops `initialize` and deprecates roots. All three editors still open stdio servers with `initialize`; Codex sends `2025-06-18`. A server that answers `initialize` for the 2024–2025 versions and returns -32601 for `server/discover` works with all three.
 - **Standard library is enough.** Stdio MCP is one JSON message per line. Stdout carries only protocol messages; logs go to stderr.
 - **Limits to respect:** Codex gives a tool call 60 seconds by default. Claude Code cuts server instructions after 4,096 characters.
-- **Not confirmed:** what Cursor's `${workspaceFolder}` means in the global `mcp.json`, and the working folder of a stdio server in the Claude desktop app, where one report says `$HOME` ([#75266](https://github.com/anthropics/claude-code/issues/75266)). C4 doesn't depend on either.
+- **Not confirmed:** what Cursor's `${workspaceFolder}` means in the global `mcp.json`, and the working folder of a stdio server in the Claude desktop app, where one report says `$HOME` ([#75266](https://github.com/anthropics/claude-code/issues/75266)). C4a doesn't depend on either, and C4b's probe settles them.
 
 ## Target shape
 
@@ -94,46 +97,53 @@ How a user-level stdio MCP server learns the project it serves:
 flowchart LR
   subgraph laptop["Laptop"]
     cli["agent-memory review · land · git hooks"]
-    cfg[("~/.config/agent-memory/<br/>servers.toml · tokens · read-tokens")]
+    cfg[("~/.config/agent-memory/<br/>servers.toml · tokens · read-tokens.json")]
     mcp["agent-memory mcp<br/>(stdio, read-only)"]
     editor["Claude Code, Cursor, Codex"]
     editor -- "search · get · list · repos" --> mcp
     cli -. reads .-> cfg
-    mcp -. reads routes and read-tokens .-> cfg
+    mcp -. reads servers.toml and read-tokens.json .-> cfg
   end
-  subgraph a["stack: default (127.0.0.1:8765)"]
+  subgraph a["stack: default, server personal (127.0.0.1:8765)"]
     sa["agent-memory-server"] --> qa[("Qdrant")]
   end
-  subgraph b["stack: web (127.0.0.1:8766)"]
+  subgraph b["stack: globex (127.0.0.1:8766)"]
     sb["agent-memory-server"] --> qb[("Qdrant")]
   end
-  team["team server<br/>https://memory.acme.internal"]
-  cli -- "writes to the route's home" --> sa
-  cli -- "/v1" --> team
-  mcp -- "/v1/search · /v1/repos · /v1/memories" --> sa
+  team["Acme's team server<br/>https://memory.acme.internal"]
+  studio["Studio's server<br/>https://memory.studio.example"]
+  cli -- "writes to the route's home" --> team
+  cli -- "/v1" --> sa
+  cli -- "/v1" --> sb
+  mcp -- "/v1/search · /v1/repos · /v1/memories" --> team
+  mcp -- "read only" --> studio
+  mcp --> sa
   mcp --> sb
-  mcp --> team
 ```
 
 Each stack is what `compose.yaml` runs today, under its own project name and port. The laptop holds one routing config. Writes go to one server per memory. Reads fan out across the route's read set.
 
 ### The config, by example
 
+You work on Acme's backend. Acme's team server holds its memories. The frontend is built by an agency, Studio, whose server holds the frontend's memories and gave you a read token. You also work for a second client, Globex, on a local stack of its own, and keep personal notes on the default local stack.
+
 ```
-agent-memory server add acme --url https://memory.acme.internal --token-stdin < token.txt
-agent-memory server add web --url http://127.0.0.1:8766
+agent-memory server add acme     --url https://memory.acme.internal --token-stdin < acme-token.txt
+agent-memory server add studio   --url https://memory.studio.example --token-stdin < studio-token.txt
+agent-memory server add globex   --url http://127.0.0.1:8766
 agent-memory server add personal --url http://127.0.0.1:8765
 
-agent-memory route set 'github.com/acme/*'     acme
-agent-memory route set github.com/acme/backend acme --read web
-agent-memory route set github.com/acme/web     web  --read acme
-agent-memory route set '*'                     personal
+agent-memory route set 'github.com/acme/*'   acme --read studio
+agent-memory route set 'github.com/globex/*' globex
+agent-memory route set '*'                   personal
 
-agent-memory route show            # in the backend clone
-# github.com/acme/backend matches github.com/acme/backend
+agent-memory route show            # in a clone of github.com/acme/backend
+# github.com/acme/backend matches github.com/acme/*
 #   home: acme (https://memory.acme.internal)
-#   reads: acme, web
+#   reads: acme, studio
 ```
+
+From the backend clone, an agent can then search Studio's server for how the frontend does something, while every note you approve there still goes to Acme's.
 
 The CLI stores that as `~/.config/agent-memory/servers.toml`:
 
@@ -143,7 +153,10 @@ The CLI stores that as `~/.config/agent-memory/servers.toml`:
 [servers.acme]
 url = "https://memory.acme.internal"
 
-[servers.web]
+[servers.studio]
+url = "https://memory.studio.example"
+
+[servers.globex]
 url = "http://127.0.0.1:8766"
 
 [servers.personal]
@@ -152,23 +165,20 @@ url = "http://127.0.0.1:8765"
 [[routes]]
 repo = "github.com/acme/*"
 home = "acme"
+read = ["studio"]
 
 [[routes]]
-repo = "github.com/acme/backend"
-home = "acme"
-read = ["web"]
-
-[[routes]]
-repo = "github.com/acme/web"
-home = "web"
-read = ["acme"]
+repo = "github.com/globex/*"
+home = "globex"
 
 [[routes]]
 repo = "*"
 home = "personal"
 ```
 
-Tokens stay out of it: write tokens in `tokens` (URL = token), read tokens for `agent-memory mcp` in `read-tokens`, both mode 0600.
+A second server is for repos someone else owns or another client's work, not one server per repo. An exact route, such as `github.com/acme/legacy-api`, is for a single repo whose memories live with another owner. Server names, like instance names, match `[a-z0-9][a-z0-9-]{0,31}`.
+
+Tokens stay out of it. Write tokens are in `tokens` (URL = token). The read tokens for `agent-memory mcp` are in `read-tokens.json`, with each token's id. Both files are mode 0600.
 
 ### Resolving a repo
 
@@ -187,18 +197,18 @@ The read set decides which servers the agent asks by default. It is not a securi
 
 ## Review of every PR
 
-For each PR in this plan (0, S1–S3, C1–C4):
+For each PR in this plan (0, S1–S3, C1, C2a, C2b, C3, C4a, C4b):
 
 - **After the PR is opened, an independent read-only Opus agent reviews it,** in the background. Its brief: the PR URL and branch, that PR's section below, AGENTS.md "Do not", the locked decisions in [context.md](context.md), and what the PR claims.
 - **It reviews the PR as a whole** (scope, docs, tests, what it leaves out) **and every line of code it adds.**
 - **It changes nothing:** no edits, commits, pushes or PR comments. It never touches a real Qdrant or anything under `data/`.
 - **Its main findings are checked before they are relayed,** as a verdict plus findings ranked blocking, should-fix and nit.
-- **Blocking and should-fix findings are fixed** in a new commit on the same PR. Nits go in that PR's review-findings file.
+- **Blocking and should-fix findings are fixed** in a new commit on the same PR. Nits go in that PR's review-findings file, `multi-server-<pr>-review-findings.md`. These files sit in the shared side-session notes folder, next to the earlier PRs' findings files, and are never committed.
 - **The next PR is stacked only once those fixes are in.** It's a second opinion, not merge approval.
 
 ## PRs, in order
 
-They are built in the order of the table, each stacked on the one before, so the server PRs land first. Only C2 and C4 need a server PR.
+They are built in the order of the table, each stacked on the one before, so the server PRs land first. Only C2b and C4a need a server PR.
 
 | PR | Side | Needs |
 | --- | --- | --- |
@@ -207,9 +217,11 @@ They are built in the order of the table, each stacked on the one before, so the
 | S2 `agent-memory setup --name --port` | server | S1 |
 | S3 Read routes: `/v1/search` and `/v1/repos` | server | 0 |
 | C1 Named servers and routes, resolved from config | client | 0 |
-| C2 `agent-memory server` and `agent-memory route` | client | C1, and S2 for setup's part |
-| C3 "Send to" on the review page | client | C2 |
-| C4 `agent-memory mcp` | client | S3 and C2 |
+| C2a `agent-memory server` and `agent-memory route`, and the config move | client | C1 |
+| C2b The other readers move to routes | client | C2a, and S2 for setup's part |
+| C3 "Send to" on the review page | client | C2a |
+| C4a `agent-memory mcp`, run by hand | client | S3 and C2a |
+| C4b Editor entries for `agent-memory mcp` | client | C4a and C2b |
 | A release | – | all of them |
 
 S2 is on the server side because it starts and records server stacks, even though its code ships in the CLI package.
@@ -256,7 +268,7 @@ S2 is on the server side because it starts and records server stacks, even thoug
   - `--print-dir` takes `--name`.
   - The closing lines print `docker compose -p agent-memory-server-<name> … logs` and `down` for that instance.
 - **The version warning:** `_is_local_server` (`server_client.py:315`) counts a loopback URL on a recorded instance's port as local, and the advice names `agent-memory setup --name <name>`.
-- **The CLI's config:** the default instance keeps today's behaviour. For a named instance, `setup` writes no config and prints the command that connects it. C2 replaces that with `server add`.
+- **The CLI's config:** the default instance keeps today's behaviour. For a named instance, `setup` writes no config and prints the command that connects it. C2b replaces that with `server add`.
 - **Unchanged:** the clone's `scripts/setup` stays one dev instance on 8765. A named instance can run beside it.
 - **Tests:** `test_server_setup.py` (the options, `port_holder` with a URL, the record with several instances, the compose argv per project, refusals) and `test_version_warning.py`.
 - **CI:** the job that runs the built wheel's `setup` also runs `setup --name second --port 8766`. It checks both `/v1/health` answers, that `setup --list` names both, and that `down` on one leaves the other answering.
@@ -270,7 +282,7 @@ S2 is on the server side because it starts and records server stacks, even thoug
   - It calls `mcp_tools.search` through `run_in_threadpool` and answers in the same shape: `{query, filter, results, not_yet_searchable}`, with the superseded order applied.
   - `QueryError` gets two subclasses. A caller mistake (blank or too long query, bad `limit`, unknown filter) is a 400. Server trouble (Qdrant down, the collection missing, an embedder mismatch, a `StoreError`) is a 503. MCP's answers don't change.
 - **`GET /v1/repos`**, read scope: `{repos: [{repo, memories, last_occurred_at}]}`, from one `GROUP BY repo` on the covering index. `/v1/health` doesn't change, because it needs no token.
-- **One ranking rule:** `supersedes_first` moves from `mcp_tools.py` to `store_core.py`, so C4 merges results with the same rule without importing the server package.
+- **One ranking rule:** `supersedes_first` moves from `mcp_tools.py` to `store_core.py`, so C4a merges results with the same rule without importing the server package.
 - **Client:** `server_client.Client` gains `search()` and `repos()`.
 - **Unchanged:** the server's `/mcp` keeps its three tools and its instructions.
 - **Tests:**
@@ -285,21 +297,23 @@ S2 is on the server side because it starts and records server stacks, even thoug
 
 This PR changes nothing for an existing user. It adds the model and makes the write paths use it.
 
-- **Storage:** `~/.config/agent-memory/servers.toml`, mode 0600, read with `tomllib`. It holds `[servers.<name>] url` and `[[routes]] repo, home, read`. Server names follow the instance-name rule. A file the CLI can't read, a route naming an unknown server, or a pattern with anything but `*` as a wildcard is a `ConfigError` that names the file and the line.
+- **Storage:** `~/.config/agent-memory/servers.toml`, mode 0600, read with `tomllib`. It holds `[servers.<name>] url` and `[[routes]] repo, home, read`. Server names follow the rule in [The config, by example](#the-config-by-example); C1 defines it, and S2 uses the same rule for instance names. A file the CLI can't read, a route naming an unknown server, or a pattern with anything but `*` as a wildcard is a `ConfigError` that names the file and the route.
 - **Tokens stay in `tokens`,** URL = token. `token_for(url)` keeps answering by URL, so the outbox is unchanged.
 - **Resolution:** `server_client.route_for(remote_id)` as in [Resolving a repo](#resolving-a-repo). `target()` and `server_for()` return the home server, so Approve, Reject, `land`, the git hook and session-end auto-approve change in one place.
 - **Without `servers.toml`, the old files are read and converted in memory.** Nothing is written:
   - The `server` file becomes a server named `default` and a `*` route to it.
   - In per-repo mode, each `servers` line becomes a server named after its host (as `editors.entry_names` names them today, with the port or a number on a clash) and an exact route.
+  - A converted name longer than the name rule allows is cut and given a short hash of the URL, so a long corporate host name still loads.
+  - Matching a remote id now ignores case, where `read_servers().get` matched exactly (`server_client.py:139`). Two remote ids that differ only in case would now share a route. The tests say so.
 - **Strict routing needs nothing new in the hooks:** a repo no route matches makes `server_for` raise `ConfigError`, which already keeps the bundle. Review shows the error, which names `agent-memory route set`.
 - **Tests:**
   - Resolution: exact before glob, the longest glob, case, `*`, strict, the read set's order and repeats.
-  - Both old layouts give the same targets as before. Today's per-repo tests pass unchanged.
+  - Both old layouts give the same targets as before, a long host name included. Today's per-repo tests pass unchanged.
   - A broken `servers.toml` is refused with its path.
-- **Docs:** none yet. The commands arrive in C2, and the docs with them.
+- **Docs:** none yet. The commands arrive in C2a, and the docs with them.
 - **Migration:** none. Nothing writes `servers.toml` in this PR.
 
-### PR C2: `agent-memory server` and `agent-memory route`
+### PR C2a: `agent-memory server` and `agent-memory route`, and the config move
 
 - **`server add <name> --url <url> [--token-stdin]`:**
   - It calls `/v1/whoami` first and writes nothing if that fails, as `connect` does.
@@ -313,75 +327,110 @@ This PR changes nothing for an existing user. It adds the model and makes the wr
   - `connect --url U [--token-stdin]` is `server add default --url U`, plus `route set '*' default` when there is no `*` route.
   - `connect --repo R --url U` adds a server named after U's host, and an exact route for R.
   - `--mode` is accepted and ignored, with one line saying routes replace it.
-- **`list`** gains `--server <name>`, and defaults to the current repo's home server. `--database` becomes a hidden alias that takes a remote id.
 - **The first write moves the config:** the first `server`, `route` or `connect` that writes turns the in-memory conversion from C1 into `servers.toml`, moves the `server` file's token into `tokens`, and from then on prints one note, as `warn_legacy` does, that `server` and `servers` are no longer read. Nothing is deleted. The hooks never write config.
-- **The other readers move to routes:**
-  - `setup`: the default instance adds `default` and a `*` route when no config exists. A named instance runs `server add <name> --url http://127.0.0.1:<port>` when no server has that URL, and prints a `route set` line to use it.
-  - `migrate` sends each row to its repo's home server. With strict routing, it lists the repos no route matches and exits 1 before sending anything; `--dry-run` lists them too.
-  - The review page's banner shows one line for each server that the bundles on the page use.
-  - `connect --editor` reads the named servers and names each entry `agent-memory-<name>`. The `*` route's home server stays `agent-memory`. An entry whose new name's mint failed keeps its old entry, which fixes the loss described in [What was checked](#client-side).
-  - `NO_SERVER` and `explain()` name `agent-memory server add` and `route set`.
-- **Tests:**
-  - `test_server_client.py`: the commands, whoami before writing, mode 0600, the move from both old layouts, `server remove`'s refusals.
-  - `test_cutover.py`, `test_editors.py` and `test_server_setup.py` move to routes. Each old per-repo test keeps a twin that runs from the old files.
-  - CI's `grep -qx "url = http://127.0.0.1:8765"` (`test.yml:460`) becomes a check on `agent-memory server list --json`.
-- **Docs:**
-  - [server.md](server.md#connecting-the-cli): the config table, the commands, and how an old config moves.
-  - The README's connect section.
-  - [deploy.md](deploy.md): a team server and a local one side by side.
-  - The `connect` sentence in `AGENTS.md`.
+- **`NO_SERVER` and `explain()`** name `agent-memory server add` and `route set`.
+- **Tests:** `test_server_client.py` covers the commands, whoami before writing, mode 0600, the move from both old layouts, and `server remove`'s refusals. `connect` keeps its current tests, plus one each for `--mode` and `--repo` under routes.
+- **Docs:** [server.md](server.md#connecting-the-cli) (the config table, the commands, and how an old config moves), the README's connect section, and the `connect` sentence in `AGENTS.md`.
 - **Migration:** automatic, on the first write, as above. A person who never runs a config command keeps working from the old files.
+
+### PR C2b: The other readers move to routes
+
+- **`list`** gains `--server <name>`, and defaults to the current repo's home server. `--database` becomes a hidden alias that takes a remote id.
+- **`setup`:**
+  - The default instance adds `default` and a `*` route when no config exists.
+  - A named instance runs `server add <name> --url http://127.0.0.1:<port>`. It refuses when that name already belongs to a server with another URL, and prints a `route set` line to use the server.
+- **The clone's `scripts/setup`** writes `~/.config/agent-memory/server` today (`scripts/setup:92-101`). It now adds the server through the same function as `setup`, and says what it wrote. Once `servers.toml` exists, it no longer reports writing a file that is ignored.
+- **`migrate`** sends each row to its repo's home server. With strict routing, it lists the repos no route matches and exits 1 before sending anything; `--dry-run` lists them too.
+- **The review page:** its banner shows one line for each server the page's bundles use. The version warning (`warn_server_version`, `agent_memory.py:2796-2810`) checks each of those servers, not only the `server` file's URL.
+- **`connect --editor`** reads the named servers and names each entry `agent-memory-<name>`. The `*` route's home server stays `agent-memory`. An entry whose new name's mint failed keeps its old entry, which fixes the loss described in [What was checked](#client-side).
+- **Strict routing and Reject:** a git bundle whose repo matches no route can't be rejected, because Reject needs a server for the rejected commits (`reject_bundle`, `agent_memory.py:1285-1289`). The page says to add a route first.
+- **Tests:**
+  - `test_cutover.py`, `test_editors.py`, `test_server_setup.py` and `test_version_warning.py` move to routes. Each old per-repo test keeps a twin that runs from the old files.
+  - CI:
+    - The image job's checks on the `server` file after `connect` (`test.yml:298` and `:301`, file absent, then mode 600) check `servers.toml` and `tokens` instead.
+    - The `grep -qx "url = http://127.0.0.1:8765"` (`test.yml:460`) becomes a check on `agent-memory server list --json`.
+- **Docs:** [deploy.md](deploy.md), with a team server and a local one side by side, and the `list` section of the README.
+- **Migration:** none beyond C2a's.
 
 ### PR C3: "Send to" on the review page
 
 - **Which bundles:** session and `note` bundles get a "send to" select with their route's read set, home first and chosen. Git bundles and Reject have none: they stay on home, which is where commit dedupe looks.
+- **A memory that stores a commit stays on home.** A session bundle can store a commit, chosen on the form (`agent_memory.py:2584-2598`). When one is chosen, the select offers home only, and Approve refuses any other server for it.
+- **`supersedes` is checked on the chosen server.** That server marks the old memory only when it holds it (`agent_memory_server/store.py:107-118`), so a link to a memory on another server would be dropped without a word. Before sending, Approve looks the id up there with `GET /v1/memories/{id}`, and refuses when it's missing, naming the server.
 - **Identity:**
   - Each server in the select has its own identity block, from that server's `whoami`: its allowed orgs and teams, and the pinned person.
+  - A server where your token can only read, such as Studio's in the example, isn't offered.
   - The blocks of the servers not chosen are disabled, and the page's small script switches them.
   - Without JavaScript, only home is offered.
 - **Approve:**
   - `approved_request` takes the chosen server and checks it is in the route of the submitted remote id. A server outside it is a 400.
   - `pinned`, the token and `deliver` use that server.
   - This also closes a gap: editing the Remote repo id field today sends the memory to a server other than the one whose identity the page showed.
-- **Messages:** the done message names the server, for example "Approved and sent to web." The outbox keeps its order per server, as it does today.
+- **Messages:** the done message names the server, for example "Approved and sent to acme." The outbox keeps its order per server, as it does today.
 - **Tests:**
   - An Approve with no server field goes home, so the existing posts in `test_cutover.py` pass unchanged.
   - Send-to another server works, with that server's identity.
   - A server outside the route is refused.
   - A git bundle has no select, and a Reject goes home.
+  - A session bundle with a commit chosen goes home only.
+  - A `supersedes` the chosen server doesn't hold is refused.
 - **Docs:** the review page in the README and [server.md](server.md#the-outbox).
 - **Migration:** none.
 
-### PR C4: `agent-memory mcp`
+### PR C4a: `agent-memory mcp`, run by hand
 
-One local, read-only MCP server per editor. It replaces the HTTP entries `connect --editor` writes today.
+A local, read-only MCP server that an editor will start in C4b. In this PR it's a command you can run and test by hand.
 
 - **The protocol:** stdio, one JSON message per line, written with the standard library.
   - It handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` and `notifications/cancelled`.
   - `initialize` echoes the client's version when it is 2024-11-05, 2025-03-26, 2025-06-18 or 2025-11-25, and answers with 2025-11-25 otherwise.
+  - A JSON-RPC batch (an array, which 2025-03-26 allows) is answered message by message, in one array.
   - `server/discover` and any other method get -32601, so a client that speaks both versions falls back to `initialize`.
   - Stdout carries only JSON-RPC, flushed per line. Logs go to stderr. It exits when stdin closes.
+  - It skips `move_old_state()`, which `main()` runs before every other command (`agent_memory.py:4077`). A process an editor starts doesn't move the CLI's files.
+- **What it reads:** `servers.toml` and `read-tokens.json`, nothing else. It never reads `server`, `servers` or `tokens`, so the process an editor starts holds no write token. With no `servers.toml`, every tool answers an error that names `agent-memory connect --editor`, which writes it (C4b).
 - **The tools:**
   - `search`, `get` and `list` take the server's arguments, plus an optional `project`: a folder or a remote id. Every hit carries `server`, the name it came from. `get` also takes an optional `server`; without one it asks home first, then the rest of the read set.
   - A fourth tool, `repos`, lists each server in the read set with its repos, from `/v1/repos`, so an agent can find the frontend's remote id.
-  - The instructions say which servers this project reads and how to pass `project`. They stay under 4,096 characters.
 - **Which project, in order:**
   1. The `project` argument.
   2. `CLAUDE_PROJECT_DIR`, which Claude Code sets.
-  3. The working folder, when it is inside a git repo. Codex starts the server in the thread's folder.
-  4. Otherwise the `*` route's read set, and the answer says that no project was found.
+  3. The working folder, when it is inside a git repo and isn't your home folder. Codex starts the server in the thread's folder.
+  4. Otherwise the `*` route's read set, and the answer says no project was found. With no `*` route either, the tool answers an error that lists the routes and asks for `project`.
   
-  A folder's remote id comes from `git_remote_repo_id`, as everywhere else. Cursor's instructions tell the agent to pass its workspace folder.
+  A folder's remote id comes from `git_remote_repo_id`, as everywhere else.
+- **The instructions** are written when the server starts, and stay under Claude Code's 4,096 characters:
+  - When step 2 or 3 found a project, they name it and its read set.
+  - Otherwise they list the routes, say to pass `project` with the workspace folder, and say what happens without it. Cursor runs one process for every window, so it always gets this version, and no client detection is needed.
 - **The fan-out:**
   - Every server in the read set is asked in parallel, with about 8 seconds each, well inside Codex's 60-second tool timeout.
-  - A server that fails or has no read token is listed under `unavailable`, with the reason and the command that fixes it. The others still answer. Only when all of them fail is the result an `isError`.
-  - Search: when every server reports the same embedder in `/v1/health`, hits merge by score; otherwise they interleave by rank. Then `supersedes_first` runs per server, since a supersede links two memories on one server.
-  - List: it fetches the first `offset + limit` rows from each server (in pages of 100), merges them newest `occurred_at` first, and slices, so `offset` and `next_offset` mean what they mean today.
-- **Tokens:**
-  - One read-only child token per server, labelled `agent-memory-mcp` and shared by every editor, in `~/.config/agent-memory/read-tokens` (URL = token, mode 0600).
-  - `agent-memory mcp` reads only that file. It never reads `server` or `tokens`, so the process an editor starts holds no write token.
-  - `connect --editor` mints the missing ones, after the yes. A server added later shows as unavailable until `connect --editor` runs again.
-- **The editor entries:** `connect --editor` writes one stdio entry named `agent-memory` per editor. Its command is what the hooks run, `hook_bin()`, which refuses a `uvx` or `pipx run` copy; its args are `["mcp"]`.
+  - The token for a server is its entry in `read-tokens.json`. With none, the call goes without a token, so a server with auth off just works. A 401 lists that server under `unavailable` with `agent-memory connect --editor` as the fix. Other failures list it with the reason. The others still answer. Only when all of them fail is the result an `isError`.
+  - Search: when every server reports the same embedder in `/v1/health`, hits merge by score; otherwise they interleave by rank. Then `supersedes_first` runs once over the merged list, keyed by server and document id, since a supersede links two memories on one server.
+  - List: it fetches the first `offset + limit` rows from each server (in pages of 100), merges them newest `occurred_at` first, and slices, so `offset` and `next_offset` mean what they mean today. `offset` is capped, so one call asks no server for more than a few thousand rows.
+- **Not the stdio branch that was dropped.** [server-plan.md](server-plan.md#the-stdio-branch) turned down a stdio server that read the laptop's SQLite through the MCP SDK. This one reads servers over `/v1`, with read tokens, using the standard library. Read routes on `/v1` with a read token were always allowed ([One endpoint?](server-plan.md#one-endpoint)).
+- **Tests:** a subprocess round trip with a temporary HOME, against two StubServers:
+  - `initialize` with each version, and a batch;
+  - `tools/list`, search merging, list paging;
+  - one server down, a 401, a server with auth off and no token;
+  - each way of finding the project, with `CLAUDE_PROJECT_DIR` set or unset explicitly;
+  - no project and no `*` route;
+  - no `servers.toml`.
+- **Docs:** [server.md](server.md#connecting-editors) describes the command and how to try it by hand.
+- **Migration:** none.
+
+### PR C4b: Editor entries for `agent-memory mcp`
+
+`connect --editor` writes one stdio entry named `agent-memory` per editor, in place of today's HTTP entries.
+
+- **Before anything is written:**
+  - `connect --editor` makes the C2a config move first, so `servers.toml` exists.
+  - It gets a read token for every server with auth on:
+    - If the CLI's token can write, it mints a read-only child labelled `agent-memory-mcp`, one per server, shared by every editor.
+    - If the CLI's token is already read-only, as a token another owner gives you usually is (Studio's in the example), that token is stored as it is, since it can't mint.
+    - A server with auth off gets no token.
+  - If any server's token can't be had, it changes no editor file, names the server and exits 1. The old entries keep working. This is how it avoids losing an entry the way `agent_memory.py:3702-3712` can.
+- **`read-tokens.json`** (mode 0600) holds `{url: {"token": …, "token_id": …}}`. The id is there so `uninstall` can print `token revoke <id>`. On a rerun, a stored token that `whoami` answers with 401 is minted again; that happens when its parent was revoked or rotated.
+- **The entries:** the command is what the hooks run, `hook_bin()`, which refuses a `uvx` or `pipx run` copy; the args are `["mcp"]`.
 
   | Editor | File | Entry |
   | --- | --- | --- |
@@ -389,16 +438,27 @@ One local, read-only MCP server per editor. It replaces the HTTP entries `connec
   | Cursor | `~/.cursor/mcp.json` | `mcpServers.agent-memory = {"command": "<agent-memory>", "args": ["mcp"]}` |
   | Codex | `~/.codex/config.toml` | `[mcp_servers.agent-memory]` with `command` and `args`, and no `cwd` |
 
-  - The old HTTP entries (`agent-memory`, `agent-memory-<name>`) go through the stale logic. The revoke command for each old editor token is printed, as `uninstall` prints them.
+- **The editors record** (`~/.config/agent-memory/editors`) records a stdio entry by its command and args. `editors.ours()` matches it on them, since a stdio entry has no URL.
+- **Replacing the HTTP entries:** the old entries (`agent-memory`, `agent-memory-<name>`) are removed, through the stale logic, only once every read token is stored. The revoke command for each old `editor-<tool>` token is printed, as `uninstall` prints them.
+- **Other commands:**
   - `--print` prints the entries and mints nothing that would revoke a written token, as today.
-  - `uninstall` removes the entry, and prints the revoke commands for the read tokens.
-  - This repo's `.mcp.json` keeps `agent-memory-dev`, the HTTP entry for the local server.
-- **Not the stdio branch that was dropped.** [server-plan.md](server-plan.md#the-stdio-branch) turned down a stdio server that read the laptop's SQLite through the MCP SDK. This one reads servers over `/v1`, with read tokens, using the standard library.
-- **Before it merges:** a probe that logs its working folder, its environment and its `initialize` traffic runs once in each editor, and its results go in this plan. It settles what [What was checked](#editors) couldn't.
-- **Tests:**
-  - A subprocess round trip against two StubServers: `initialize` with each version, `tools/list`, search merging, one server down, a server with no read token, and each way of finding the project.
-  - `test_editors.py`: the stdio entries in a temporary HOME, replacing the HTTP ones, `--print` and `uninstall`.
-- **Docs:** [server.md](server.md#connecting-editors), [integration.md](integration.md) and the README.
+  - `uninstall` removes the entry, prints a revoke command for each id in `read-tokens.json`, and deletes that file.
+  - `agent-memory install` rewrites the stdio entries it recorded along with the hooks, so a mise upgrade or a switch of install method that moves the command keeps the entries working.
+- **Unchanged:** this repo's `.mcp.json` keeps `agent-memory-dev`, the HTTP entry for the local server. The server's `/mcp` stays for direct HTTP clients.
+- **Before it merges, Miguel runs a probe in each editor.**
+  - The probe is a tiny stdio server that logs its working folder, the names of its environment variables (with values only for `CLAUDE_PROJECT_DIR` and `PWD`), and its `initialize` traffic.
+  - Miguel registers it in each editor himself, because AGENTS.md keeps agents out of `~/.claude`, `~/.cursor` and `~/.codex`.
+  - A summary of what it shows goes in this plan. It settles what [What was checked](#editors) couldn't.
+- **Tests:** `test_editors.py` in a temporary HOME:
+  - writing the stdio entries and replacing the HTTP ones;
+  - nothing written when one mint fails;
+  - a read-only token stored as it is;
+  - a 401 minted again;
+  - `--print`, `uninstall`, and `install` rewriting the entries.
+- **Docs:**
+  - [server.md](server.md#connecting-editors), [integration.md](integration.md) and the README.
+  - The mise row in [deploy.md](deploy.md#upgrades)'s upgrade table.
+  - **For Miguel to approve:** the AGENTS.md "Do not" line "Query is on demand only, through the server's read-only MCP tools" becomes "through read-only MCP tools: the server's `/mcp`, or `agent-memory mcp`, which calls the server's read routes". It is only reworded here; it changes when Miguel says yes.
 - **Migration:** `connect --editor` once. Until then the HTTP entries keep working.
 
 ## Out of this plan
@@ -414,6 +474,6 @@ One local, read-only MCP server per editor. It replaces the HTTP entries `connec
 
 - **Memory.** Each stack loads its own model and runs its own Qdrant. Check with `docker stats` before running more than two or three.
 - **Upgrades are per instance.** `setup --name <name>` has to run for each one after a CLI upgrade. `setup --list` says which exist; the version warning names the instance.
-- **Editors change how they start stdio servers.** C4 reads `CLAUDE_PROJECT_DIR` and the working folder, and takes `project` from the agent. If an editor starts passing roots in a useful way, C4 can read them later.
+- **Editors change how they start stdio servers.** C4a reads `CLAUDE_PROJECT_DIR` and the working folder, and takes `project` from the agent. If an editor starts passing roots in a useful way, it can read them later.
 - **The read set is a default, not a wall.** See [What is not a boundary](#what-is-not-a-boundary).
-- **Old configs.** C1 and C2 keep reading `server`, `servers` and `tokens` until the first config write. Both old layouts are tested.
+- **Old configs.** C1 and C2a keep reading `server`, `servers` and `tokens` until the first config write. Both old layouts are tested.
