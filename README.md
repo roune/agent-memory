@@ -142,7 +142,7 @@ agent-memory review
 
 The page lists sessions whose work is on the default branch, plus anything you pinned. A link on the page shows the rest of the inbox. If the server is already running, the command only opens its URL.
 
-Approve sends the note to the server and removes the inbox folder. It needs a remote repo id from `origin` or from `repo` in `.agent-memory.toml`, and a change also needs the commit it explains. With auth off (the local setup), org, team, and person come from the form or from `~/.config/agent-memory/identity`. With auth on, your token sets person, and the page offers the orgs and teams the token allows (from `/v1/whoami`).
+Approve sends the note to the server and removes the inbox folder. It needs a remote repo id from `origin` or from `repo` in `.agent-memory.toml`, and a change also needs the commit it explains. With auth off (the local setup), org, team, and person come from the form or from `~/.config/agent-memory/identity`. With auth on, your token sets person, and the page offers the orgs and teams the token allows (from `/v1/whoami`). A note goes to its repo's home server. When the repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them, with each server's own identity fields. A memory that stores a commit, and every git bundle, goes to the home server, where `land` and the git hooks look for kept commits.
 
 What the server answers decides what happens to the bundle:
 

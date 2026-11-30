@@ -33,7 +33,7 @@ import webbrowser
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = Path(__file__).resolve().parent
@@ -2110,6 +2110,7 @@ def approve(
     updates="",
     queue_only=False,
     unless_settled=None,
+    server="",
 ):
     """Send the approved document to the server, or queue it, then delete the bundle.
 
@@ -2135,14 +2136,21 @@ def approve(
         supersedes=supersedes,
         superseded_by=superseded_by,
         updates=updates,
+        server=server,
     )
+    if not queue_only:
+        check_supersedes(url, server_client.token_for(url), body.get("supersedes"), server)
     if bundle.get("tool") == "git" and body.get("commits") and not queue_only:
         recheck_git_bundle(bundle, {"repo": body["repo"], "shas": list(body["commits"])}, kind, domain, text)
     status, answer = deliver(url, "memory", body, queue_only=queue_only, unless_settled=unless_settled)
     shutil.rmtree(session_dir(bundle["tool"], bundle["session_id"]))
     if status == "sent":
-        return {"status": "sent", "id": (answer or {}).get("id"), "reason": None}
-    return {"status": "queued", "id": None, "reason": answer}
+        found = {"status": "sent", "id": (answer or {}).get("id"), "reason": None}
+    else:
+        found = {"status": "queued", "id": None, "reason": answer}
+    if server:
+        found["server"] = server
+    return found
 
 
 class AlreadySettled(ValueError):
@@ -2217,8 +2225,13 @@ def approved_request(
     supersedes="",
     superseded_by="",
     updates="",
+    server="",
 ):
     """(server url, POST /v1/memories body) for an approved bundle. Raises ValueError or ConfigError.
+
+    server names one of the route's servers for a session or note bundle (the
+    review page's "send to"); blank means the route's home. A git bundle, a
+    memory that stores a commit, goes to home only: commit dedupe asks home.
 
     The body is checked with the same rules the server uses. It has no id: the
     server builds it. With a token (auth on) the server takes person from the
@@ -2240,6 +2253,10 @@ def approved_request(
     if not remote_repo:
         raise ValueError("remote repo id is required (origin URL or .agent-memory.toml repo=)")
     url, token = server_for(remote_repo)
+    home_url = url
+    server = (server or "").strip()
+    if server:
+        url, token = chosen_server(remote_repo, server, url, token)
     pinned = bool(token)
 
     org = (org or "").strip()
@@ -2289,12 +2306,47 @@ def approved_request(
         updates=updates,
     )
     body = {key: value for key, value in document.items() if key != "id"}
+    if url != home_url and (tool == "git" or body.get("commit") or body.get("commits")):
+        raise ValueError(
+            f"a memory that stores a commit goes to {remote_repo}'s home server, where land and the git hooks "
+            "look for kept commits; choose it in Send to"
+        )
     if pinned:
         del body["person"]
         for field, chosen in (("org", org), ("team", team)):
             if not chosen:
                 del body[field]
     return url, body
+
+
+def chosen_server(remote_repo, name, home_url, home_token):
+    """(url, token) of the server a Send to choice names: one of the repo's route's servers, or ValueError."""
+    routing = server_client.read_routing()
+    route = server_client.route_for(remote_repo, routing)
+    if name == route.home:
+        return home_url, home_token
+    if name not in route.reads():
+        raise ValueError(f"{name} isn't one of {remote_repo}'s servers ({', '.join(route.reads())}), so the memory can't go there")
+    url = routing.servers[name]
+    return url, server_client.token_for(url)
+
+
+def check_supersedes(url, token, supersedes, name):
+    """A memory can supersede only one its own server holds: the server marks the old one only then.
+
+    Refuses with ValueError when the server answers that it doesn't hold it. When
+    the server doesn't answer, Approve queues as usual and nothing is checked."""
+    if not supersedes:
+        return
+    try:
+        found = server_client.Client(url, token, PAGE_TIMEOUT).get_memory(supersedes)
+    except (server_client.ServerError, server_client.ServerUnreachable):
+        return
+    if found is None:
+        raise ValueError(
+            f"{name or url} holds no memory {supersedes}, so this one can't supersede it there. Send it to the "
+            "server that holds it, or leave Supersedes blank."
+        )
 
 
 PAGE = """<!DOCTYPE html>
@@ -2339,6 +2391,21 @@ document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
   var update = function () { note.hidden = Array.from(area.value).length <= limit; };
   area.addEventListener("input", update);
   update();
+});
+// Send to: the identity block of the chosen server is the one sent. Without JS
+// the choice stays off, and the home server's block is sent.
+document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
+  var blocks = choice.form.querySelectorAll("fieldset[data-identity]");
+  var show = function () {
+    blocks.forEach(function (block) {
+      var on = block.getAttribute("data-identity") === choice.value;
+      block.disabled = !on;
+      block.hidden = !on;
+    });
+  };
+  choice.disabled = false;
+  choice.addEventListener("change", show);
+  show();
 });
 </script>
 </body>
@@ -2443,6 +2510,11 @@ def server_view(status, remote):
         url, token = server_client.target(remote or None, config)
     except server_client.ConfigError:
         return False, None
+    return server_who(status, url, token)
+
+
+def server_who(status, url, token):
+    """(pinned, whoami) for one server, asked once per page."""
     whos = status.setdefault("whos", {})
     if url not in whos:
         try:
@@ -2459,11 +2531,15 @@ def _banner(kind, text):
     return f'<p class="banner {kind}">{text}</p>'
 
 
-def render_banner(status, done=""):
+def render_banner(status, done="", sent_to=""):
     """Connected, offline or not configured; what waits in the outbox; and what failed for good."""
     parts = []
     if done in DONE:
         kind, text = DONE[done]
+        if sent_to and done == "sent":
+            text = f"Approved and sent to {sent_to}."
+        elif sent_to and done == "queued":
+            text = f"Approved and queued for {sent_to}: it didn't answer. agent-memory sync sends it."
         parts.append(_banner(kind, html.escape(text)))
     if status is None:
         return "\n".join(parts)
@@ -2550,9 +2626,53 @@ def render_failed(failed):
     )
 
 
-def identity_fields(status, iden, remote=""):
+def send_to_choices(status, remote):
+    """[(name, url, token)] a session or note bundle of remote may go to: its home first, then each other
+    server its route reads that answers and lets this CLI's token write. [] when there is nothing to choose."""
+    if not (status or {}).get("config"):
+        return []
+    try:
+        routing = server_client.read_routing()
+        route = server_client.route_for(remote, routing) if routing else None
+    except server_client.ConfigError:
+        return []
+    if route is None or len(route.reads()) < 2:
+        return []
+    choices = []
+    for name in route.reads():
+        url = routing.servers[name]
+        token = server_client.token_for(url)
+        _pinned, who = server_who(status, url, token)
+        can_write = who is not None and (who.get("auth") == "off" or "write" in (who.get("scopes") or []))
+        if name == route.home or can_write:
+            choices.append((name, url, token))
+    return choices if len(choices) > 1 else []
+
+
+def send_to_fields(status, iden, remote, choices):
+    """The Send to choice and one identity block per server. Without JS the choice stays off, so only home is sent."""
+    options = "".join(
+        f'<option value="{html.escape(name)}"{" selected" if index == 0 else ""}>{html.escape(name)} ({html.escape(url)})'
+        f'{" (home)" if index == 0 else ""}</option>'
+        for index, (name, url, _token) in enumerate(choices)
+    )
+    blocks = []
+    for index, (name, url, token) in enumerate(choices):
+        off = "" if index == 0 else " disabled hidden"
+        blocks.append(
+            f'<fieldset data-identity="{html.escape(name)}"{off}><legend>As on {html.escape(name)}</legend>\n'
+            f"{identity_fields(status, iden, remote, url=url, token=token)}\n</fieldset>"
+        )
+    return (
+        f'<label>Send to <select name="server" data-send-to disabled>{options}</select></label>\n'
+        '<p class="meta">A memory that stores a commit goes to the home server, where commit dedupe looks.</p>\n'
+        + "\n".join(blocks)
+    )
+
+
+def identity_fields(status, iden, remote="", url=None, token=None):
     """Organization, team and person. With a token the server pins person, and org and team to its lists."""
-    pinned, who = server_view(status, remote)
+    pinned, who = server_who(status, url, token) if url else server_view(status, remote)
     if pinned:
         who = who or {}
         if who.get("auth") == "on":
@@ -2582,7 +2702,7 @@ def identity_fields(status, iden, remote=""):
     )
 
 
-def render_page(items, include_all, status=None, done=""):
+def render_page(items, include_all, status=None, done="", sent_to=""):
     lead = "Sessions whose work is on the default branch, plus anything you pinned."
     if include_all:
         lead = "Every inbox bundle."
@@ -2660,8 +2780,10 @@ def render_page(items, include_all, status=None, done=""):
                 )
                 + "</select></label>"
             )
+            choices = send_to_choices(status, rr_default) if item.get("tool") != "git" else []
+            who_fields = send_to_fields(status, iden, rr_default, choices) if choices else identity_fields(status, iden, rr_default)
             extra_fields = f"""
-{identity_fields(status, iden, rr_default)}
+{who_fields}
 <label>Occurred at <input name="occurred_at" type="text" value="{occurred_default}"></label>
 <label>Remote repo id <input name="remote_repo" type="text" value="{remote_d}" placeholder="github.com/owner/repo"></label>
 {record_block}
@@ -2702,7 +2824,7 @@ def render_page(items, include_all, status=None, done=""):
     body += f'<p><a href="{href}">{toggle}</a></p>'
     return (
         PAGE.replace("__LEAD__", html.escape(lead))
-        .replace("__BANNER__", render_banner(status, done))
+        .replace("__BANNER__", render_banner(status, done, sent_to))
         .replace("__ITEMS__", body)
     )
 
@@ -2746,7 +2868,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         query = parse_qs(urlparse(self.path).query)
         include_all = query.get("all", ["0"])[0] == "1"
         done = query.get("done", [""])[0]
-        self._send(200, render_page(offered(include_all), include_all, page_status(), done))
+        sent_to = query.get("to", [""])[0]
+        self._send(200, render_page(offered(include_all), include_all, page_status(), done, sent_to))
 
     def do_POST(self):
         if not self._host_ok():
@@ -2779,8 +2902,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     supersedes=form.get("supersedes", ""),
                     superseded_by=form.get("superseded_by", ""),
                     updates=form.get("updates", ""),
+                    server=form.get("server", ""),
                 )
                 done = result["status"]
+                if result.get("server"):
+                    done += "&to=" + quote(result["server"], safe="")
             elif path == "/reject":
                 done = "rejected-queued" if reject_bundle(bundle) == "queued" else "rejected"
             else:
