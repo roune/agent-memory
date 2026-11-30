@@ -75,7 +75,7 @@ More ways, and the details, are in [deploy.md](docs/deploy.md#other-ways-to-inst
 
 Keep one install. With two on `PATH`, plain `agent-memory` runs whichever comes first.
 
-`setup` writes the release's `compose.yaml` into `~/.local/share/agent-memory/server/` (`--dir` picks another folder), pulls the published image `ghcr.io/roune/agent-memory-server` and Qdrant, starts them, waits for `/v1/health`, and writes `~/.config/agent-memory/server` with `url = http://127.0.0.1:8765` if that file is missing. Auth is off locally, and only loopback can reach the server. After you upgrade the CLI, run `agent-memory setup` again: it keeps your data and moves the server to the new version.
+`setup` writes the release's `compose.yaml` into `~/.local/share/agent-memory/server/` (`--dir` picks another folder), pulls the published image `ghcr.io/roune/agent-memory-server` and Qdrant, starts them, waits for `/v1/health`, and, when the CLI has no config, writes `~/.config/agent-memory/servers.toml` with the server `default` at `http://127.0.0.1:8765` and a `*` route to it. Auth is off locally, and only loopback can reach the server. After you upgrade the CLI, run `agent-memory setup` again: it keeps your data and moves the server to the new version.
 
 To work on agent-memory itself, use a clone. The CLI then runs the clone's code, and the server is built from it:
 

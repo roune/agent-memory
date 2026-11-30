@@ -2837,15 +2837,22 @@ def warn_server_version():
         return
     if routing is None:
         return
-    # Each server once, the ones routes use first; one that doesn't answer says nothing.
-    used = [routing.servers[name] for route in routing.routes for name in route.reads()]
-    urls = list(dict.fromkeys(used + sorted(routing.servers.values())))
-    for url in urls:
+    # Each server a route uses, once, all at once: the whole check costs one page timeout at most.
+    # One that doesn't answer says nothing.
+    urls = list(dict.fromkeys(routing.servers[name] for route in routing.routes for name in route.reads()))
+
+    def line_for(url):
         try:
             health = server_client.Client(url, server_client.token_for(url), PAGE_TIMEOUT).health()
-            line = server_client.version_line(health, cli_version(), url)
+            return server_client.version_line(health, cli_version(), url)
         except (server_client.ConfigError, server_client.ServerError, server_client.ServerUnreachable, OSError):
-            continue
+            return ""
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=max(1, len(urls))) as pool:
+        lines = list(pool.map(line_for, urls))
+    for line in lines:
         if line:
             print(line, file=sys.stderr)
 
@@ -3551,7 +3558,7 @@ def list_from_server(args, config):
                 raise SystemExit(f"there is no server named {name!r}: agent-memory server list shows them")
             token = server_client.token_for(url, config)
         else:
-            remote = remote or (args.repo or "").strip() or git_remote_repo_id(os.getcwd())
+            remote = remote or (args.repo or "").strip() or git_remote_repo_id(git_root(os.getcwd()))
             url, token = server_client.target(remote or None, config)
         filters = {name: getattr(args, name) for name in LIST_FILTERS}
         hits = server_client.Client(url, token).list_memories(**filters)
@@ -3661,24 +3668,26 @@ def describe_caller(who):
 
 
 def editor_servers(config):
-    """[(name, url, token, auth on)] for every distinct server, checked with /v1/whoami first."""
+    """([(name, url, token, auth on)], [(name, url, why)]): the servers to register, checked with /v1/whoami
+    first, and the ones skipped. A server that doesn't answer, or whose token can't mint an editor token (a
+    read-only token another owner gave you), is skipped with a line; its entry, if any, is left as it is."""
     entries = editors.server_entries(config)
     names = {url: name for name, url in entries}
-    found = []
+    found, skipped = [], []
     for _name, url in entries:
         token = server_client.token_for(url, config)
         try:
             who = server_client.Client(url, token).whoami()
         except (server_client.ServerError, server_client.ServerUnreachable) as error:
-            raise SystemExit(f"{url}: {server_client.explain(error)}") from None
+            skipped.append((names[url], url, server_client.explain(error)))
+            continue
         auth_on = who.get("auth") == "on"
         if auth_on and not {"read", "write"} <= set(who.get("scopes") or []):
-            raise SystemExit(
-                f"{url}: an editor token is minted from a token with the read and write scopes, and this one has "
-                f"{', '.join(who.get('scopes') or []) or 'none'}. Connect with your laptop's token, then run this again."
-            )
+            scopes = ", ".join(who.get("scopes") or []) or "none"
+            skipped.append((names[url], url, f"its token has {scopes}, and an editor token is minted from one with read and write"))
+            continue
         found.append((names[url], url, token if auth_on else None, auth_on))
-    return found
+    return found, skipped
 
 
 def connect_editors(args):
@@ -3698,8 +3707,14 @@ def connect_editors(args):
         return 0
     if config is None:
         raise SystemExit("no server is configured: run agent-memory connect --url <server> first")
-    servers = editor_servers(config)
-    names = [name for name, *_ in servers]
+    servers, skipped = editor_servers(config)
+    if not servers:
+        lines = "; ".join(f"{name} ({url}): {why}" for name, url, why in skipped)
+        raise SystemExit(f"no server can get an editor entry: {lines}")
+    for name, url, why in skipped:
+        print(f"skipped {name} ({url}): {why}")
+    # A skipped server keeps the entry it has: it isn't stale, only unchecked now.
+    names = [name for name, *_ in servers] + [name for name, _url, _why in skipped]
 
     # What each file holds now, so the preview says what changes and nothing is read twice.
     plan = []
@@ -3751,6 +3766,7 @@ def connect_editors(args):
         failures += failed
         # That includes an entry under an old name: it stays until its server's new entry is written.
         missed = {editors.mcp_url(url) for name, url, _token, _auth in servers if name not in add}
+        missed |= {editors.mcp_url(url) for _name, url, _why in skipped}
         stale = [name for name in stale if (record.get(tool, {}).get(name) or {}).get("url") not in missed]
         if not add and not stale:
             print(f"{tool}: nothing written")
@@ -4087,7 +4103,7 @@ def route_list(args):
 def route_show(args):
     target = args.target or os.getcwd()
     if os.path.isdir(target):
-        remote = git_remote_repo_id(target)
+        remote = git_remote_repo_id(git_root(target))
         if not remote:
             raise SystemExit(f"{target} has no origin remote and no repo = in .agent-memory.toml, so it has no remote id")
     else:

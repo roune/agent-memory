@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start Qdrant and the agent-memory server, wait for /v1/health, and point the
-# CLI at the server: ~/.config/agent-memory/server, if it is missing.
+# CLI at the server: ~/.config/agent-memory/servers.toml, when the CLI has no config.
 # No account, no client library. Only the server's port is published, on
 # 127.0.0.1:8765; Qdrant is reachable only from the server.
 

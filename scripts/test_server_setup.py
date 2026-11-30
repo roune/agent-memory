@@ -936,6 +936,38 @@ class NamedServerTest(SetupCase):
         self.assertNotIn("No route uses it", out)
         self.assertFalse((self.config / "servers.toml").exists(), "nothing changed, so nothing is written")
 
+    def test_the_default_server_the_cli_already_has_under_another_name_is_named(self):
+        # deploy.md's team server and local one: default is the team server, personal is this one.
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "servers.toml").write_text(
+            "[servers.default]\nurl = 'https://memory.acme.internal'\n[servers.personal]\nurl = 'http://127.0.0.1:8765'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'default'\n[[routes]]\nrepo = 'github.com/me/*'\nhome = 'personal'\n"
+        )
+        before = (self.config / "servers.toml").read_bytes()
+        out = self.succeed()
+        self.assertIn("The CLI already has this server, as personal.", out)
+        self.assertNotIn("agent-memory connect --url", out)
+        self.assertNotIn("doesn't offer", out)
+        self.assertEqual((self.config / "servers.toml").read_bytes(), before)
+
+    def test_routes_that_dont_use_this_server_get_both_ways_to_add_it(self):
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "servers.toml").write_text(
+            "[servers.default]\nurl = 'https://memory.acme.internal'\n[[routes]]\nrepo = '*'\nhome = 'default'\n"
+        )
+        before = (self.config / "servers.toml").read_bytes()
+        out = self.succeed()
+        self.assertIn("agent-memory server add local --url http://127.0.0.1:8765, then agent-memory route set '<repo pattern>' local", out)
+        self.assertIn("To send every repo here instead: agent-memory connect --url http://127.0.0.1:8765", out)
+        self.assertEqual((self.config / "servers.toml").read_bytes(), before)
+
+    def test_a_named_server_first_then_the_default_one_routes_everything_to_the_default(self):
+        self.succeed(name="globex", port=8766)
+        out = self.succeed()
+        self.assertIn("Added the server default (http://127.0.0.1:8765)", out)
+        self.assertEqual(server_setup.server_client.target("github.com/any/repo"), ("http://127.0.0.1:8765", None))
+        self.assertEqual(self.routing().servers, {"default": "http://127.0.0.1:8765", "globex": "http://127.0.0.1:8766"})
+
     def test_a_name_the_cli_gives_another_url_is_left_alone(self):
         self.config.mkdir(parents=True, exist_ok=True)
         (self.config / "servers.toml").write_text("[servers.globex]\nurl = 'https://memory.globex.example'\n")

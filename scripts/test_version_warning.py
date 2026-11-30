@@ -130,6 +130,17 @@ class ReviewWarningTest(Case):
         self.assertIn(f"the server at {self.server.url} runs 0.2.0", said)
         self.assertEqual(said.count("this CLI is"), 2)
 
+    def test_a_server_no_route_uses_isnt_asked(self):
+        unused = StubServer()
+        self.addCleanup(unused.close)
+        unused.version = "0.1.0"
+        (self.config / "servers.toml").write_text(
+            f"[servers.default]\nurl = '{self.server.url}'\n[servers.unused]\nurl = '{unused.url}'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'default'\n"
+        )
+        self.review()
+        self.assertEqual(health_calls(unused), [])
+
     def test_a_missing_version_says_older_than_0_2_0(self):
         self.assertIn("runs a version older than 0.2.0", self.review())
 

@@ -981,6 +981,21 @@ class ListTest(HomeCase):
         run_cli(agent_memory.list_memories, **self.list_args(repo=REPO))
         self.assertEqual(len(default.requests), 1)
 
+    def test_a_subfolder_takes_its_repo_roots_remote_id(self):
+        acme, other = self.stub(), self.stub()
+        self.write_config("servers.toml", f"[servers.acme]\nurl = '{acme.url}'\n[servers.other]\nurl = '{other.url}'\n"
+                          "[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n[[routes]]\nrepo = 'github.com/other/*'\nhome = 'other'\n")
+        clone = Path(self.tmp.name) / "clone"
+        (clone / "sub").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", "https://github.com/other/x.git"], check=True)
+        (clone / ".agent-memory.toml").write_text('repo = "github.com/acme/x"\n')
+        with mock.patch.object(os, "getcwd", return_value=str(clone / "sub")):
+            run_cli(agent_memory.list_memories, **self.list_args())
+        self.assertEqual((len(acme.requests), other.requests), (1, []))
+        code, out = run_cli(agent_memory.route_show, target=str(clone / "sub"))
+        self.assertTrue(out.startswith("github.com/acme/x matches github.com/acme/*"), out)
+
     def test_server_asks_that_server_by_name(self):
         acme, studio = self.stub(token="am_acme"), self.stub()
         self.write_config("servers.toml", f"[servers.acme]\nurl = '{acme.url}'\n[servers.studio]\nurl = '{studio.url}'\n"

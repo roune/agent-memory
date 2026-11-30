@@ -805,6 +805,8 @@ def connect_cli(deps):
             written = server_client.add_default_server(URL)
             deps.out(f"Wrote {written}, so the CLI sends approved memories to {URL}.")
             return CliConfig(True)
+        if server_client.routes_path().exists():
+            return connect_cli_routes(deps)
         config = server_client.read_config()
     except server_client.ConfigError as error:
         deps.out(f"Left {path} as it is: {error}.")
@@ -823,9 +825,46 @@ def connect_cli(deps):
         deps.out(f"Left {path} as it is. It already points at {config['url']}.")
         return CliConfig(True)
     deps.out(f"Left {path} as it is. It points the CLI at {config['url']}, not at this server.")
-    deps.out(f"To use this server instead, run: agent-memory connect --url {URL}")
+    say_how_to_add(deps)
     # connect --editor registers the servers the CLI's config names, which isn't this one.
     return CliConfig(False, "the CLI points at another server")
+
+
+def say_how_to_add(deps):
+    """Two ways to use this server: beside the others, or for every repo. Never only the second."""
+    deps.out(f"To add it beside them: agent-memory server add local --url {URL}, then agent-memory route set '<repo pattern>' local")
+    deps.out(f"To send every repo here instead: agent-memory connect --url {URL}")
+
+
+def connect_cli_routes(deps):
+    """The default server, when the CLI's config is servers.toml.
+
+    A server of the CLI that already is this one is named. A config that routes
+    nothing (a named server set up first) gets this server and a * route to it.
+    Otherwise the routes are left alone, and setup says how to add it."""
+    path = server_client.routes_path()
+    try:
+        routing = server_client.read_routing()
+    except server_client.ConfigError as error:
+        deps.out(f"Left {path} as it is: {error}.")
+        return CliConfig(False, "the CLI's server config can't be read")
+    known = [name for name, url in sorted(routing.servers.items()) if url in SAME_SERVER]
+    if known:
+        deps.out(f"The CLI already has this server, as {known[0]}.")
+        return CliConfig(True)
+    if not routing.routes:
+        name = server_client.DEFAULT_SERVER if server_client.DEFAULT_SERVER not in routing.servers else "local"
+        routing.servers[name] = URL
+        routing.routes.append(server_client.Route("*", name))
+        try:
+            server_client.write_routing(routing)
+        except (OSError, server_client.ConfigError) as error:
+            return CliConfig(False, f"setup couldn't write {path}", f"The server runs, but setup couldn't write {path}: {error}.")
+        deps.out(f"Added the server {name} ({URL}) to {path}, with a * route: the CLI had no route.")
+        return CliConfig(True)
+    deps.out(f"Left {path} as it is. Its routes send repos to other servers.")
+    say_how_to_add(deps)
+    return CliConfig(False, "the CLI's routes don't use this server")
 
 
 def offer_editors(found, cli, options, deps):

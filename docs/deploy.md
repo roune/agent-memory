@@ -141,7 +141,7 @@ Then it writes, pulls and starts:
 - **`.env`** (mode 0600) gets `AGENT_MEMORY_UID` and `AGENT_MEMORY_GID`, which make the server write `data/server` as you. Other lines stay.
 - **`data/server` and `data/qdrant`** are created before Docker starts, because on Linux Docker would create them owned by root.
 - **It runs** `docker compose pull` and `up -d --no-build` as the project `agent-memory-server`, so its containers stay apart from a clone's. Then it waits up to 120 seconds for `/v1/health`.
-- **`~/.config/agent-memory/servers.toml`** is written when the CLI has no config: the server `default` at `http://127.0.0.1:8765`, and a `*` route to it. A config that names another server is left alone, and `setup` prints the `connect --url` command.
+- **`~/.config/agent-memory/servers.toml`** is written when the CLI has no config: the server `default` at `http://127.0.0.1:8765`, and a `*` route to it. A config that already has this server, under any name, is left alone. A `servers.toml` that routes nothing gets this server and a `*` route. Any other config is left alone, and `setup` prints the `server add` and `route set` commands that add this server beside the others, and the `connect --url` command that would send every repo here instead.
 - **It offers the editors.** In a terminal, it asks once whether to run `agent-memory connect --editor` for the editors it found, and `--no-input` skips the question. `connect` shows its diff and asks again.
 
 `data/server/memories.sqlite` in that folder is the store. Back it up. `setup` never runs `docker compose down -v` and never deletes `data/`. It is safe to run again, and running it again is the upgrade step.
@@ -157,7 +157,7 @@ agent-memory setup --list
 
 - **Name and port.** A name is lower-case letters, digits and `-`, at most 32 characters; `default` is the server without `--name`. `--port` is required the first time, and can't be 8765 or another server's port. `--port` without `--name` is refused: the default server keeps 8765.
 - **Where it lives.** The folder is `${XDG_DATA_HOME:-~/.local/share}/agent-memory/server-<name>/`, or the one `--dir` names. The compose project is `agent-memory-server-<name>`. `~/.config/agent-memory/setup` records its folder and port, so a rerun needs only `--name`: `agent-memory setup --name globex`.
-- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. When the CLI's config still names the old URL, setup prints the `connect` commands that point it at the new one.
+- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. Every server of the CLI that named the old URL is pointed at the new one.
 - **One folder per server.** Setup refuses a folder another server uses, the default server's included, because two stacks on one `data/` would share Qdrant's storage.
 - **A server you no longer want:** stop it with its `down` command, then delete its folder. Its name and port are free again, and `setup --list` marks it `folder missing`.
 - **The port reaches compose two ways.** It is written as `AGENT_MEMORY_PORT` in the folder's `.env`, so a `docker compose` command you run by hand there publishes the same port. Setup also passes it to every `docker compose` call, so an `AGENT_MEMORY_PORT` exported in your shell can't move a server. The default server always gets 8765.
