@@ -2,7 +2,7 @@
 
 This repo ships two things: the `agent-memory` CLI and the agent-memory server in Docker.
 
-The CLI files coding-agent sessions and git history into a local inbox (`capture`, `land`, the git hooks). On the review page a person approves or rejects each one (`review`). Approve sends the note to the server. When the server is down the note waits in the outbox, and `sync` sends it. `migrate` copies an old laptop store into the server, and `connect` points the CLI and editors at a server.
+The CLI files coding-agent sessions and git history into a local inbox (`capture`, `land`, the git hooks). On the review page a person approves or rejects each one (`review`). Approve sends the note to the server. When the server is down the note waits in the outbox, and `sync` sends it. `migrate` copies an old laptop store into the server. `connect`, `server` and `route` point the CLI at its servers (each repo writes to one, its home, and may read others), and `connect --editor` points the editors at them.
 
 The server stores approved memories in `memories.sqlite` and takes writes on the `/v1` API. It embeds each write into Qdrant, and answers read-only MCP (`search`, `get`, `list`) over streamable HTTP at `/mcp`.
 

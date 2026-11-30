@@ -50,13 +50,40 @@ agent-memory migrate --dry-run
 agent-memory migrate
 ```
 
-`connect` calls `/v1/whoami` first, and writes nothing if that fails: a server that doesn't answer, a missing token (401), or an unknown one. It then writes `~/.config/agent-memory/server` with mode 0600 and prints who you are connected as. The token is read from stdin, so it never shows up in your shell history or `ps`. `--mode` sets `shared` or `per-repo`; without it, connect keeps the current mode, or takes it from the legacy `database` file.
+`connect` calls `/v1/whoami` first, and writes nothing if that fails: a server that doesn't answer, a missing token (401), or an unknown one. It then writes `~/.config/agent-memory/servers.toml` and prints who you are connected as. The token is read from stdin, so it never shows up in your shell history or `ps`.
+
+`connect --url` is the shorthand for one server: it makes it the server named `default`, and adds a `*` route to it when there is none. `connect --url … --repo <remote id>` adds a server named after the URL's host, and a route for that remote id. `--mode` is accepted and ignored: routes replace modes.
+
+### Several servers: `agent-memory server` and `agent-memory route`
+
+One repo writes to one server, its home, and may read others. See [multi-server-plan.md](multi-server-plan.md) for the design.
+
+```
+agent-memory server add acme     --url https://memory.acme.internal --token-stdin < acme-token.txt
+agent-memory server add studio   --url https://memory.studio.example --token-stdin < studio-token.txt
+agent-memory server add personal --url http://127.0.0.1:8765
+
+agent-memory route set 'github.com/acme/*' acme --read studio
+agent-memory route set '*'                 personal
+
+agent-memory server list           # who answers, as whom, and the routes that use each server
+agent-memory route list
+agent-memory route show            # the route this folder's repo takes: its home and the servers it reads
+```
+
+- **`server add <name> --url <url> [--token-stdin]`** checks the server with `/v1/whoami`, and writes nothing if that fails. A name is lower-case letters, digits and `-`, at most 32 characters. The same name again replaces its URL. With auth off, a token isn't saved. Without `--token-stdin`, a token already saved for that URL is used.
+- **`server list [--json]`** asks each server for `/v1/whoami` and `/v1/health`, two seconds each. It shows who you are connected as, the version, the routes that use the server, and the folder when `agent-memory setup` runs it.
+- **`server remove <name>`** refuses while a route uses the server, and while outbox items wait for its URL. Its token stays in `tokens`.
+- **`route set <pattern> <home> [--read <names>]`**: a pattern is a remote id, a pattern with `*` (which matches `/` too), or `*`. The same pattern again, in any case, replaces the route. The servers must exist.
+- **Which route a repo takes:** an exact remote id first, then the pattern with the longest text before its first `*`, then `*`. Case doesn't matter. Without a `*` route, a repo that no route matches can't be approved: its bundle stays in the inbox, and the review page says which command fixes it.
+- **`route remove <pattern>`**, **`route list [--json]`**, and **`route show [<folder or remote id>]`**.
+- **Writes go to the home server:** Approve, Reject, `land`, the git hooks and session-end auto-approve. The read set is for `agent-memory mcp` (a later PR of the plan).
 
 | File in `~/.config/agent-memory/` | Contents |
 | --- | --- |
-| `server` | `url`, `mode`, and `token` when auth is on. Mode 0600. |
-| `servers` | Per-repo mode: `<remote id> = <server url>`. `connect --url … --repo <remote id>` adds a line. A remote not listed goes to the `server` file's url. |
-| `tokens` | Per-repo mode: `<server url> = <token>`, written by `connect --repo`. Mode 0600. The `server` file's token is used only for its own url. |
+| `servers.toml` | `[servers.<name>] url` and `[[routes]] repo, home, read`. Mode 0600. The CLI writes it; change it with `server` and `route`. |
+| `tokens` | `<server url> = <token>`. Mode 0600. The outbox finds a token here by its item's URL. |
+| `server`, `servers` | The old config: a default server, with `url`, `mode` and `token`, and per-repo `<remote id> = <server url>` lines. Read only while `servers.toml` is missing, as a `default` server with a `*` route, plus a server named after each host and an exact route. The first `server`, `route` or `connect` that writes moves them into `servers.toml` and copies the `server` file's token into `tokens`. Nothing is deleted; from then on they are no longer read, and `review`, `land`, `list` and `sync` say so once. |
 | `database`, `databases` | Legacy. `connect` and `migrate` read the mode from `database`. |
 
 **`migrate`** copies the laptop's `memories.sqlite` into the server. It needs a token with both the admin and read scopes (auth off implies every scope), and it checks that with `/v1/whoami` before sending anything.

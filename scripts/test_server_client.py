@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +32,7 @@ if str(SCRIPTS) not in sys.path:
 import agent_memory
 import editors
 import memory_migrate
+import outbox
 import server_client
 import store_core
 from stub_server import StubServer
@@ -463,19 +465,27 @@ def connect(url, stdin="", token_stdin=False, mode=None, repo=""):
 
 
 class ConnectTest(HomeCase):
-    def test_connect_with_a_token_writes_the_server_file_0600(self):
+    """connect --url and --repo, the shorthand over servers.toml."""
+
+    def test_connect_with_a_token_writes_servers_toml_and_keeps_the_token_in_tokens(self):
         stub = self.stub(token="am_t")
         code, out = connect(stub.url + "/", stdin="am_t\n", token_stdin=True)
         self.assertEqual(code, 0)
         self.assertEqual(server_client.read_config(), {"url": stub.url, "token": "am_t", "mode": "shared"})
-        self.assertEqual(mode_bits(self.config / "server"), 0o600)
+        self.assertEqual(mode_bits(self.config / "servers.toml"), 0o600)
+        self.assertEqual(mode_bits(self.config / "tokens"), 0o600)
+        self.assertNotIn("am_t", (self.config / "servers.toml").read_text())
+        self.assertFalse((self.config / "server").exists(), "connect no longer writes the old server file")
+        routing = server_client.read_routing()
+        self.assertEqual(routing.servers, {"default": stub.url})
+        self.assertEqual([(route.repo, route.home) for route in routing.routes], [("*", "default")])
         self.assertIn("as tester in Org/Team, scopes: read, write", out)
 
     def test_connect_with_auth_off(self):
         stub = self.stub()
         code, out = connect(stub.url)
         self.assertEqual(code, 0)
-        self.assertNotIn("token", (self.config / "server").read_text())
+        self.assertFalse((self.config / "tokens").exists())
         self.assertIn("auth is off", out)
 
     def test_nothing_is_written_when_the_check_fails(self):
@@ -486,23 +496,210 @@ class ConnectTest(HomeCase):
             connect(stub.url, stdin="am_wrong\n", token_stdin=True)
         with self.assertRaisesRegex(SystemExit, "empty line"):
             connect(stub.url, stdin="\n", token_stdin=True)
+        with self.assertRaisesRegex(SystemExit, "may use \\* as a wildcard"):
+            connect(stub.url, repo="github.com/x/?")
         stub.close()
         with self.assertRaisesRegex(SystemExit, "did not answer"):
             connect(stub.url)
-        self.assertFalse((self.config / "server").exists())
+        self.assertFalse(self.config.exists() and any(self.config.iterdir()))
 
-    def test_the_legacy_mode_carries_over_and_repo_maps_a_remote(self):
-        self.write_config("database", "mode = per-repo\n")
+    def test_repo_adds_a_server_and_a_route_without_a_mode(self):
         default, team = self.stub(), self.stub(token="am_team")
-        with self.assertRaisesRegex(SystemExit, "per-repo mode"):
-            connect(team.url, stdin="am_team\n", token_stdin=True, repo=REPO)
         connect(default.url)
-        self.assertEqual(server_client.read_config()["mode"], "per-repo")
-        code, out = connect(team.url, stdin="am_team\n", token_stdin=True, repo=REPO)
+        code, out = connect(team.url, stdin="am_team\n", token_stdin=True, repo=REPO, mode="per-repo")
         self.assertEqual(code, 0)
+        self.assertIn("--mode is ignored", out)
         self.assertEqual(server_client.target(REPO), (team.url, "am_team"))
         self.assertEqual(server_client.target(OTHER), (default.url, None))
-        self.assertEqual(server_client.read_config()["url"], default.url, "--repo leaves the server file alone")
+        self.assertEqual(server_client.read_config()["url"], default.url, "--repo leaves the default server alone")
+
+    def test_url_replaces_the_default_server_and_says_when_star_goes_elsewhere(self):
+        first, second, third = self.stub(), self.stub(), self.stub()
+        connect(first.url)
+        connect(second.url)
+        self.assertEqual(server_client.read_routing().servers, {"default": second.url})
+        self.write_config("servers.toml", f"[servers.other]\nurl = '{third.url}'\n[[routes]]\nrepo = '*'\nhome = 'other'\n")
+        code, out = connect(first.url)
+        self.assertIn("the * route sends repos to other; to send them here, run: agent-memory route set '*' default", out)
+        self.assertEqual(server_client.target(REPO), (third.url, None))
+
+    def test_the_first_write_moves_the_old_files(self):
+        team, default = self.stub(token="am_team"), self.stub(token="am_old")
+        self.write_config("server", f"url = {default.url}\ntoken = am_old\nmode = per-repo\n")
+        self.write_config("servers", f"{OTHER} = {team.url}\n")
+        self.write_config("tokens", f"{team.url} = am_team\n")
+        before = (self.config / "server").read_text()
+        code, out = connect(team.url, stdin="am_team\n", token_stdin=True, repo=REPO)
+        self.assertEqual(code, 0)
+        self.assertIn("moved the CLI's config into", out)
+        self.assertEqual((self.config / "server").read_text(), before, "the old files are left as they were")
+        self.assertEqual(server_client.read_tokens()[default.url], "am_old", "the server file's token moved into tokens")
+        self.assertEqual(server_client.target(OTHER), (team.url, "am_team"))
+        self.assertEqual(server_client.target(REPO), (team.url, "am_team"))
+        self.assertEqual(server_client.target("gitlab.com/x/y"), (default.url, "am_old"))
+        # The old files are no longer read: a change there does nothing.
+        self.write_config("server", "url = http://elsewhere.test\n")
+        self.assertEqual(server_client.target("gitlab.com/x/y"), (default.url, "am_old"))
+        code, out = connect(default.url, stdin="am_old\n", token_stdin=True)
+        self.assertNotIn("moved the CLI's config", out, "the note is printed once, by the write that moved it")
+
+    def test_the_move_keeps_the_token_shared_mode_used(self):
+        # Shared mode never read tokens, so a stale line for the default URL doesn't survive the move.
+        default, team = self.stub(), self.stub(token="am_team")
+        self.write_config("server", f"url = {default.url}\nmode = shared\n")
+        self.write_config("tokens", f"{default.url} = am_stale_from_per_repo\n")
+        self.assertEqual(server_client.target(OTHER), (default.url, None))
+        connect(team.url, stdin="am_team\n", token_stdin=True, repo=REPO)
+        self.assertEqual(server_client.target(OTHER), (default.url, None))
+        self.assertNotIn(default.url, server_client.read_tokens())
+        self.assertEqual(server_client.target(REPO), (team.url, "am_team"))
+
+
+def server_cmd(function, stdin="", **values):
+    return run_cli(function, stdin, **values)
+
+
+class ServerCommandsTest(HomeCase):
+    """agent-memory server add, list and remove."""
+
+    def add(self, name, url, token=None):
+        return server_cmd(agent_memory.server_add, f"{token}\n" if token else "", name=name, url=url, token_stdin=bool(token))
+
+    def test_add_checks_the_server_first_then_writes_it_and_its_token(self):
+        stub = self.stub(token="am_acme")
+        with self.assertRaisesRegex(SystemExit, "connect again with --token-stdin"):
+            self.add("acme", stub.url)
+        self.assertFalse((self.config / "servers.toml").exists())
+        code, out = self.add("acme", stub.url, "am_acme")
+        self.assertEqual(code, 0)
+        self.assertIn(f"added the server acme: {stub.url}", out)
+        self.assertIn("no route uses acme yet", out)
+        self.assertEqual(server_client.read_routing().servers, {"acme": stub.url})
+        self.assertEqual(server_client.read_tokens(), {stub.url: "am_acme"})
+        # Again without --token-stdin: the stored token is used for the check, and kept.
+        code, out = self.add("acme", stub.url)
+        self.assertEqual(code, 0)
+        self.assertEqual(server_client.read_tokens(), {stub.url: "am_acme"})
+
+    def test_a_bad_name_is_refused_and_a_new_url_replaces_the_old(self):
+        one, two = self.stub(), self.stub()
+        with self.assertRaisesRegex(SystemExit, "can't name a server"):
+            self.add("Acme", one.url)
+        self.add("acme", one.url)
+        code, out = self.add("acme", two.url)
+        self.assertIn(f"the server acme is now {two.url} (was {one.url})", out)
+
+    def test_a_read_only_token_is_kept_and_said(self):
+        stub = self.stub(token="am_read", scopes=["read"])
+        code, out = self.add("studio", stub.url, "am_read")
+        self.assertIn("this token can't write: studio can be read, and can't be a route's home", out)
+        self.assertEqual(server_client.read_tokens(), {stub.url: "am_read"})
+
+    def test_list_says_who_answers_and_which_routes_use_each_server(self):
+        acme, down = self.stub(token="am_acme"), self.stub()
+        acme.version = "0.3.0"
+        self.add("acme", acme.url, "am_acme")
+        self.add("old", down.url)
+        server_cmd(agent_memory.route_set, pattern="github.com/acme/*", home="acme", read="old")
+        down.close()
+        code, out = server_cmd(agent_memory.server_list, json=True)
+        rows = {row["name"]: row for row in json.loads(out)}
+        self.assertEqual((rows["acme"]["answers"], rows["acme"]["auth"], rows["acme"]["version"]), (True, "on", "0.3.0"))
+        self.assertEqual(rows["acme"]["routes"], [{"repo": "github.com/acme/*", "as": "home"}])
+        self.assertEqual((rows["old"]["answers"], rows["old"]["routes"]), (False, [{"repo": "github.com/acme/*", "as": "read"}]))
+        self.assertIn("did not answer", rows["old"]["error"])
+        code, out = server_cmd(agent_memory.server_list, json=False)
+        self.assertIn(f"acme  {acme.url}\n  as tester in Org/Team, scopes: read, write, admin; version 0.3.0\n  routes: github.com/acme/* (home)", out)
+        self.assertIn(f"old  {down.url}\n  not answering:", out)
+
+    def test_remove_refuses_while_a_route_or_the_outbox_needs_it(self):
+        stub = self.stub()
+        self.add("acme", stub.url)
+        server_cmd(agent_memory.route_set, pattern="*", home="acme", read="")
+        with self.assertRaisesRegex(SystemExit, "routes use acme: \\* \\(home\\)"):
+            server_cmd(agent_memory.server_remove, name="acme")
+        server_cmd(agent_memory.route_remove, pattern="*")
+        outbox.add(self.state, stub.url, "memory", {"text": "waits"})
+        with self.assertRaisesRegex(SystemExit, "1 outbox item wait for"):
+            server_cmd(agent_memory.server_remove, name="acme")
+        for path in outbox.root(self.state).glob("*.json"):
+            path.unlink()
+        code, out = server_cmd(agent_memory.server_remove, name="acme")
+        self.assertIn(f"removed the server acme ({stub.url})", out)
+        self.assertEqual(server_client.read_routing().servers, {})
+        with self.assertRaisesRegex(SystemExit, "no server named 'acme'"):
+            server_cmd(agent_memory.server_remove, name="acme")
+
+
+class RouteCommandsTest(HomeCase):
+    """agent-memory route set, remove, list and show."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config("servers.toml", "[servers.acme]\nurl = 'http://acme.test'\n[servers.studio]\nurl = 'http://studio.test'\n")
+
+    def route(self, function, **values):
+        return server_cmd(function, **values)
+
+    def test_set_adds_replaces_and_checks_the_names(self):
+        code, out = self.route(agent_memory.route_set, pattern="github.com/acme/*", home="acme", read="studio, acme")
+        self.assertEqual(out, "route github.com/acme/*: home acme (http://acme.test), reads acme, studio\n")
+        self.route(agent_memory.route_set, pattern="GitHub.com/ACME/*", home="studio", read="")
+        routes = server_client.read_routing().routes
+        self.assertEqual([(route.repo, route.home, route.read) for route in routes], [("GitHub.com/ACME/*", "studio", [])])
+        with self.assertRaisesRegex(SystemExit, "no server named 'web'"):
+            self.route(agent_memory.route_set, pattern="*", home="web", read="")
+        with self.assertRaisesRegex(SystemExit, "no server named 'web'"):
+            self.route(agent_memory.route_set, pattern="*", home="acme", read="web")
+        with self.assertRaisesRegex(SystemExit, "may use \\* as a wildcard"):
+            self.route(agent_memory.route_set, pattern="github.com/a?", home="acme", read="")
+
+    def test_list_remove_and_the_strict_note(self):
+        self.route(agent_memory.route_set, pattern="github.com/acme/*", home="acme", read="studio")
+        self.route(agent_memory.route_set, pattern="*", home="studio", read="")
+        code, out = self.route(agent_memory.route_list, json=True)
+        self.assertEqual(json.loads(out), [
+            {"repo": "github.com/acme/*", "home": "acme", "reads": ["acme", "studio"]},
+            {"repo": "*", "home": "studio", "reads": ["studio"]},
+        ])
+        code, out = self.route(agent_memory.route_remove, pattern="*")
+        self.assertIn("there is no * route: a repo that no route matches can't be approved", out)
+        code, out = self.route(agent_memory.route_list, json=False)
+        self.assertIn("github.com/acme/*  home acme  reads acme, studio", out)
+        self.assertIn("there is no * route", out)
+        with self.assertRaisesRegex(SystemExit, "there is no route"):
+            self.route(agent_memory.route_remove, pattern="*")
+
+    def test_show_takes_a_remote_id_or_a_folder(self):
+        self.route(agent_memory.route_set, pattern="github.com/acme/*", home="acme", read="studio")
+        code, out = self.route(agent_memory.route_show, target="github.com/acme/api")
+        self.assertEqual(out, "github.com/acme/api matches github.com/acme/*\n  home: acme (http://acme.test)\n  reads: acme, studio\n")
+        clone = Path(self.tmp.name) / "clone"
+        clone.mkdir()
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", "git@github.com:acme/web.git"], check=True)
+        code, out = self.route(agent_memory.route_show, target=str(clone))
+        self.assertTrue(out.startswith("github.com/acme/web matches github.com/acme/*\n"), out)
+        with self.assertRaisesRegex(SystemExit, "no route sends gitlab.com/x/y"):
+            self.route(agent_memory.route_show, target="gitlab.com/x/y")
+
+    def test_the_old_files_are_listed_and_moved_by_the_first_change(self):
+        (self.config / "servers.toml").unlink()
+        self.write_config("server", "url = http://old.test\ntoken = am_old\n")
+        code, out = self.route(agent_memory.route_list, json=False)
+        self.assertIn("*  home default  reads default", out)
+        self.assertIn("read from the old server and servers files", out)
+        code, out = self.route(agent_memory.route_set, pattern=REPO, home="default", read="")
+        self.assertIn("moved the CLI's config into", out)
+        self.assertEqual(server_client.read_tokens(), {"http://old.test": "am_old"})
+        self.assertEqual(agent_memory.server_for(REPO), ("http://old.test", "am_old"))
+
+    def test_without_any_config_the_reads_say_how_to_start(self):
+        (self.config / "servers.toml").unlink()
+        with self.assertRaisesRegex(SystemExit, "no agent-memory server is configured"):
+            self.route(agent_memory.route_list, json=False)
+        with self.assertRaisesRegex(SystemExit, "no server named 'acme'"):
+            self.route(agent_memory.route_set, pattern="*", home="acme", read="")
 
 
 def migrate(dry_run=False, client_for=None):
