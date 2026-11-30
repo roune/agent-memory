@@ -443,7 +443,7 @@ A local, read-only MCP server that an editor will start in C4b. In this PR it's 
 - **Other commands:**
   - `--print` prints the entries and mints nothing that would revoke a written token, as today.
   - `uninstall` removes the entry, prints a revoke command for each id in `read-tokens.json`, and deletes that file.
-  - `agent-memory install` rewrites the stdio entries it recorded along with the hooks, so a mise upgrade or a switch of install method that moves the command keeps the entries working.
+  - `agent-memory install` rewrites the stdio entries it recorded along with the hooks, so the entries keep working when the command moves: after an upgrade through mise, or a switch to another install method.
 - **Unchanged:** this repo's `.mcp.json` keeps `agent-memory-dev`, the HTTP entry for the local server. The server's `/mcp` stays for direct HTTP clients.
 - **Before it merges, Miguel runs a probe in each editor.**
   - The probe is a tiny stdio server that logs its working folder, the names of its environment variables (with values only for `CLAUDE_PROJECT_DIR` and `PWD`), and its `initialize` traffic.
