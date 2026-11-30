@@ -204,6 +204,8 @@ def parse_routing(text):
             raise _routes_error(f"server {name!r}: a name is lower-case letters, digits and -, at most 32 characters")
         if not isinstance(entry, dict) or "url" not in entry:
             raise _routes_error(f"server {name} needs a url")
+        if not isinstance(entry["url"], str):
+            raise _routes_error(f"server {name}: url must be a string")
         servers[name] = clean_url(entry["url"], f"{routes_path()}: server {name} url")
     routes = []
     seen = set()
@@ -217,6 +219,8 @@ def parse_routing(text):
             raise _routes_error(f"{where} is there twice")
         seen.add(pattern.lower())
         home = entry.get("home")
+        if not isinstance(home, str) or not home:
+            raise _routes_error(f"{where} needs a home: the name of a server under [servers]")
         read = entry.get("read", [])
         if not isinstance(read, list) or not all(isinstance(name, str) for name in read):
             raise _routes_error(f"{where}: read must be a list of server names")
@@ -236,26 +240,46 @@ def _host_name(url):
     return name
 
 
+def _url_key(url):
+    """What makes two URLs one server, as editors.server_urls compares them."""
+    parts = urlsplit(url)
+    return (parts.scheme.lower(), parts.netloc.lower(), parts.path)
+
+
 def _from_old_files(config):
-    """The old server and servers files as a Routing, in memory. None when no server is configured."""
+    """The old server and servers files as a Routing, in memory. None when no server is configured.
+
+    Servers are named in the order editors.entry_names names their MCP entries
+    (sorted by URL, the port and then a number on a clash), so an editor entry
+    keeps its name when these become servers.toml. Only routes servers.toml
+    accepts are made: a servers line whose key holds * ? [ or ] never matched a
+    remote id, and is left out; of two keys that differ only in case, the first
+    in sorted order is kept."""
     if config is None:
         return None
     servers = {DEFAULT_SERVER: config["url"]}
     routes = [Route("*", DEFAULT_SERVER)]
     if config["mode"] == "per-repo":
-        names = {config["url"]: DEFAULT_SERVER}
-        for remote, url in sorted(read_servers().items()):
-            if url not in names:
-                name, parts = _host_name(url), urlsplit(url)
-                if name in servers and parts.port:
-                    name = f"{name}-{parts.port}"[:32]
-                base, count = name, 2
-                while name in servers:
-                    suffix = f"-{count}"
-                    name, count = f"{base[: 32 - len(suffix)]}{suffix}", count + 1
-                names[url] = name
-                servers[name] = url
-            routes.append(Route(remote, names[url]))
+        mapped = read_servers()
+        names = {_url_key(config["url"]): DEFAULT_SERVER}
+        for url in sorted(set(mapped.values())):
+            if _url_key(url) in names:
+                continue
+            name, parts = _host_name(url), urlsplit(url)
+            if name in servers and parts.port:
+                name = f"{name}-{parts.port}"[:32]
+            base, count = name, 2
+            while name in servers:
+                suffix = f"-{count}"
+                name, count = f"{base[: 32 - len(suffix)]}{suffix}", count + 1
+            names[_url_key(url)] = name
+            servers[name] = url
+        seen = set()
+        for remote, url in sorted(mapped.items()):
+            if any(character in remote for character in "*?[]") or remote.lower() in seen:
+                continue
+            seen.add(remote.lower())
+            routes.append(Route(remote, names[_url_key(url)]))
     return Routing(servers, routes, "old files")
 
 
@@ -300,14 +324,19 @@ def route_for(remote_id, routing):
 def target(remote_id=None, config=None):
     """(url, token) of the server a repo's memories go to, its route's home, or None when no server is configured.
 
-    config is the old server file, as read_config() returns it. It is used only
-    when servers.toml is missing. The token is the one tokens names for that
-    url, else the server file's when the url is the same.
+    config is the old server file, as read_config() returns it. Without
+    servers.toml it is the routes; with it, it only gives its token for its own
+    url. The token is the one tokens names for that url, else the server
+    file's when the url is the same. With only the old files, in shared mode or
+    for no remote id, it is the server file's own token, as it always was.
     """
     config = config if config is not None else read_config()
     routing = read_routing(config)
     if routing is None:
         return None
+    if routing.source == "old files" and (config["mode"] == "shared" or not remote_id):
+        # As before routes: the server file's url and its own token. tokens isn't read here.
+        return config["url"], config["token"]
     url = routing.servers[route_for(remote_id, routing).home]
     token = read_tokens().get(url)
     if token is None and config is not None and url == config["url"]:

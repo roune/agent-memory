@@ -29,6 +29,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import agent_memory
+import editors
 import memory_migrate
 import server_client
 import store_core
@@ -278,6 +279,10 @@ class RoutingTest(HomeCase):
             ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nhome = 'a'\n", "a route needs a repo"),
             ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\nhome = 'a'\n[[routes]]\nrepo = 'X'\nhome = 'a'\n", "route X is there twice"),
             ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\nhome = 'a'\nread = 'a'\n", "read must be a list"),
+            ("[servers.a]\nurl = 8765\n", "server a: url must be a string"),
+            ("[servers.a]\nurl = ['http://a.test']\n", "server a: url must be a string"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\nhome = ['a']\n", "route x needs a home"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\n", "route x needs a home"),
         ]
         for text, said in cases:
             with self.subTest(said=said):
@@ -322,9 +327,39 @@ class RoutingTest(HomeCase):
     def test_two_old_urls_on_one_host_get_the_port_in_the_name(self):
         self.write_config("server", "url = http://127.0.0.1:8765\nmode = per-repo\n")
         self.write_config("servers", f"{REPO} = http://a.test:8001\n{OTHER} = http://a.test:8002\n")
-        # Remotes are converted in sorted order: github.com/example/other (8002) gets the plain name.
+        # Named in sorted URL order, as editors.entry_names names their MCP entries: 8001 gets the plain name.
         servers = self.routing().servers
-        self.assertEqual(servers, {"default": "http://127.0.0.1:8765", "a-test": "http://a.test:8002", "a-test-8001": "http://a.test:8001"})
+        self.assertEqual(servers, {"default": "http://127.0.0.1:8765", "a-test": "http://a.test:8001", "a-test-8002": "http://a.test:8002"})
+        names = editors.entry_names(["http://127.0.0.1:8765", *sorted(set(server_client.read_servers().values()))])
+        self.assertEqual(names["http://a.test:8001"], "agent-memory-a-test")
+        self.assertEqual(names["http://a.test:8002"], "agent-memory-a-test-8002")
+
+    def test_the_old_files_token_comes_first_in_shared_mode_and_for_no_remote(self):
+        # A tokens line left from an earlier per-repo setup isn't read in shared mode, as before routes.
+        self.write_config("server", "url = https://memory.team.example\nmode = shared\n")
+        self.write_config("tokens", "https://memory.team.example = am_old_from_per_repo\n")
+        self.assertEqual(server_client.target(REPO), ("https://memory.team.example", None))
+        self.assertEqual(agent_memory.server_for(REPO), ("https://memory.team.example", None))
+        self.write_config("server", "url = https://memory.team.example\ntoken = am_server\nmode = per-repo\n")
+        self.assertEqual(server_client.target(None), ("https://memory.team.example", "am_server"))
+        # A mapped remote in per-repo mode reads tokens first, as before.
+        self.write_config("servers", f"{REPO} = https://memory.team.example\n")
+        self.assertEqual(server_client.target(REPO), ("https://memory.team.example", "am_old_from_per_repo"))
+
+    def test_the_conversion_makes_only_routes_servers_toml_accepts(self):
+        self.write_config("server", "url = http://127.0.0.1:8765\nmode = per-repo\n")
+        self.write_config(
+            "servers",
+            "github.com/foo/bar = http://a.test\ngithub.com/Foo/Bar = http://b.test\ngithub.com/acme/* = http://c.test\n",
+        )
+        routing = self.routing()
+        self.assertEqual([route.repo for route in routing.routes], ["*", "github.com/Foo/Bar"])
+        # What it holds can be written as servers.toml and read back.
+        lines = [f"[servers.{name}]\nurl = '{url}'" for name, url in routing.servers.items()]
+        lines += [f"[[routes]]\nrepo = '{route.repo}'\nhome = '{route.home}'" for route in routing.routes]
+        server_client.parse_routing("\n".join(lines))
+        # A key with * never matched a remote id, and still doesn't.
+        self.assertEqual(server_client.target("github.com/acme/web"), ("http://127.0.0.1:8765", None))
 
 
 class ClientTest(HomeCase):
