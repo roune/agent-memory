@@ -134,7 +134,9 @@ def read_config():
         star = next((route for route in routing.routes if route.repo == "*"), None)
         first = star or (routing.routes[0] if routing.routes else None)
         url = routing.servers[first.home] if first else routing.servers[sorted(routing.servers)[0]]
-        return {"url": url, "token": read_tokens().get(url), "mode": "per-repo" if len(routing.servers) > 1 else "shared"}
+        # shared only when every repo goes to one server, as the old shared mode meant.
+        shared = star is not None and all(route.home == star.home for route in routing.routes)
+        return {"url": url, "token": read_tokens().get(url), "mode": "shared" if shared else "per-repo"}
     return read_server_file()
 
 
@@ -198,6 +200,8 @@ class Routing:
     servers: dict
     routes: list
     source: str
+    # Token changes write_routing makes after servers.toml: {url: token, or None to remove}.
+    tokens: dict = field(default_factory=dict)
 
 
 def routes_path():
@@ -348,34 +352,39 @@ def render_routing(routing):
 
 
 def write_routing(routing):
-    """Write servers.toml, mode 0600. What it writes is read back first, so a broken file is never left."""
+    """Write servers.toml, mode 0600, then the token changes routing holds.
+
+    What it writes is read back first, so a broken file is never left. A
+    command that fails before this call has written nothing, tokens included."""
     text = render_routing(routing)
     parse_routing(text)
     _write_private(routes_path(), text)
+    for url, token in routing.tokens.items():
+        save_token(url, token)
     return routes_path()
 
 
 def editable_routing():
-    """(Routing to change, moved) for a command that writes the config.
+    """(Routing to change, moved) for a command that writes the config. It writes nothing itself.
 
-    Without servers.toml, the old files are converted as read_routing does, the
-    server file's token is copied into tokens (connect wrote it only there),
-    and moved is True: the caller's write creates servers.toml, and the old
-    files are no longer read. Nothing is deleted."""
+    Without servers.toml, the old files are converted as read_routing does, and
+    moved is True: the caller's write_routing creates servers.toml, and the old
+    files are no longer read. The default server's token goes into tokens then,
+    since servers.toml finds a token by URL there alone: in shared mode the
+    server file's own (a stale tokens line, which shared mode never read, is
+    replaced or removed); in per-repo mode a tokens line for that URL wins, as
+    it did for a mapped remote. Nothing else is deleted."""
     if routes_path().is_file():
         return read_routing(), False
     config = read_server_file()
     routing = _from_old_files(config) or Routing({}, [], str(routes_path()))
     if config is not None:
-        # servers.toml finds a token by URL in tokens alone, so the default server's token goes there:
-        # in shared mode the server file's own (a stale tokens line was never read there, so it goes),
-        # in per-repo mode a tokens line for that URL wins, as it did for a mapped remote.
         held = read_tokens()
         if config["mode"] == "shared" or config["url"] not in held:
             if config["token"]:
-                _set_line("tokens", config["url"], config["token"], private=True)
+                routing.tokens[config["url"]] = config["token"]
             elif config["url"] in held:
-                _set_line("tokens", config["url"], None, private=True)
+                routing.tokens[config["url"]] = None
     return routing, config is not None
 
 

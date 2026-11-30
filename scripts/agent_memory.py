@@ -3807,23 +3807,24 @@ def connect_cmd(args):
     if token and who.get("auth") == "off":
         # Approve takes a token to mean the server pins person; with auth off it doesn't.
         print("the server has auth off, so the token is not saved")
-        token = None
     if args.mode:
         print("--mode is ignored: routes decide where each repo goes (agent-memory route list)")
     if remote:
         name = server_client.server_name_for(url, routing)
         routing.servers[name] = url
         server_client.set_route(routing, remote, name)
-        save_routing(routing, moved, url, token)
+        save_routing(routing, moved, url, token, who)
         print(f"{remote} now goes to {url}, the server {name}")
     else:
         name = server_client.DEFAULT_SERVER
+        before = routing.servers.get(name)
         routing.servers[name] = url
         star = next((route for route in routing.routes if route.repo == "*"), None)
         if star is None:
             server_client.set_route(routing, "*", name)
-        save_routing(routing, moved, url, token)
-        print(f"the server {name} is {url}")
+        save_routing(routing, moved, url, token, who)
+        print(f"the server {name} is {url}" + (f" (was {before})" if before and before != url else ""))
+        say_followers(routing, name, before, url)
         if star is not None and star.home != name:
             print(f"the * route sends repos to {star.home}; to send them here, run: agent-memory route set '*' {name}")
     print(f"connected to {url} as {describe_caller(who)}")
@@ -3833,6 +3834,15 @@ def connect_cmd(args):
 
 
 # --- agent-memory server and agent-memory route ----------------------------------
+
+
+def say_followers(routing, name, before, url):
+    """When a server's URL changed, name the routes other than * that now go to the new URL with it."""
+    if not before or before == url:
+        return
+    following = [f"{repo} ({role})" for repo, role in server_client.routes_using(routing, name) if repo != "*"]
+    if following:
+        print(f"these routes use {name}, so they now go to {url} too: {', '.join(following)}")
 
 
 def read_token_stdin(args):
@@ -3853,11 +3863,20 @@ def check_server(url, token, timeout=server_client.TIMEOUT):
         raise SystemExit(server_client.explain(error)) from None
 
 
-def save_routing(routing, moved, url=None, token=None):
-    """Write servers.toml, keep url's token, and say once that the old files are no longer read."""
+def save_routing(routing, moved, url=None, token=None, who=None):
+    """Write servers.toml and the token changes, and say once that the old files are no longer read.
+
+    With auth on, url's token is the one given (None keeps the saved one).
+    With auth off (who says so), a token saved for url is removed: Approve
+    takes a token to mean the server pins person, and an auth-off server
+    then refuses the note."""
+    if who is not None and who.get("auth") == "off":
+        if url in server_client.read_tokens() or routing.tokens.get(url):
+            routing.tokens[url] = None
+            print(f"removed the token saved for {url}: the server has auth off")
+    elif url and token:
+        routing.tokens[url] = token
     path = server_client.write_routing(routing)
-    if url and token:
-        server_client.save_token(url, token)
     note = server_client.old_files_note(moved)
     if note:
         print(note)
@@ -3889,21 +3908,25 @@ def server_add(args):
         url = server_client.clean_url(args.url)
         token = read_token_stdin(args)
         if token is None:
-            token = server_client.read_tokens().get(url)
+            # A token already saved for that URL, the old server file's included.
+            token = server_client.token_for(url)
     except server_client.ConfigError as error:
         raise SystemExit(str(error)) from None
     routing, moved = editable()
     who = check_server(url, token)
-    if token and who.get("auth") == "off":
+    if args.token_stdin and who.get("auth") == "off":
         print("the server has auth off, so the token is not saved")
-        token = None
     before = routing.servers.get(name)
     routing.servers[name] = url
-    save_routing(routing, moved, url, token if args.token_stdin else None)
+    if who.get("auth") != "off" and not args.token_stdin and token and url not in server_client.read_tokens():
+        # The old server file's token: servers.toml finds a token in tokens alone.
+        routing.tokens[url] = token
+    save_routing(routing, moved, url, token if args.token_stdin else None, who)
     if before is None:
         print(f"added the server {name}: {url}")
     elif before != url:
         print(f"the server {name} is now {url} (was {before})")
+        say_followers(routing, name, before, url)
     print(f"connected to {url} as {describe_caller(who)}")
     if who.get("auth") == "on" and "write" not in (who.get("scopes") or []):
         print(f"this token can't write: {name} can be read, and can't be a route's home")

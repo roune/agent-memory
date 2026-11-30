@@ -554,6 +554,38 @@ class ConnectTest(HomeCase):
         self.assertNotIn(default.url, server_client.read_tokens())
         self.assertEqual(server_client.target(REPO), (team.url, "am_team"))
 
+    def test_auth_off_removes_a_token_saved_earlier(self):
+        stub = self.stub(token="am_t")
+        connect(stub.url, stdin="am_t\n", token_stdin=True)
+        self.assertEqual(server_client.read_tokens(), {stub.url: "am_t"})
+        stub.token = None  # the server turns auth off
+        code, out = connect(stub.url)
+        self.assertIn(f"removed the token saved for {stub.url}: the server has auth off", out)
+        self.assertEqual(server_client.read_tokens(), {})
+        self.assertEqual(server_client.target(REPO), (stub.url, None))
+
+    def test_a_failed_command_writes_nothing_tokens_included(self):
+        stub = self.stub(token="am_old")
+        self.write_config("server", f"url = {stub.url}\ntoken = am_old\nmode = shared\n")
+        self.write_config("tokens", f"{stub.url} = am_stale\n")
+        before = {name: (self.config / name).read_text() for name in ("server", "tokens")}
+        with self.assertRaisesRegex(SystemExit, "did not answer"):
+            server_cmd(agent_memory.server_add, name="acme", url="http://127.0.0.1:9", token_stdin=False)
+        with self.assertRaisesRegex(SystemExit, "no server named 'nosuch'"):
+            server_cmd(agent_memory.route_set, pattern="*", home="nosuch", read="")
+        with self.assertRaisesRegex(SystemExit, "unknown or revoked"):
+            connect(stub.url, stdin="am_wrong\n", token_stdin=True)
+        self.assertEqual({name: (self.config / name).read_text() for name in ("server", "tokens")}, before)
+        self.assertFalse((self.config / "servers.toml").exists())
+
+    def test_a_new_default_url_names_the_routes_that_follow_it(self):
+        first, second = self.stub(), self.stub()
+        self.write_config("server", f"url = {first.url}\nmode = per-repo\n")
+        self.write_config("servers", f"github.com/acme/pinned = {first.url}\n")
+        code, out = connect(second.url)
+        self.assertIn(f"the server default is {second.url} (was {first.url})", out)
+        self.assertIn(f"these routes use default, so they now go to {second.url} too: github.com/acme/pinned (home)", out)
+
 
 def server_cmd(function, stdin="", **values):
     return run_cli(function, stdin, **values)
@@ -580,6 +612,24 @@ class ServerCommandsTest(HomeCase):
         code, out = self.add("acme", stub.url)
         self.assertEqual(code, 0)
         self.assertEqual(server_client.read_tokens(), {stub.url: "am_acme"})
+
+    def test_add_reuses_the_old_server_files_token(self):
+        stub = self.stub(token="am_old")
+        self.write_config("server", f"url = {stub.url}\ntoken = am_old\nmode = shared\n")
+        code, out = self.add("personal", stub.url)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(server_client.read_tokens(), {stub.url: "am_old"})
+
+    def test_the_mode_read_config_builds_follows_the_routes(self):
+        stub, other = self.stub(), self.stub()
+        self.add("acme", stub.url)
+        server_cmd(agent_memory.route_set, pattern="github.com/acme/*", home="acme", read="")
+        self.assertEqual(server_client.read_config()["mode"], "per-repo", "no * route: repos go to different places")
+        server_cmd(agent_memory.route_set, pattern="*", home="acme", read="")
+        self.add("studio", other.url)
+        self.assertEqual(server_client.read_config()["mode"], "shared", "every route's home is the * route's")
+        server_cmd(agent_memory.route_set, pattern="github.com/studio/*", home="studio", read="")
+        self.assertEqual(server_client.read_config()["mode"], "per-repo")
 
     def test_a_bad_name_is_refused_and_a_new_url_replaces_the_old(self):
         one, two = self.stub(), self.stub()
