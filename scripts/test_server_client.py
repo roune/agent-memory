@@ -908,6 +908,28 @@ class MigrateTest(HomeCase):
         self.assertIn("ana-change-other", self.stub_server.rows)
         self.assertIn("verified: all 87 memories and 2 rejections are there", out)
 
+    def test_a_repo_no_route_sends_anywhere_stops_migrate_before_anything_is_sent(self):
+        base = self.home / ".local" / "share" / "agent-memory" / "databases"
+        extra = fixture_rows(1, repo=OTHER, people=("ana",))
+        extra[0][0]["id"] = "ana-change-other"
+        write_store(base / "other" / "memories.sqlite", extra)
+        self.write_config("servers.toml", f"[servers.main]\nurl = '{self.stub_server.url}'\n[[routes]]\nrepo = '{REPO}'\nhome = 'main'\n")
+        self.write_config("tokens", f"{self.stub_server.url} = am_admin\n")
+        code, out = migrate(dry_run=True)
+        self.assertEqual(code, 0)
+        self.assertIn(f"no route sends these repos to a server, and there is no * route: {OTHER}", out)
+        self.assertIn("memories: 86", out)
+        code, out = migrate()
+        self.assertEqual(code, 1)
+        self.assertIn(f"no route sends these repos to a server, and there is no * route: {OTHER}", out)
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.stub_server.rows, {})
+        # With a route for it, the same run goes through.
+        self.write_config("servers.toml", f"[servers.main]\nurl = '{self.stub_server.url}'\n[[routes]]\nrepo = '*'\nhome = 'main'\n")
+        code, out = migrate()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.stub_server.rows), 87)
+
     def test_an_id_in_two_local_files_is_refused(self):
         self.local.unlink()
         self.write_config("database", "mode = per-repo\n")
@@ -922,7 +944,7 @@ class MigrateTest(HomeCase):
 class ListTest(HomeCase):
     def list_args(self, **changes):
         values = {name: None for name in agent_memory.LIST_FILTERS}
-        values.update(limit=20, offset=0, database=None)
+        values.update(limit=20, offset=0, database=None, server=None)
         values.update(changes)
         return values
 
@@ -945,16 +967,33 @@ class ListTest(HomeCase):
         with self.assertRaisesRegex(SystemExit, "since must be an ISO-8601 time"):
             run_cli(agent_memory.list_memories, **self.list_args(since="yesterday"))
 
-    def test_per_repo_list_asks_the_server_for_that_remote(self):
+    def test_list_asks_the_home_server_of_the_repo(self):
         default, team = self.stub(), self.stub()
         self.write_config("server", f"url = {default.url}\nmode = per-repo\n")
         self.write_config("servers", f"{OTHER} = {team.url}\n")
+        # --database, the old flag, names the repo whose home server is asked.
         run_cli(agent_memory.list_memories, **self.list_args(database=OTHER))
-        self.assertEqual(len(team.requests), 1)
-        self.assertEqual(default.requests, [])
-        self.write_config("server", f"url = {default.url}\n")
-        with self.assertRaisesRegex(SystemExit, "only used in per-repo mode"):
-            run_cli(agent_memory.list_memories, **self.list_args(database=OTHER))
+        self.assertEqual((len(team.requests), default.requests), (1, []))
+        # --repo, the filter, picks that repo's home server too.
+        run_cli(agent_memory.list_memories, **self.list_args(repo=OTHER))
+        self.assertEqual((len(team.requests), default.requests), (2, []))
+        self.assertEqual(team.requests[-1]["query"]["repo"], [OTHER])
+        run_cli(agent_memory.list_memories, **self.list_args(repo=REPO))
+        self.assertEqual(len(default.requests), 1)
+
+    def test_server_asks_that_server_by_name(self):
+        acme, studio = self.stub(token="am_acme"), self.stub()
+        self.write_config("servers.toml", f"[servers.acme]\nurl = '{acme.url}'\n[servers.studio]\nurl = '{studio.url}'\n"
+                          "[[routes]]\nrepo = '*'\nhome = 'acme'\n")
+        self.write_config("tokens", f"{acme.url} = am_acme\n")
+        run_cli(agent_memory.list_memories, **self.list_args(server="studio"))
+        self.assertEqual((len(studio.requests), acme.requests), (1, []))
+        run_cli(agent_memory.list_memories, **self.list_args(server="acme"))
+        self.assertEqual(acme.requests[-1]["headers"].get("Authorization"), "Bearer am_acme")
+        with self.assertRaisesRegex(SystemExit, "no server named 'nope'"):
+            run_cli(agent_memory.list_memories, **self.list_args(server="nope"))
+        with self.assertRaisesRegex(SystemExit, "pass one"):
+            run_cli(agent_memory.list_memories, **self.list_args(server="acme", database=REPO))
 
     def test_without_a_server_list_says_how_to_connect_and_never_reads_the_local_file(self):
         write_store(self.state / "data" / "memories.sqlite", fixture_rows(2))

@@ -2447,8 +2447,9 @@ def server_view(status, remote):
     if url not in whos:
         try:
             found = server_client.Client(url, token, PAGE_TIMEOUT).whoami()
-        except (server_client.ServerError, server_client.ServerUnreachable):
+        except (server_client.ServerError, server_client.ServerUnreachable) as error:
             found = None
+            status.setdefault("errors", {})[url] = server_client.explain(error)
         whos[url] = found if isinstance(found, dict) else None
     who = whos[url]
     return bool(token) and (who is None or who.get("auth") == "on"), who
@@ -2480,6 +2481,22 @@ def render_banner(status, done=""):
                 "Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
             )
         )
+    # Each other server a bundle on this page goes to: render_page asked it already, through server_view.
+    for other, who in (status.get("whos") or {}).items():
+        if other == status.get("url"):
+            continue
+        shown = html.escape(other)
+        if who is not None:
+            parts.append(_banner("ok", f"Also connected to <code>{shown}</code> as {html.escape(describe_caller(who))}."))
+        else:
+            said = html.escape((status.get("errors") or {}).get(other) or "no answer")
+            parts.append(
+                _banner(
+                    "warn",
+                    f"Offline: <code>{shown}</code> didn't answer ({said}). "
+                    "Approve and Reject for its repos wait in the outbox.",
+                )
+            )
     waiting = status["outbox"]
     if waiting["queued"]:
         parts.append(
@@ -2815,15 +2832,22 @@ def warn_server_version():
     Only review calls this, never a hook: capture, git-hook and sync --quiet must stay fast and silent.
     """
     try:
-        config = server_client.read_config()
-        if config is None:
-            return
-        health = server_client.Client(config["url"], config["token"], PAGE_TIMEOUT).health()
-        line = server_client.version_line(health, cli_version(), config["url"])
-    except (server_client.ConfigError, server_client.ServerError, server_client.ServerUnreachable, OSError):
+        routing = server_client.read_routing()
+    except (server_client.ConfigError, OSError):
         return
-    if line:
-        print(line, file=sys.stderr)
+    if routing is None:
+        return
+    # Each server once, the ones routes use first; one that doesn't answer says nothing.
+    used = [routing.servers[name] for route in routing.routes for name in route.reads()]
+    urls = list(dict.fromkeys(used + sorted(routing.servers.values())))
+    for url in urls:
+        try:
+            health = server_client.Client(url, server_client.token_for(url), PAGE_TIMEOUT).health()
+            line = server_client.version_line(health, cli_version(), url)
+        except (server_client.ConfigError, server_client.ServerError, server_client.ServerUnreachable, OSError):
+            continue
+        if line:
+            print(line, file=sys.stderr)
 
 
 def review(args):
@@ -3514,15 +3538,21 @@ def _server_config():
 
 
 def list_from_server(args, config):
+    """Ask one server: --server by name, else the home server of --database, --repo or this folder's repo."""
+    name = (getattr(args, "server", None) or "").strip()
     remote = (args.database or "").strip()
-    if config["mode"] == "shared" and remote:
-        raise SystemExit("database is only used in per-repo mode")
-    if config["mode"] == "per-repo" and not remote:
-        remote = git_remote_repo_id(os.getcwd())
-        if not remote:
-            raise SystemExit("per-repo list needs --database <remote id>")
     try:
-        url, token = server_client.target(remote or None, config)
+        if name:
+            if remote:
+                raise SystemExit("--server and --database each pick a server; pass one")
+            routing = server_client.read_routing(config)
+            url = (routing.servers if routing else {}).get(name)
+            if url is None:
+                raise SystemExit(f"there is no server named {name!r}: agent-memory server list shows them")
+            token = server_client.token_for(url, config)
+        else:
+            remote = remote or (args.repo or "").strip() or git_remote_repo_id(os.getcwd())
+            url, token = server_client.target(remote or None, config)
         filters = {name: getattr(args, name) for name in LIST_FILTERS}
         hits = server_client.Client(url, token).list_memories(**filters)
     except (server_client.ConfigError, server_client.ServerError, server_client.ServerUnreachable) as error:
@@ -3632,10 +3662,10 @@ def describe_caller(who):
 
 def editor_servers(config):
     """[(name, url, token, auth on)] for every distinct server, checked with /v1/whoami first."""
-    urls = editors.server_urls(config)
-    names = editors.entry_names(urls)
+    entries = editors.server_entries(config)
+    names = {url: name for name, url in entries}
     found = []
-    for url in urls:
+    for _name, url in entries:
         token = server_client.token_for(url, config)
         try:
             who = server_client.Client(url, token).whoami()
@@ -3719,6 +3749,9 @@ def connect_editors(args):
         # A server whose mint failed keeps its old entry: the old token wasn't replaced.
         add, ids, failed = mint_for(tool, servers, config)
         failures += failed
+        # That includes an entry under an old name: it stays until its server's new entry is written.
+        missed = {editors.mcp_url(url) for name, url, _token, _auth in servers if name not in add}
+        stale = [name for name in stale if (record.get(tool, {}).get(name) or {}).get("url") not in missed]
         if not add and not stale:
             print(f"{tool}: nothing written")
             continue
@@ -4208,7 +4241,11 @@ def build_parser():
     list_parser.add_argument("--domain", default=None, choices=DOMAINS)
     list_parser.add_argument("--tool", default=None)
     list_parser.add_argument("--session-id", default=None)
-    list_parser.add_argument("--database", default=None, help="per-repo remote id; omit in shared mode")
+    list_parser.add_argument(
+        "--server", default=None, help="the server to ask, by name (default: the home server of --repo, or of this folder's repo)"
+    )
+    # The old per-repo flag: a remote id, whose home server is asked.
+    list_parser.add_argument("--database", default=None, help=argparse.SUPPRESS)
     list_parser.add_argument("--limit", type=int, default=20)
     list_parser.add_argument("--offset", type=int, default=0)
     list_parser.set_defaults(func=list_memories)

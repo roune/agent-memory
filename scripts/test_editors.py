@@ -431,6 +431,37 @@ class PerRepoTest(Case):
         self.assertIn("no longer configured", out)
         self.assertEqual(list(self.cursor()["mcpServers"]), ["agent-memory"])
 
+    def test_servers_toml_names_the_entries(self):
+        self.seed()
+        code, out = self.run_cli("route", "set", "github.com/acme/*", "127-0-0-1")
+        self.assertEqual(code, 0, out)
+        # The CLI's config is servers.toml now; renaming the server renames its entry.
+        text = (self.config / "servers.toml").read_text().replace("servers.127-0-0-1", "servers.acme").replace('"127-0-0-1"', '"acme"')
+        (self.config / "servers.toml").write_text(text)
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 0, out)
+        ours = sorted(name for name in self.cursor()["mcpServers"] if name.startswith("agent-memory"))
+        self.assertEqual(ours, ["agent-memory", "agent-memory-acme"])
+
+    def test_a_renamed_entry_whose_mint_failed_is_kept(self):
+        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
+        old = self.cursor()["mcpServers"]["agent-memory-127-0-0-1"]
+        self.run_cli("route", "set", "github.com/acme/*", "127-0-0-1")
+        text = (self.config / "servers.toml").read_text().replace("servers.127-0-0-1", "servers.acme").replace('"127-0-0-1"', '"acme"')
+        (self.config / "servers.toml").write_text(text)
+        self.other.fail_path["/v1/tokens"] = (500, {"error": "boom"})
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 1, out)
+        servers = self.cursor()["mcpServers"]
+        self.assertEqual(servers["agent-memory-127-0-0-1"], old, "the old entry stays until the new one is written")
+        self.assertNotIn("agent-memory-acme", servers)
+        self.assertIn("agent-memory-127-0-0-1", editors.read_record()["cursor"])
+        del self.other.fail_path["/v1/tokens"]
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 0, out)
+        ours = sorted(name for name in self.cursor()["mcpServers"] if name.startswith("agent-memory"))
+        self.assertEqual(ours, ["agent-memory", "agent-memory-acme"])
+
     def test_names_for_hosts(self):
         names = editors.entry_names(
             ["http://127.0.0.1:8765", "https://memory.acme.internal", "http://127.0.0.1:9000", "https://memory.acme.internal/b"]

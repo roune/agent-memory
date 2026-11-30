@@ -61,7 +61,11 @@ def gather(paths, config):
     groups = {}
 
     def group_for(repo):
-        found = server_client.target(repo, config) if config else None
+        try:
+            found = server_client.target(repo, config) if config else None
+        except server_client.ConfigError:
+            # No route sends this repo anywhere, and there is no * route.
+            found = (UNROUTED, None)
         url, token = found if found else (None, None)
         return groups.setdefault(url, {"url": url, "token": token, "memories": [], "rejections": []})
 
@@ -76,6 +80,10 @@ def gather(paths, config):
         for rejection in rejections:
             group_for(rejection["repo"])["rejections"].append(rejection)
     return groups
+
+
+# gather's key for the rows of repos that no route sends anywhere.
+UNROUTED = "(no route)"
 
 
 def counts(group):
@@ -194,6 +202,14 @@ def migrate(dry_run=False, out=None, client_for=None):
     for path in other:
         print(f"reading {path} (a {other_mode(mode)} store; ~/.config/agent-memory/database says {mode})", file=out)
     groups = gather(paths + other, config)
+    unrouted = groups.pop(UNROUTED, None)
+    if unrouted is not None:
+        repos = counts(unrouted)["repos"]
+        print(
+            f"no route sends these repos to a server, and there is no * route: {', '.join(repos)}. "
+            "Add one with agent-memory route set <repo or pattern> <server>; nothing was sent.",
+            file=out,
+        )
     if dry_run:
         for group in groups.values():
             print_counts(group, out)
@@ -202,6 +218,8 @@ def migrate(dry_run=False, out=None, client_for=None):
         return 0
     if config is None:
         raise server_client.ConfigError("no server configured; run agent-memory connect --url <server url> first")
+    if unrouted is not None:
+        return 1
     clients = {url: client_for(url, group["token"]) for url, group in groups.items()}
     for client in clients.values():
         check_scopes(client)

@@ -20,6 +20,7 @@ if str(SCRIPTS) not in sys.path:
 
 import agent_memory
 import server_client
+from stub_server import StubServer
 from test_cutover import CLI, Case, GitCase
 
 CLI_VERSION = "0.3.0"
@@ -105,16 +106,29 @@ class ReviewWarningTest(Case):
         self.assertEqual(said.count("this CLI is"), 1)
 
     def test_a_local_url_gets_the_setup_advice(self):
-        with mock.patch.object(server_client, "read_config", return_value={"url": "http://127.0.0.1:8765", "token": None, "mode": "shared"}):
-            with mock.patch.object(server_client.Client, "health", return_value={"status": "ok", "version": "0.2.0"}):
-                said = self.review()
+        self.connect("http://127.0.0.1:8765")
+        with mock.patch.object(server_client.Client, "health", return_value={"status": "ok", "version": "0.2.0"}):
+            said = self.review()
         self.assertIn(f"the server runs 0.2.0 and this CLI is {CLI_VERSION}: run `agent-memory setup` to upgrade the server", said)
 
     def test_a_newer_server_says_to_upgrade_the_cli(self):
-        with mock.patch.object(server_client, "read_config", return_value={"url": "http://localhost:8765", "token": None, "mode": "shared"}):
-            with mock.patch.object(server_client.Client, "health", return_value={"status": "ok", "version": "0.9.0"}):
-                said = self.review()
+        self.connect("http://localhost:8765")
+        with mock.patch.object(server_client.Client, "health", return_value={"status": "ok", "version": "0.9.0"}):
+            said = self.review()
         self.assertIn(f"the server runs 0.9.0 and this CLI is {CLI_VERSION}: upgrade this CLI", said)
+
+    def test_each_server_of_the_routes_is_checked(self):
+        other = StubServer()
+        self.addCleanup(other.close)
+        self.server.version, other.version = "0.2.0", "0.1.5"
+        (self.config / "servers.toml").write_text(
+            f"[servers.default]\nurl = '{self.server.url}'\n[servers.globex]\nurl = '{other.url}'\n"
+            "[[routes]]\nrepo = 'github.com/globex/*'\nhome = 'globex'\n[[routes]]\nrepo = '*'\nhome = 'default'\n"
+        )
+        said = self.review()
+        self.assertIn(f"the server at {other.url} runs 0.1.5", said)
+        self.assertIn(f"the server at {self.server.url} runs 0.2.0", said)
+        self.assertEqual(said.count("this CLI is"), 2)
 
     def test_a_missing_version_says_older_than_0_2_0(self):
         self.assertIn("runs a version older than 0.2.0", self.review())

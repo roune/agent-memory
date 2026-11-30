@@ -765,6 +765,27 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.assertIn('name="person" type="text" value="miguel" readonly>', page)
         self.assertEqual([request["path"] for request in team.requests], ["/v1/whoami"])
 
+    def test_the_banner_has_a_line_for_each_server_the_bundles_use(self):
+        team = self.stub(token="am_team", person="miguel", org="Acme", team="Platform")
+        server_client.write_config(self.server.url, None, "per-repo")
+        server_client.map_repo(REPO, team.url, "am_team")
+        self.bundle()
+        page = self.get()
+        self.assertIn(f"Connected to <code>{self.server.url}</code>", page)
+        self.assertIn(f"Also connected to <code>{team.url}</code> as miguel in Acme/Platform", page)
+        team.close()
+        page = self.get()
+        self.assertIn(f"Offline: <code>{team.url}</code> didn't answer (the server at {team.url} did not answer", page)
+
+    def test_a_reject_with_no_route_says_which_command_adds_one(self):
+        (self.config / "servers.toml").write_text(f"[servers.acme]\nurl = '{self.server.url}'\n[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n")
+        self.bundle()
+        status, page, _ = self.post("/reject", session_id="s1", tool="git")
+        self.assertEqual(status, 400)
+        self.assertIn(f"no route sends {REPO} to a server", page)
+        self.assertIn("agent-memory route set", page)
+        self.assertTrue(self.bundle_exists(), "the bundle stays until a route exists")
+
 
 class EmbedWrapperTest(unittest.TestCase):
     """scripts/embed with a docker on PATH that only records its arguments."""
@@ -891,7 +912,7 @@ echo "curl $@" >> {self.log}
         env.pop("AGENT_MEMORY_DIR", None)
         return subprocess.run([str(self.clone / "scripts" / "setup")], env=env, text=True, capture_output=True, timeout=60)
 
-    def test_setup_starts_both_services_waits_for_health_and_writes_the_server_file(self):
+    def test_setup_starts_both_services_waits_for_health_and_writes_servers_toml(self):
         result = self.setup_run()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
@@ -899,10 +920,12 @@ echo "curl $@" >> {self.log}
         self.assertEqual(calls[:2], ["docker compose ls -a --format json", "curl -fsS --max-time 2 http://127.0.0.1:8765/v1/health"])
         self.assertEqual(calls[2], "docker compose up -d --build")
         self.assertEqual(calls[3], "curl -fsS http://127.0.0.1:8765/v1/health")
-        server = self.home / ".config" / "agent-memory" / "server"
-        self.assertEqual(mode_bits(server), 0o600)
-        self.assertIn("url = http://127.0.0.1:8765", server.read_text())
-        self.assertIn("mode = shared", server.read_text())
+        routes = self.home / ".config" / "agent-memory" / "servers.toml"
+        self.assertEqual(mode_bits(routes), 0o600)
+        self.assertIn('[servers.default]\nurl = "http://127.0.0.1:8765"', routes.read_text())
+        self.assertIn('[[routes]]\nrepo = "*"\nhome = "default"', routes.read_text())
+        self.assertFalse((self.home / ".config" / "agent-memory" / "server").exists())
+        self.assertIn(f"Wrote {routes}", result.stdout)
         self.assertTrue((self.clone / "data" / "server").is_dir())
 
     def test_an_existing_server_file_is_left_alone(self):
@@ -913,12 +936,14 @@ echo "curl $@" >> {self.log}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(server.read_text(), "url = https://memory.example.internal\ntoken = am_x\n")
 
-    def test_the_legacy_per_repo_mode_carries_over(self):
+    def test_an_existing_servers_toml_is_left_alone(self):
         config = self.home / ".config" / "agent-memory"
         config.mkdir(parents=True)
-        (config / "database").write_text("mode = per-repo\n", encoding="utf-8")
-        self.setup_run()
-        self.assertIn("mode = per-repo", (config / "server").read_text())
+        (config / "servers.toml").write_text("[servers.acme]\nurl = 'https://memory.acme.internal'\n", encoding="utf-8")
+        result = self.setup_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((config / "servers.toml").read_text(), "[servers.acme]\nurl = 'https://memory.acme.internal'\n")
+        self.assertIn(f"Left {config / 'servers.toml'} as it is.", result.stdout)
 
     def refused(self):
         result = self.setup_run()

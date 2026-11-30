@@ -740,56 +740,69 @@ class CliConfig:
 
 
 def connect_named(instance, deps):
-    """A named server: the CLI's config is left alone, and setup says how a repo reaches the server."""
-    path = server_client.config_dir() / "server"
+    """A named server joins the CLI's servers.toml under its name. Routes are left to the person.
+
+    A moved port re-points every server of the CLI that named the old URL, since
+    setup runs that server. A name the CLI already gives another URL is left alone."""
+    name, url = instance.name, instance.url
     try:
-        config = server_client.read_config()
+        routing, moved = server_client.editable_routing()
     except server_client.ConfigError as error:
-        deps.out(f"Left {path} as it is: {error}.")
-        return CliConfig(False, "the CLI's server config can't be read")
-    url = instance.url
+        deps.out(f"Left the CLI's config as it is: {error}.")
+        deps.out(f"To add this server, run: agent-memory server add {name} --url {url}")
+        return CliConfig(False, "the CLI's config can't be read")
+    path = server_client.routes_path()
+    changed = []
     if instance.moved:
         old = {f"http://127.0.0.1:{instance.old_port}", f"http://localhost:{instance.old_port}"}
-        deps.out(f"The server {instance.name} moved from http://127.0.0.1:{instance.old_port} to {url}.")
-        stale = [remote for remote, mapped in sorted(server_client.read_servers().items()) if mapped in old]
-        if (config is not None and config["url"] in old) or stale:
-            deps.out("The CLI still sends memories to the old URL. To point it at the new one, run:")
-            if config is not None and config["url"] in old:
-                deps.out(f"  agent-memory connect --url {url}")
-            for remote in stale:
-                deps.out(f"  agent-memory connect --url {url} --repo {remote}")
-            deps.out("Items queued in the outbox for the old URL wait until something answers there.")
-            return CliConfig(False, "the CLI still points at the server's old URL")
-    if config is None:
-        deps.out(f"The CLI has no server yet. To make this one its server, run: agent-memory connect --url {url}")
-        return CliConfig(False, "the CLI's server config names no server")
-    if config["url"] in {url, f"http://localhost:{instance.port}"}:
-        deps.out(f"Left {path} as it is. It already points at {config['url']}.")
-        return CliConfig(True)
-    if url in set(server_client.read_servers().values()):
-        deps.out(f"Left {path} as it is. Per-repo mode already sends some repos to {url}.")
-        return CliConfig(False, f"the CLI's default server is {config['url']}")
-    sends = "Its default server is" if config["mode"] == "per-repo" else "It sends every repo to"
-    deps.out(f"Left {path} as it is. {sends} {config['url']}.")
-    deps.out("To send a repo's memories to this server instead, use per-repo mode:")
-    if config["mode"] != "per-repo":
-        # connect rewrites the server file, so a token there must be given again.
-        token = " --token-stdin < <your token file>" if config["token"] else ""
-        deps.out(f"  agent-memory connect --url {config['url']} --mode per-repo{token}")
-    deps.out(f"  agent-memory connect --url {url} --repo <remote id, such as github.com/owner/name>")
-    return CliConfig(False, f"the CLI sends repos to {config['url']} until you connect a repo to this server")
+        deps.out(f"The server {name} moved from http://127.0.0.1:{instance.old_port} to {url}.")
+        for known, known_url in sorted(routing.servers.items()):
+            if known_url in old:
+                routing.servers[known] = url
+                changed.append(f"The CLI's server {known} now points at {url}.")
+        if changed:
+            changed.append("Items queued in the outbox for the old URL wait until something answers there.")
+    existing = routing.servers.get(name)
+    same = [known for known, known_url in routing.servers.items() if known_url in {url, f"http://localhost:{instance.port}"}]
+    if existing is not None and existing not in {url, f"http://localhost:{instance.port}"}:
+        deps.out(
+            f"The CLI already has a server named {name}, at {existing}, so its config is left as it is. "
+            f"To point that name here, run: agent-memory server add {name} --url {url}"
+        )
+        return CliConfig(False, f"the CLI's server {name} is another server")
+    if not same:
+        routing.servers[name] = url
+        same = [name]
+        changed.insert(0, f"Added the server {name} ({url}) to {path}.")
+    known = name if name in same else same[0]
+    if changed:
+        try:
+            server_client.write_routing(routing)
+        except (OSError, server_client.ConfigError) as error:
+            return CliConfig(False, f"setup couldn't write {path}", f"The server runs, but setup couldn't write {path}: {error}.")
+        note = server_client.old_files_note(moved)
+        if note:
+            deps.out(note)
+        for line in changed:
+            deps.out(line)
+    else:
+        deps.out(f"The CLI already has this server, as {known}.")
+    if not server_client.routes_using(routing, known):
+        deps.out(f"No route uses it yet. To send repos to it: agent-memory route set '<repo pattern>' {known}")
+    return CliConfig(True)
 
 
 def connect_cli(deps):
-    """Write the CLI's server config when it's missing, and say what it names."""
+    """Write the CLI's config when it has none, and say what it names."""
     path = server_client.config_dir() / "server"
     if server_client.routes_path().exists():
         # The CLI's config is servers.toml: read_config() gives its default server.
         path = server_client.routes_path()
     try:
-        if not path.exists():
-            # The mode the legacy database file had, or shared, as scripts/setup does.
-            written = server_client.write_config(URL, None, server_client.legacy_mode())
+        if not server_client.has_config():
+            # servers.toml: the server default here, and a * route to it.
+            path = server_client.routes_path()
+            written = server_client.add_default_server(URL)
             deps.out(f"Wrote {written}, so the CLI sends approved memories to {URL}.")
             return CliConfig(True)
         config = server_client.read_config()

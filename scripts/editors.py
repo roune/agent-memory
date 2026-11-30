@@ -79,6 +79,24 @@ def server_urls(config):
     return urls
 
 
+def server_entries(config):
+    """[(entry name, url)]: the CLI's default server as agent-memory, then each other server as agent-memory-<its name>.
+
+    The names come from the CLI's servers (servers.toml, or the old files read
+    as servers), so an entry keeps its name when a server's URL changes."""
+    routing = server_client.read_routing(config)
+    if routing is None or config is None:
+        return []
+    entries = [(DEFAULT_NAME, config["url"])]
+    seen = {_key(config["url"])}
+    for name in sorted(routing.servers):
+        url = routing.servers[name]
+        if _key(url) not in seen:
+            seen.add(_key(url))
+            entries.append((f"{DEFAULT_NAME}-{name}", url))
+    return entries
+
+
 def _slug(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 

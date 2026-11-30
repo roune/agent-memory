@@ -89,15 +89,19 @@ if [ -z "$ready" ]; then
 fi
 echo "The agent-memory server is ready at $URL"
 
-config="$HOME/.config/agent-memory/server"
+# The CLI's config: servers.toml, or the old server file it replaces. Either one is left as it is.
+config="$HOME/.config/agent-memory/servers.toml"
+old="$HOME/.config/agent-memory/server"
 if [ -f "$config" ]; then
   echo "Left $config as it is."
+elif [ -f "$old" ]; then
+  echo "Left $old as it is."
 else
-  # Mode 0600, and the mode the legacy database file had (shared by default).
+  # Mode 0600: the server default at $URL, and a * route to it, as agent-memory setup writes.
   python3 -c '
 import sys
 sys.path.insert(0, "scripts")
 import server_client
-print("Wrote", server_client.write_config(sys.argv[1], None, server_client.legacy_mode()))
+print("Wrote", server_client.add_default_server(sys.argv[1]))
 ' "$URL"
 fi
