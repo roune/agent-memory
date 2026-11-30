@@ -2139,7 +2139,7 @@ def approve(
         server=server,
     )
     if not queue_only:
-        check_supersedes(url, server_client.token_for(url), body.get("supersedes"), server)
+        check_supersedes(url, server_client.token_for(url), body.get("supersedes"), server or "its home server")
     if bundle.get("tool") == "git" and body.get("commits") and not queue_only:
         recheck_git_bundle(bundle, {"repo": body["repo"], "shas": list(body["commits"])}, kind, domain, text)
     status, answer = deliver(url, "memory", body, queue_only=queue_only, unless_settled=unless_settled)
@@ -2393,18 +2393,29 @@ document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
   update();
 });
 // Send to: the identity block of the chosen server is the one sent. Without JS
-// the choice stays off, and the home server's block is sent.
+// the choice stays off, and the hidden home field is sent. A change stores a
+// commit, so it goes home: the other servers are offered for the other kinds.
 document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
-  var blocks = choice.form.querySelectorAll("fieldset[data-identity]");
+  var form = choice.form;
+  var blocks = form.querySelectorAll("fieldset[data-identity]");
+  var home = form.querySelector("input[data-home]");
+  var kind = form.querySelector("select[name=kind]");
   var show = function () {
+    var change = kind && kind.value === "change";
+    Array.from(choice.options).forEach(function (option, index) {
+      option.disabled = change && index > 0;
+    });
+    if (change) choice.selectedIndex = 0;
     blocks.forEach(function (block) {
       var on = block.getAttribute("data-identity") === choice.value;
       block.disabled = !on;
       block.hidden = !on;
     });
   };
+  if (home) home.disabled = true;
   choice.disabled = false;
   choice.addEventListener("change", show);
+  if (kind) kind.addEventListener("change", show);
   show();
 });
 </script>
@@ -2510,6 +2521,8 @@ def server_view(status, remote):
         url, token = server_client.target(remote or None, config)
     except server_client.ConfigError:
         return False, None
+    # The banner shows these: the servers the page's bundles go to by default.
+    status.setdefault("homes", set()).add(url)
     return server_who(status, url, token)
 
 
@@ -2558,8 +2571,9 @@ def render_banner(status, done="", sent_to=""):
             )
         )
     # Each other server a bundle on this page goes to: render_page asked it already, through server_view.
+    homes = status.get("homes") or set()
     for other, who in (status.get("whos") or {}).items():
-        if other == status.get("url"):
+        if other == status.get("url") or other not in homes:
             continue
         shown = html.escape(other)
         if who is not None:
@@ -2649,11 +2663,22 @@ def send_to_choices(status, remote):
     return choices if len(choices) > 1 else []
 
 
+def home_field(status, remote):
+    """A hidden field naming the server whose identity the page shows: Approve checks it against the route of the
+    remote id it gets, so an edited Remote repo id can't send the note to a server the page didn't show."""
+    try:
+        routing = server_client.read_routing() if (status or {}).get("config") else None
+        route = server_client.route_for(remote, routing) if routing else None
+    except server_client.ConfigError:
+        return ""
+    return f'<input type="hidden" name="server" value="{html.escape(route.home)}" data-home>' if route else ""
+
+
 def send_to_fields(status, iden, remote, choices):
     """The Send to choice and one identity block per server. Without JS the choice stays off, so only home is sent."""
     options = "".join(
-        f'<option value="{html.escape(name)}"{" selected" if index == 0 else ""}>{html.escape(name)} ({html.escape(url)})'
-        f'{" (home)" if index == 0 else ""}</option>'
+        f'<option value="{html.escape(name)}"{" selected" if index == 0 else ""}>{html.escape(name)}'
+        f'{", home" if index == 0 else ""} ({html.escape(url)})</option>'
         for index, (name, url, _token) in enumerate(choices)
     )
     blocks = []
@@ -2664,8 +2689,9 @@ def send_to_fields(status, iden, remote, choices):
             f"{identity_fields(status, iden, remote, url=url, token=token)}\n</fieldset>"
         )
     return (
-        f'<label>Send to <select name="server" data-send-to disabled>{options}</select></label>\n'
-        '<p class="meta">A memory that stores a commit goes to the home server, where commit dedupe looks.</p>\n'
+        home_field(status, remote)
+        + f'\n<label>Send to <select name="server" data-send-to disabled>{options}</select></label>\n'
+        '<p class="meta">A memory that stores a commit (a change) goes to the home server, where commit dedupe looks.</p>\n'
         + "\n".join(blocks)
     )
 
@@ -2781,7 +2807,11 @@ def render_page(items, include_all, status=None, done="", sent_to=""):
                 + "</select></label>"
             )
             choices = send_to_choices(status, rr_default) if item.get("tool") != "git" else []
-            who_fields = send_to_fields(status, iden, rr_default, choices) if choices else identity_fields(status, iden, rr_default)
+            who_fields = (
+                send_to_fields(status, iden, rr_default, choices)
+                if choices
+                else home_field(status, rr_default) + "\n" + identity_fields(status, iden, rr_default)
+            )
             extra_fields = f"""
 {who_fields}
 <label>Occurred at <input name="occurred_at" type="text" value="{occurred_default}"></label>

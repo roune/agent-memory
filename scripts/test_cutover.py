@@ -861,6 +861,27 @@ class SendToTest(ReviewPageCase):
         self.assertEqual(status, 200, page)
         self.assertEqual(self.studio.rows["tester-learning-s1"]["supersedes"], "tester-learning-old")
 
+    def test_the_page_sends_the_shown_identitys_server_so_an_edited_repo_id_cant_reroute(self):
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n"
+            "[[routes]]\nrepo = 'github.com/other/*'\nhome = 'studio'\n[[routes]]\nrepo = '*'\nhome = 'acme'\n"
+        )
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertIn('<input type="hidden" name="server" value="acme" data-home>', page)
+        self.assertNotIn('<select name="server"', page, "acme's route reads nothing else")
+        status, page, _ = self.approve(server="acme", remote_repo="github.com/other/x")
+        self.assertEqual(status, 400)
+        self.assertIn("acme isn&#x27;t one of github.com/other/x&#x27;s servers", page)
+        self.assertEqual((self.server.rows, self.studio.rows), ({}, {}))
+
+    def test_read_servers_stay_off_the_banner(self):
+        self.studio.close()
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertNotIn("Offline", page, "nothing goes to studio, so the banner doesn't name it")
+        self.assertNotIn('<select name="server"', page, "a read server that doesn't answer isn't offered")
+
     def test_a_server_the_token_can_only_read_isnt_offered(self):
         reader = self.stub(token="am_read", scopes=["read"])
         (self.config / "servers.toml").write_text(
@@ -869,7 +890,9 @@ class SendToTest(ReviewPageCase):
         )
         (self.config / "tokens").write_text(f"{reader.url} = am_read\n")
         self.bundle(tool="claude-code")
-        self.assertNotIn('<select name="server"', self.get())
+        page = self.get()
+        self.assertNotIn('<select name="server"', page)
+        self.assertNotIn("Also connected", page)
 
 
 class EmbedWrapperTest(unittest.TestCase):

@@ -77,7 +77,7 @@ agent-memory route show            # the route this folder's repo takes: its hom
 - **`route set <pattern> <home> [--read <names>]`**: a pattern is a remote id, a pattern with `*` (which matches `/` too), or `*`. The same pattern again, in any case, replaces the route. The servers must exist.
 - **Which route a repo takes:** an exact remote id first, then the pattern with the longest text before its first `*`, then `*`. Case doesn't matter. Without a `*` route, a repo that no route matches can't be approved: its bundle stays in the inbox, and the review page says which command fixes it.
 - **`route remove <pattern>`**, **`route list [--json]`**, and **`route show [<folder or remote id>]`**.
-- **Writes go to the home server:** Approve, Reject, `land`, the git hooks and session-end auto-approve. The read set is for `agent-memory mcp` (a later PR of the plan).
+- **Writes go to the home server:** Approve, Reject, `land`, the git hooks and session-end auto-approve, except a session or `note` bundle the review page's **Send to** sends to another server of its route. The read set is for that choice and for `agent-memory mcp`.
 
 | File in `~/.config/agent-memory/` | Contents |
 | --- | --- |
