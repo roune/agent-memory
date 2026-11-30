@@ -170,6 +170,163 @@ class ConfigTest(HomeCase):
         self.assertEqual(server_client.read_tokens(), {"http://b.test": "am_b"})
 
 
+ROUTES = """
+# Written by agent-memory.
+[servers.acme]
+url = "https://memory.acme.internal/"
+
+[servers.studio]
+url = "https://memory.studio.example"
+
+[servers.globex]
+url = "http://127.0.0.1:8766"
+
+[servers.personal]
+url = "http://127.0.0.1:8765"
+
+[[routes]]
+repo = "github.com/acme/*"
+home = "acme"
+read = ["studio", "acme", "studio"]
+
+[[routes]]
+repo = "github.com/acme/legacy-api"
+home = "globex"
+
+[[routes]]
+repo = "github.com/acme/web-*"
+home = "studio"
+
+[[routes]]
+repo = "*"
+home = "personal"
+"""
+
+
+class RoutingTest(HomeCase):
+    """servers.toml: named servers and repo routes, and the old files read as routes."""
+
+    def routing(self):
+        return server_client.read_routing()
+
+    def home_of(self, remote):
+        return server_client.route_for(remote, self.routing()).home
+
+    def test_servers_and_routes_are_read(self):
+        self.write_config("servers.toml", ROUTES)
+        routing = self.routing()
+        self.assertEqual(routing.servers["acme"], "https://memory.acme.internal", "urls are cleaned")
+        self.assertEqual([route.repo for route in routing.routes], ["github.com/acme/*", "github.com/acme/legacy-api", "github.com/acme/web-*", "*"])
+        self.assertEqual(routing.source, str(self.config / "servers.toml"))
+
+    def test_an_exact_route_wins_then_the_longest_glob_then_star(self):
+        self.write_config("servers.toml", ROUTES)
+        self.assertEqual(self.home_of("github.com/acme/legacy-api"), "globex")
+        self.assertEqual(self.home_of("github.com/acme/web-shop"), "studio", "github.com/acme/web-* is longer than github.com/acme/*")
+        self.assertEqual(self.home_of("github.com/acme/api"), "acme")
+        self.assertEqual(self.home_of("github.com/acme/group/sub"), "acme", "* crosses /")
+        self.assertEqual(self.home_of("gitlab.com/someone/else"), "personal")
+        self.assertEqual(self.home_of(""), "personal", "no remote id takes the * route")
+
+    def test_matching_ignores_case(self):
+        self.write_config("servers.toml", ROUTES)
+        self.assertEqual(self.home_of("github.com/Acme/Legacy-API"), "globex")
+        self.assertEqual(self.home_of("GitHub.com/ACME/api"), "acme")
+
+    def test_the_read_set_is_home_first_without_repeats(self):
+        self.write_config("servers.toml", ROUTES)
+        route = server_client.route_for("github.com/acme/api", self.routing())
+        self.assertEqual(route.reads(), ["acme", "studio"])
+        self.assertEqual(server_client.route_for("x/y/z", self.routing()).reads(), ["personal"])
+
+    def test_without_a_star_route_an_unmapped_repo_is_refused(self):
+        self.write_config("servers.toml", ROUTES.replace('repo = "*"\nhome = "personal"', 'repo = "github.com/other/*"\nhome = "personal"'))
+        with self.assertRaisesRegex(server_client.ConfigError, "no route sends gitlab.com/x/y to a server.*route set gitlab.com/x/y"):
+            self.home_of("gitlab.com/x/y")
+        with self.assertRaisesRegex(server_client.ConfigError, "no remote id, and there is no \\* route"):
+            self.home_of("")
+
+    def test_target_uses_the_home_server_and_its_token(self):
+        self.write_config("servers.toml", ROUTES)
+        self.write_config("tokens", "https://memory.acme.internal = am_acme\n")
+        self.assertEqual(server_client.target("github.com/acme/api"), ("https://memory.acme.internal", "am_acme"))
+        self.assertEqual(server_client.target("github.com/acme/legacy-api"), ("http://127.0.0.1:8766", None))
+        # The old server file is ignored once servers.toml exists.
+        self.write_config("server", "url = http://old.test\ntoken = am_old\n")
+        self.assertEqual(server_client.target("gitlab.com/x/y"), ("http://127.0.0.1:8765", None))
+
+    def test_server_for_reads_servers_toml_without_an_old_server_file(self):
+        self.write_config("servers.toml", ROUTES)
+        self.assertEqual(agent_memory.server_for("github.com/acme/legacy-api"), ("http://127.0.0.1:8766", None))
+        self.write_config("servers.toml", "[servers.a]\nurl = 'http://a.test'\n")
+        with self.assertRaisesRegex(server_client.ConfigError, "no route sends"):
+            agent_memory.server_for(REPO)
+
+    def test_no_config_at_all_is_no_server(self):
+        self.assertIsNone(self.routing())
+        with self.assertRaisesRegex(server_client.ConfigError, "no agent-memory server is configured"):
+            agent_memory.server_for(REPO)
+
+    def test_a_broken_file_is_refused_with_its_path_and_route(self):
+        cases = [
+            ("[servers\n", "not valid TOML"),
+            ("[servers.Acme]\nurl = 'http://a.test'\n", "server 'Acme'"),
+            ("[servers.a]\n", "server a needs a url"),
+            ("[servers.a]\nurl = 'ftp://a.test'\n", "http:// or https://"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x/*'\nhome = 'b'\n", "route x/\\* names server 'b'"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x/?'\nhome = 'a'\n", "may use \\* as a wildcard"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nhome = 'a'\n", "a route needs a repo"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\nhome = 'a'\n[[routes]]\nrepo = 'X'\nhome = 'a'\n", "route X is there twice"),
+            ("[servers.a]\nurl = 'http://a.test'\n[[routes]]\nrepo = 'x'\nhome = 'a'\nread = 'a'\n", "read must be a list"),
+        ]
+        for text, said in cases:
+            with self.subTest(said=said):
+                self.write_config("servers.toml", text)
+                with self.assertRaisesRegex(server_client.ConfigError, said) as caught:
+                    self.routing()
+                self.assertIn(str(self.config / "servers.toml"), str(caught.exception))
+
+    def test_the_old_shared_layout_is_one_default_server(self):
+        self.write_config("server", "url = http://127.0.0.1:8765\ntoken = am_t\nmode = shared\n")
+        self.write_config("servers", f"{OTHER} = http://ignored.test\n")
+        routing = self.routing()
+        self.assertEqual((routing.servers, routing.source), ({"default": "http://127.0.0.1:8765"}, "old files"))
+        self.assertEqual([(route.repo, route.home) for route in routing.routes], [("*", "default")])
+        self.assertEqual(server_client.target(OTHER), ("http://127.0.0.1:8765", "am_t"))
+
+    def test_the_old_per_repo_layout_names_each_server_after_its_host(self):
+        long_host = "memory-store.platform-engineering.example-corporation.internal"
+        self.write_config("server", "url = http://127.0.0.1:8765\nmode = per-repo\n")
+        self.write_config(
+            "servers",
+            f"{REPO} = https://memory.acme.internal\n{OTHER} = http://127.0.0.1:8766\n"
+            f"github.com/example/third = https://{long_host}\ngithub.com/example/fourth = http://127.0.0.1:8765\n",
+        )
+        self.write_config("tokens", "https://memory.acme.internal = am_acme\n")
+        routing = self.routing()
+        names = {url: name for name, url in routing.servers.items()}
+        self.assertEqual(names["http://127.0.0.1:8765"], "default")
+        self.assertEqual(names["https://memory.acme.internal"], "memory-acme-internal")
+        self.assertEqual(names["http://127.0.0.1:8766"], "127-0-0-1")
+        long_name = names[f"https://{long_host}"]
+        self.assertTrue(server_client.SERVER_NAME.fullmatch(long_name), long_name)
+        self.assertLessEqual(len(long_name), 32)
+        # The same targets as before routes existed.
+        self.assertEqual(server_client.target(REPO), ("https://memory.acme.internal", "am_acme"))
+        self.assertEqual(server_client.target(OTHER), ("http://127.0.0.1:8766", None))
+        self.assertEqual(server_client.target("github.com/example/fourth"), ("http://127.0.0.1:8765", None))
+        self.assertEqual(server_client.target("gitlab.com/not/listed"), ("http://127.0.0.1:8765", None))
+        # Matching now ignores case, where the servers file matched exactly.
+        self.assertEqual(server_client.target(REPO.upper()), ("https://memory.acme.internal", "am_acme"))
+
+    def test_two_old_urls_on_one_host_get_the_port_in_the_name(self):
+        self.write_config("server", "url = http://127.0.0.1:8765\nmode = per-repo\n")
+        self.write_config("servers", f"{REPO} = http://a.test:8001\n{OTHER} = http://a.test:8002\n")
+        # Remotes are converted in sorted order: github.com/example/other (8002) gets the plain name.
+        servers = self.routing().servers
+        self.assertEqual(servers, {"default": "http://127.0.0.1:8765", "a-test": "http://a.test:8002", "a-test-8001": "http://a.test:8001"})
+
+
 class ClientTest(HomeCase):
     def test_every_request_sends_json_and_no_origin(self):
         stub = self.stub(token="am_t")
