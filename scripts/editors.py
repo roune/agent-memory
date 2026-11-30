@@ -1,8 +1,18 @@
 """MCP entries for editors: Claude Code, Cursor and Codex. Standard library only.
 
-`agent-memory connect --editor` registers the server's /mcp endpoint in each
-editor's user config, with a read-scope token minted for that editor. The files,
-checked against each tool's docs in November 2026:
+`agent-memory connect --editor` registers one stdio entry, agent-memory, that
+runs `<agent-memory> mcp` (mcp_local.py): the local server that asks every
+server a repo reads. The entry holds no token. Before it, each server had an
+HTTP entry for its /mcp with a read token in it; those are still read here, so
+connect --editor can replace them and uninstall can remove them. The stdio
+entry, as each tool writes it:
+
+- Claude Code: ~/.claude.json, mcpServers.<name> = {type: "stdio", command, args}.
+- Cursor: ~/.cursor/mcp.json, mcpServers.<name> = {command, args}.
+- Codex: ~/.codex/config.toml, [mcp_servers.<name>] with command and args, and
+  no cwd, so Codex starts it in the thread's folder.
+
+The HTTP entries, checked against each tool's docs in November 2026:
 
 - Claude Code: ~/.claude.json, mcpServers.<name> = {type: "http", url, headers}.
   That is what `claude mcp add --transport http --scope user <name> <url>
@@ -14,9 +24,10 @@ checked against each tool's docs in November 2026:
 
 Pi gets no MCP registration: it keeps capture through its extension.
 
-What was added is recorded in ~/.config/agent-memory/editors (tool, name, url,
-token id), so `uninstall` removes only those entries, and only while they still
-point where they were written.
+What was added is recorded in ~/.config/agent-memory/editors: for an HTTP entry
+its url and token id, for a stdio entry its command and args. `uninstall`
+removes only those entries, and only while they still are as they were written;
+`install` re-points a stdio entry when the command moves.
 """
 
 import json
@@ -33,6 +44,18 @@ EDITORS = ("claude-code", "cursor", "codex")
 NO_MCP = {"pi": "Pi gets no MCP registration; it keeps capture through its extension"}
 DEFAULT_NAME = "agent-memory"
 LABEL_PREFIX = "editor-"
+STDIO_ARGS = ["mcp"]
+
+
+class Stdio:
+    """An entry that runs `<command> mcp` over stdio. It holds no token."""
+
+    def __init__(self, command):
+        self.command = str(command)
+        self.args = list(STDIO_ARGS)
+
+    def recorded(self):
+        return {"command": self.command, "args": list(self.args)}
 
 
 class EditorError(Exception):
@@ -79,24 +102,6 @@ def server_urls(config):
     return urls
 
 
-def server_entries(config):
-    """[(entry name, url)]: the CLI's default server as agent-memory, then each other server as agent-memory-<its name>.
-
-    The names come from the CLI's servers (servers.toml, or the old files read
-    as servers), so an entry keeps its name when a server's URL changes."""
-    routing = server_client.read_routing(config)
-    if routing is None or config is None:
-        return []
-    entries = [(DEFAULT_NAME, config["url"])]
-    seen = {_key(config["url"])}
-    for name in sorted(routing.servers):
-        url = routing.servers[name]
-        if _key(url) not in seen:
-            seen.add(_key(url))
-            entries.append((f"{DEFAULT_NAME}-{name}", url))
-    return entries
-
-
 def _slug(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
@@ -128,8 +133,11 @@ def headers(token):
     return {"Authorization": f"Bearer {token}"} if token else None
 
 
-def entry(tool, url, token):
-    """The JSON entry for Claude Code or Cursor, or the table for Codex. No header without a token."""
+def entry(tool, url, token=None):
+    """The JSON entry for Claude Code or Cursor, or the table for Codex. url may be a Stdio. No header without a token."""
+    if isinstance(url, Stdio):
+        value = {"command": url.command, "args": list(url.args)}
+        return {"type": "stdio", **value} if tool == "claude-code" else value
     if tool == "claude-code":
         value = {"type": "http", "url": mcp_url(url)}
         if token:
@@ -149,7 +157,9 @@ def _toml_key(name):
     return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else json.dumps(name)
 
 
-def toml_block(name, url, token):
+def toml_block(name, url, token=None):
+    if isinstance(url, Stdio):
+        return f"[mcp_servers.{_toml_key(name)}]\ncommand = {json.dumps(url.command)}\nargs = {json.dumps(url.args)}\n"
     lines = [f"[mcp_servers.{_toml_key(name)}]", f"url = {json.dumps(mcp_url(url))}"]
     if token:
         lines.append(f"http_headers = {{ \"Authorization\" = {json.dumps('Bearer ' + token)} }}")
@@ -169,8 +179,14 @@ def display(tool, home):
     return "~/" + str(path_for(tool, home).relative_to(Path(home)))
 
 
-def shown(tool, name, url, token):
-    """What --print shows for one entry: the command to run, or what to put in the file."""
+def shown(tool, name, url, token=None):
+    """What --print shows for one entry: the command to run, or what to put in the file. url may be a Stdio."""
+    if isinstance(url, Stdio):
+        if tool == "claude-code":
+            return f"claude mcp add --transport stdio --scope user {name} -- {url.command} {' '.join(url.args)}"
+        if tool == "cursor":
+            return "~/.cursor/mcp.json: " + json.dumps({"mcpServers": {name: entry(tool, url)}})
+        return "~/.codex/config.toml:\n" + toml_block(name, url).rstrip("\n")
     if tool == "claude-code":
         command = f"claude mcp add --transport http --scope user {name} {mcp_url(url)}"
         if token:
@@ -238,8 +254,8 @@ def _read_toml(path, where):
     return text, parsed
 
 
-def current(tool, home):
-    """name -> url of every MCP entry in the tool's file (an entry without a url maps to None)."""
+def current_entries(tool, home):
+    """name -> the entry as the tool's file holds it, for every MCP entry ({} for one that isn't a table)."""
     path = path_for(tool, home)
     where = display(tool, home)
     if tool == "codex":
@@ -248,7 +264,21 @@ def current(tool, home):
         servers = _read_json(path, where).get("mcpServers", {})
     if not isinstance(servers, dict):
         return {}
-    return {name: (value.get("url") if isinstance(value, dict) else None) for name, value in servers.items()}
+    return {name: (value if isinstance(value, dict) else {}) for name, value in servers.items()}
+
+
+def current(tool, home):
+    """name -> url of every MCP entry in the tool's file (an entry without a url maps to None)."""
+    return {name: value.get("url") for name, value in current_entries(tool, home).items()}
+
+
+def _is_as_written(found, item):
+    """True while an entry is still as connect --editor recorded it: its url, or its command and args."""
+    if found is None:
+        return False
+    if "command" in item:
+        return found.get("command") == item["command"] and found.get("args") == item.get("args")
+    return found.get("url") == item.get("url")
 
 
 def _header_names(names):
@@ -295,7 +325,7 @@ def _edit_codex(path, where, add, remove):
     text, before = _read_toml(path, where)
     touched = set(add) | set(remove)
     edited = _drop_tables(text, touched).rstrip("\n")
-    blocks = [toml_block(name, url, token) for name, (url, token) in add.items()]
+    blocks = [toml_block(name, *_parts(value)) for name, value in add.items()]
     if blocks:
         edited = (edited + "\n\n" if edited else "") + "\n".join(blocks)
     else:
@@ -308,7 +338,7 @@ def _edit_codex(path, where, add, remove):
     fine = (
         after is not None
         and _same_rest(before, after, touched)
-        and all(servers.get(name) == entry("codex", url, token) for name, (url, token) in add.items())
+        and all(servers.get(name) == entry("codex", *_parts(value)) for name, value in add.items())
         and not any(name in servers for name in remove)
     )
     if not fine:
@@ -340,11 +370,16 @@ def check(tool, home, names, remove=()):
         _read_json(path, where)
 
 
+def _parts(value):
+    """(url or Stdio, token) for an add value: a (url, token) pair, or a Stdio."""
+    return (value, None) if isinstance(value, Stdio) else value
+
+
 def apply(tool, home, add, remove=()):
-    """Write add {name: (url, token)} and drop the names in remove, keeping every other entry. Returns the path."""
+    """Write add {name: (url, token) or Stdio} and drop the names in remove, keeping every other entry. Returns the path."""
     path = path_for(tool, home)
     where = display(tool, home)
-    private = any(token for _, token in add.values())
+    private = any(_parts(value)[1] for value in add.values())
     if tool == "codex":
         text = _edit_codex(path, where, add, remove)
         if path.exists() or text:
@@ -354,8 +389,8 @@ def apply(tool, home, add, remove=()):
     servers = dict(data.get("mcpServers", {}))
     for name in remove:
         servers.pop(name, None)
-    for name, (url, token) in add.items():
-        servers[name] = entry(tool, url, token)
+    for name, value in add.items():
+        servers[name] = entry(tool, *_parts(value))
     data["mcpServers"] = servers
     _write(path, json.dumps(data, indent=2) + "\n", private)
     return path
@@ -399,13 +434,35 @@ def write_record(record):
 
 
 def ours(tool, home, record):
-    """The recorded names for tool whose entry still points at the recorded url."""
-    found = current(tool, home)
-    return [
-        name
-        for name, item in record.get(tool, {}).items()
-        if name in found and found[name] == item.get("url")
-    ]
+    """The recorded names for tool whose entry is still as it was written."""
+    found = current_entries(tool, home)
+    return [name for name, item in record.get(tool, {}).items() if _is_as_written(found.get(name), item)]
+
+
+def repoint_stdio(home, command):
+    """Point every stdio entry connect --editor wrote, and still owns, at command.
+
+    install calls this when the command moves, for example after a mise
+    upgrade or a switch of install method. Returns [(tool, path, names)]."""
+    record = read_record()
+    command = str(command)
+    done = []
+    for tool in EDITORS:
+        found = current_entries(tool, home)
+        names = [
+            name
+            for name, item in record.get(tool, {}).items()
+            if "command" in item and item["command"] != command and _is_as_written(found.get(name), item)
+        ]
+        if not names:
+            continue
+        path = apply(tool, home, {name: Stdio(command) for name in names})
+        for name in names:
+            record[tool][name] = Stdio(command).recorded()
+        done.append((tool, path, names))
+    if done:
+        write_record(record)
+    return done
 
 
 def server_of(item):

@@ -71,6 +71,28 @@ def read_tokens():
     return tokens
 
 
+def read_token_entries():
+    """{url: {"token", "token_id", "minted"}} as read-tokens.json holds them. {} when missing or unreadable."""
+    try:
+        found = json.loads(read_tokens_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    return {url: entry for url, entry in found.items() if isinstance(url, str) and isinstance(entry, dict) and entry.get("token")}
+
+
+def save_read_tokens(entries):
+    """Write read-tokens.json, mode 0600. An empty one is removed."""
+    path = read_tokens_path()
+    if not entries:
+        if path.exists():
+            path.unlink()
+        return path
+    server_client._write_private(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+    return path
+
+
 def read_routing():
     """servers.toml as a Routing. ToolError when it is missing or broken: this never reads the old files."""
     path = server_client.routes_path()

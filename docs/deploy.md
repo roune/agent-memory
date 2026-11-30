@@ -239,7 +239,7 @@ curl -s http://127.0.0.1:8766/v1/health
   agent-memory connect --editor claude-code,cursor,codex
   ```
 
-  `connect --editor` registers each server in the editors, named after it: `agent-memory` for the `*` route's server, and `agent-memory-globex`. See [Connecting the CLI](server.md#connecting-the-cli).
+  `connect --editor` writes one entry, `agent-memory mcp`, which asks the servers each repo reads. See [Connecting editors](server.md#connecting-editors).
 - **A team server and a local one, side by side:** `agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt` makes the team server `default`, with the `*` route. Then `agent-memory server add personal --url http://127.0.0.1:8765` and `agent-memory route set 'github.com/<you>/*' personal` keep your own repos on your laptop.
 - **Each stack is upgraded on its own:** a new `compose.yaml` in its folder, then `docker compose -p <project> pull` and `up -d`.
 
@@ -250,7 +250,7 @@ curl -s http://127.0.0.1:8766/v1/health
 | Homebrew (from v0.2.0) | `brew upgrade agent-memory` | `agent-memory setup` |
 | PyPI with uv (from v0.2.0) | `uv tool upgrade roune-agent-memory` | `agent-memory setup` |
 | PyPI with pipx | `pipx upgrade roune-agent-memory` | `agent-memory setup` |
-| mise | `mise upgrade pipx:roune-agent-memory` | `agent-memory install`, then `agent-memory setup` |
+| mise | `mise upgrade pipx:roune-agent-memory` | `agent-memory install` (it points the hooks and the `agent-memory mcp` entry at the new version), then `agent-memory setup` |
 | uv from git | `uv tool upgrade roune-agent-memory` | `agent-memory setup` |
 | `install.sh` (from v0.2.0) | run the install command again, which installs the latest release. `uv tool upgrade` doesn't work here: the script pins the version with `==`, and upgrade stays inside the pin | `agent-memory setup` |
 | a clone | `git pull` | `./scripts/setup` |
@@ -341,7 +341,7 @@ agent-memory install
 agent-memory connect --editor claude-code,cursor,codex
 ```
 
-`connect --editor` mints a read-only token for each editor, so editor files never hold the write token.
+`connect --editor` writes one `agent-memory mcp` entry per editor and saves a read-only token for each server in `read-tokens.json`, so neither an editor file nor the process it starts holds the write token.
 
 ## Windows (WSL 2)
 

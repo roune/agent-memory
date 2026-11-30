@@ -6,7 +6,7 @@ Agent memory files a coding-agent session, or a slice of git history, and lets y
 
 ## How it works
 
-Hooks file each session or commit into a local inbox. Nothing is kept until you approve it on the review page, where you can also edit the text. Approve sends the note to the agent-memory server in Docker, which stores it and embeds it. Only approved notes reach the server. Transcripts stay on your laptop. Editors read the kept notes through MCP at `/mcp` (`search`, `get`, `list`; this repo's `.mcp.json` registers it).
+Hooks file each session or commit into a local inbox. Nothing is kept until you approve it on the review page, where you can also edit the text. Approve sends the note to the agent-memory server in Docker, which stores it and embeds it. Only approved notes reach the server. Transcripts stay on your laptop. Editors read the kept notes through MCP: `agent-memory mcp`, a local stdio server that asks each server a repo reads, or the server's own `/mcp` (`search`, `get`, `list`; this repo's `.mcp.json` registers it).
 
 ```mermaid
 flowchart LR
@@ -178,7 +178,7 @@ agent-memory config /path/to/repo
 agent-memory config /path/to/repo --git-hooks true --auto-approve false
 ```
 
-Let Claude Code, Cursor and Codex search the kept notes through MCP. It shows what it will write and asks first; with auth on, each editor gets its own read-only token:
+Let Claude Code, Cursor and Codex search the kept notes through MCP. Each editor gets one entry that runs `agent-memory mcp`, a local read-only server that asks every server the repo you're in reads (its home, then any `--read` servers), so the backend repo can ask how the frontend does something. It shows what it will write and asks first; the entry holds no token, and each server's read-only token stays in `~/.config/agent-memory/read-tokens.json`:
 
 ```
 agent-memory connect --editor claude-code,cursor,codex

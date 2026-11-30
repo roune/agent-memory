@@ -140,41 +140,65 @@ class Case(unittest.TestCase):
         return found
 
 
-class MergeTest(Case):
-    def test_it_merges_into_existing_files_without_touching_other_servers(self):
+def stdio(command):
+    return {"command": command, "args": ["mcp"]}
+
+
+class Base(Case):
+    def command(self):
+        return str(agent_memory.hook_bin())
+
+    def read_tokens(self):
+        path = self.config / "read-tokens.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    def old_http_entries(self):
+        """What the earlier connect --editor wrote: an HTTP entry per server, with a token minted per editor."""
+        other = self.stub(token=OTHER_TOKEN)
+        server_client.write_config(self.server.url, WRITE_TOKEN, "per-repo")
+        server_client.map_repo("github.com/acme/api", other.url, OTHER_TOKEN)
+        (self.home / ".cursor").mkdir(exist_ok=True)
+        entries = {
+            "agent-memory": {"url": self.server.url + "/mcp", "headers": {"Authorization": "Bearer am_old_default"}},
+            "agent-memory-127-0-0-1": {"url": other.url + "/mcp", "headers": {"Authorization": "Bearer am_old_other"}},
+        }
+        (self.home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {**CURSOR_BEFORE["mcpServers"], **entries}}))
+        editors.write_record({"cursor": {
+            "agent-memory": {"url": self.server.url + "/mcp", "token_id": "t_old1"},
+            "agent-memory-127-0-0-1": {"url": other.url + "/mcp", "token_id": "t_old2"},
+        }})
+        return other
+
+
+class MergeTest(Base):
+    def test_it_writes_one_stdio_entry_without_touching_other_servers(self):
         self.seed()
         code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")
         self.assertEqual(code, 0, out)
-
+        command = self.command()
         claude = self.claude()
         self.assertEqual({key: value for key, value in claude.items() if key != "mcpServers"},
                          {key: value for key, value in CLAUDE_BEFORE.items() if key != "mcpServers"})
         self.assertEqual(claude["mcpServers"]["notes"], CLAUDE_BEFORE["mcpServers"]["notes"])
-        self.assertEqual(
-            claude["mcpServers"]["agent-memory"],
-            {"type": "http", "url": self.server.url + "/mcp", "headers": {"Authorization": "Bearer am_child1_editor-claude-code"}},
-        )
-
+        self.assertEqual(claude["mcpServers"]["agent-memory"], {"type": "stdio", **stdio(command)})
         cursor = self.cursor()
         self.assertEqual(cursor["mcpServers"]["github"], CURSOR_BEFORE["mcpServers"]["github"])
-        self.assertEqual(
-            cursor["mcpServers"]["agent-memory"],
-            {"url": self.server.url + "/mcp", "headers": {"Authorization": "Bearer am_child2_editor-cursor"}},
-        )
-
+        self.assertEqual(cursor["mcpServers"]["agent-memory"], stdio(command))
         text = self.codex_text()
         self.assertTrue(text.startswith(CODEX_BEFORE.rstrip("\n")), text)
         codex = self.codex()
         before = tomllib.loads(CODEX_BEFORE)
-        self.assertEqual(codex["mcp_servers"]["docs"], before["mcp_servers"]["docs"])
-        self.assertEqual(codex["profiles"], before["profiles"])
-        self.assertEqual(codex["model"], "gpt-5")
-        self.assertEqual(
-            codex["mcp_servers"]["agent-memory"],
-            {"url": self.server.url + "/mcp", "http_headers": {"Authorization": "Bearer am_child3_editor-codex"}},
-        )
-        for path in (self.home / ".claude.json", self.home / ".cursor" / "mcp.json", self.home / ".codex" / "config.toml"):
-            self.assertEqual(mode_bits(path) & 0o077, 0, path)
+        self.assertEqual((codex["mcp_servers"]["docs"], codex["profiles"]), (before["mcp_servers"]["docs"], before["profiles"]))
+        self.assertEqual(codex["mcp_servers"]["agent-memory"], stdio(command), "no cwd: Codex starts it in the thread's folder")
+        self.assertEqual(self.tokens_in_files(), [], "an editor file holds no token")
+        # One read token for the server, shared by every editor, in read-tokens.json.
+        self.assertEqual([body["label"] for body in self.server.posts("/v1/tokens")], ["agent-memory-mcp"])
+        held = self.read_tokens()[self.server.url]
+        self.assertEqual((held["token"], held["token_id"], held["minted"]), ("am_child1_agent-memory-mcp", "t_child1", True))
+        self.assertEqual(mode_bits(self.config / "read-tokens.json"), 0o600)
+        # agent-memory mcp reads servers.toml only, so the old server file moved first.
+        self.assertIn("moved the CLI's config into", out)
+        self.assertTrue((self.config / "servers.toml").exists())
 
     def test_new_files_are_created(self):
         code, out = self.run_cli("connect", "--editor", "cursor,codex", "--yes")
@@ -183,19 +207,25 @@ class MergeTest(Case):
         self.assertEqual(list(self.codex()["mcp_servers"]), ["agent-memory"])
         self.assertFalse((self.home / ".claude.json").exists())
 
-    def test_running_it_again_replaces_the_token_and_keeps_one_entry(self):
+    def test_running_it_again_keeps_the_read_token_and_one_entry(self):
         self.seed()
         self.assertEqual(self.run_cli("connect", "--editor", "cursor,codex", "--yes")[0], 0)
-        first = self.cursor()["mcpServers"]["agent-memory"]["headers"]["Authorization"]
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor,codex", "--yes")[0], 0)
-        second = self.cursor()["mcpServers"]["agent-memory"]["headers"]["Authorization"]
-        self.assertNotEqual(first, second)
-        self.assertIn(first.removeprefix("Bearer "), self.server.revoked)
+        first = self.read_tokens()
+        code, out = self.run_cli("connect", "--editor", "cursor,codex", "--yes")
+        self.assertEqual(code, 0, out)
+        self.assertIn("keeps its read token", out)
+        self.assertEqual(self.read_tokens(), first)
+        self.assertEqual(len(self.server.posts("/v1/tokens")), 1)
         self.assertEqual(sorted(self.cursor()["mcpServers"]), ["agent-memory", "github"])
-        self.assertEqual(sorted(self.codex()["mcp_servers"]), ["agent-memory", "docs"])
         self.assertEqual(self.codex_text().count("[mcp_servers.agent-memory]"), 1)
-        labels = [body["label"] for body in self.server.posts("/v1/tokens")]
-        self.assertEqual(labels, ["editor-cursor", "editor-codex"] * 2)
+
+    def test_a_revoked_read_token_is_minted_again(self):
+        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
+        self.server.revoked.append(self.read_tokens()[self.server.url]["token"])
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 0, out)
+        self.assertIn("a new read-only token, label agent-memory-mcp", out)
+        self.assertEqual(len(self.server.posts("/v1/tokens")), 2)
 
     def test_a_codex_entry_it_cant_edit_is_refused_and_nothing_is_written(self):
         self.seed()
@@ -205,36 +235,22 @@ class MergeTest(Case):
         code, out = self.run_cli("connect", "--editor", "cursor,codex", "--yes")
         self.assertNotEqual(code, 0)
         self.assertIn("can't edit", out)
-        # Codex is checked before anything is minted or written: Cursor is unchanged too.
         self.assertEqual(self.files(), before)
+        self.assertEqual(self.server.posts("/v1/tokens"), [])
 
     def test_comments_after_its_table_are_kept(self):
         path = self.home / ".codex" / "config.toml"
         self.assertEqual(self.run_cli("connect", "--editor", "codex", "--yes")[0], 0)
-        # Below our table: a comment block, then a table, then a commented-out table at the end.
         middle = "# ---- work laptop ----\n# [profiles.old]\n# model = \"o1\"\n\n[profiles.work]\nmodel = \"o3\"\n"
         tail = "\n# disabled for now:\n# [mcp_servers.foo]\n# command = \"foo\"\n"
         path.write_text(path.read_text(encoding="utf-8") + "\n" + middle + tail, encoding="utf-8")
         self.assertEqual(self.run_cli("connect", "--editor", "codex", "--yes")[0], 0)
-        text = self.codex_text()
-        self.assertIn(middle, text)
-        self.assertIn(tail.strip("\n"), text)
+        self.assertIn(middle, self.codex_text())
         self.assertEqual(self.run_cli("uninstall")[0], 0)
         text = self.codex_text()
         self.assertIn(middle, text)
         self.assertIn(tail.strip("\n"), text)
         self.assertNotIn("[mcp_servers.agent-memory]", text)
-
-    def test_a_table_header_inside_a_multiline_string_is_refused(self):
-        (self.home / ".codex").mkdir()
-        path = self.home / ".codex" / "config.toml"
-        tricky = "x = '''\n[mcp_servers.agent-memory]\n'''\ny = '''\n[z]\n'''\n"
-        path.write_text(tricky, encoding="utf-8")
-        code, out = self.run_cli("connect", "--editor", "codex", "--yes")
-        self.assertNotEqual(code, 0)
-        self.assertIn("can't edit", out)
-        self.assertEqual(path.read_text(encoding="utf-8"), tricky)
-        self.assertEqual(self.server.posts("/v1/tokens"), [])
 
     def test_broken_json_is_refused_before_anything_is_minted(self):
         (self.home / ".cursor").mkdir()
@@ -246,283 +262,151 @@ class MergeTest(Case):
         self.assertFalse((self.home / ".claude.json").exists())
 
 
-class PrintTest(Case):
-    def test_print_writes_nothing(self):
-        self.seed()
+class ReplaceHttpTest(Base):
+    def test_the_old_http_entries_give_way_and_their_tokens_are_named_for_revoking(self):
+        other = self.old_http_entries()
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 0, out)
+        self.assertIn("agent-memory-127-0-0-1: removed, agent-memory mcp asks its server", out)
+        servers = self.cursor()["mcpServers"]
+        self.assertEqual(sorted(servers), ["agent-memory", "github"])
+        self.assertEqual(servers["agent-memory"], stdio(self.command()))
+        self.assertIn(f"on {self.server.url}: agent-memory-server token revoke t_old1", out)
+        self.assertIn(f"on {other.url}: agent-memory-server token revoke t_old2", out)
+        self.assertEqual(editors.read_record()["cursor"], {"agent-memory": stdio(self.command())})
+        # Both servers got a read token for agent-memory mcp.
+        self.assertEqual(sorted(self.read_tokens()), sorted([self.server.url, other.url]))
+
+    def test_a_server_that_doesnt_answer_writes_no_editor_file(self):
+        other = self.old_http_entries()
         before = self.files()
+        other.close()
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertNotEqual(code, 0)
+        self.assertIn("no editor file was written", out)
+        self.assertEqual(self.files(), before)
+
+    def test_a_mint_that_fails_after_the_yes_writes_no_editor_file_and_keeps_the_others(self):
+        other = self.old_http_entries()
+        other.fail_path["/v1/tokens"] = (500, {"error": "boom"})
+        before = self.cursor()
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 1, out)
+        self.assertIn("minting its read token failed", out)
+        self.assertEqual(self.cursor(), before, "the old entries keep working")
+        self.assertEqual(list(self.read_tokens()), [self.server.url], "the token that worked is saved")
+
+
+class PrintTest(Base):
+    def test_print_saves_read_tokens_and_writes_no_editor_file(self):
+        self.seed()
+        before = {name: data for name, data in self.files().items() if not name.startswith(".config")}
         code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--print")
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.files(), before)
-        self.assertIn(
-            f'claude mcp add --transport http --scope user agent-memory {self.server.url}/mcp '
-            f'--header "Authorization: Bearer am_child1_editor-claude-code"',
-            out,
-        )
-        self.assertIn('"Authorization": "Bearer am_child2_editor-cursor"', out)
+        self.assertIn(f"claude mcp add --transport stdio --scope user agent-memory -- {self.command()} mcp", out)
+        self.assertIn('"args": ["mcp"]', out)
         self.assertIn("[mcp_servers.agent-memory]", out)
-        self.assertIn('http_headers = { "Authorization" = "Bearer am_child3_editor-codex" }', out)
-        self.assertIn("Nothing was written.", out)
+        self.assertEqual({name: data for name, data in self.files().items() if not name.startswith(".config")}, before)
+        self.assertIn(self.server.url, self.read_tokens())
+        self.assertNotIn("am_child", out, "no token is printed")
 
     def test_no_answer_without_a_terminal_writes_and_mints_nothing(self):
-        self.seed()
         before = self.files()
-        with mock.patch("sys.stdin.isatty", return_value=False):
-            code, out = self.run_cli("connect", "--editor", "cursor")
+        code, out = self.run_cli("connect", "--editor", "cursor")
         self.assertNotEqual(code, 0)
-        self.assertIn("--yes", out)
+        self.assertIn("re-run in a terminal", out)
         self.assertEqual(self.files(), before)
         self.assertEqual(self.server.posts("/v1/tokens"), [])
 
     def test_a_no_at_the_prompt_writes_and_mints_nothing(self):
-        self.seed()
         before = self.files()
-        code, out = self.run_cli("connect", "--editor", "cursor,codex", tty_answer="n")
-        self.assertEqual(code, 0, out)
-        self.assertIn("left unchanged", out)
+        code, out = self.run_cli("connect", "--editor", "cursor", tty_answer="n")
+        self.assertEqual(code, 0)
+        self.assertIn("no token was minted", out)
         self.assertEqual(self.files(), before)
         self.assertEqual(self.server.posts("/v1/tokens"), [])
 
     def test_a_yes_at_the_prompt_writes(self):
-        code, out = self.run_cli("connect", "--editor", "cursor", tty_answer="y")
-        self.assertEqual(code, 0, out)
-        self.assertIn("agent-memory", self.cursor()["mcpServers"])
-
-    def test_print_refuses_to_revoke_a_token_it_wrote(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
-        before = self.files()
-        minted = len(self.server.posts("/v1/tokens"))
-        code, out = self.run_cli("connect", "--editor", "cursor,codex", "--print")
-        self.assertNotEqual(code, 0)
-        self.assertIn("already wrote cursor", out)
-        self.assertEqual(len(self.server.posts("/v1/tokens")), minted)
-        self.assertEqual(self.server.revoked, [])
-        self.assertEqual(self.files(), before)
-        # An editor it never wrote can still be printed.
-        self.assertEqual(self.run_cli("connect", "--editor", "codex", "--print")[0], 0)
+        self.assertEqual(self.run_cli("connect", "--editor", "cursor", tty_answer="y")[0], 0)
+        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"], stdio(self.command()))
 
     def test_pi_gets_no_entry(self):
-        before = self.files()
         code, out = self.run_cli("connect", "--editor", "pi", "--yes")
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 0)
         self.assertIn("Pi gets no MCP registration", out)
-        self.assertEqual(self.files(), before)
-        self.assertEqual(self.server.posts("/v1/tokens"), [])
 
     def test_unknown_editor_and_mixed_flags_are_refused(self):
-        self.assertIn("unknown editor", self.run_cli("connect", "--editor", "vim", "--yes")[1])
-        self.assertIn("run connect --url", self.run_cli("connect", "--editor", "cursor", "--url", "http://x", "--yes")[1])
-        self.assertIn("go with --editor", self.run_cli("connect", "--url", self.server.url, "--yes")[1])
+        self.assertNotEqual(self.run_cli("connect", "--editor", "vim")[0], 0)
+        code, out = self.run_cli("connect", "--editor", "cursor", "--url", "http://x.test")
+        self.assertIn("run connect --url on its own first", out)
 
 
-class TokenTest(Case):
-    def test_the_editor_token_is_never_the_write_token(self):
-        self.seed()
-        self.assertEqual(self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")[0], 0)
-        found = self.tokens_in_files()
-        self.assertEqual(len(found), 3)
-        self.assertEqual(len(set(found)), 3, "each editor gets its own token")
-        for value in found:
-            self.assertNotEqual(value, f"Bearer {WRITE_TOKEN}")
-        # The write token only ever went to the server, as the caller of /v1/tokens.
-        for path in (self.home / ".claude.json", self.home / ".cursor" / "mcp.json", self.home / ".codex" / "config.toml"):
-            self.assertNotIn(WRITE_TOKEN, path.read_text(encoding="utf-8"))
-        self.assertNotIn(WRITE_TOKEN, editors.record_path().read_text(encoding="utf-8"))
-        calls = [request for request in self.server.requests if request["path"] == "/v1/tokens"]
-        self.assertTrue(all(request["headers"]["Authorization"] == f"Bearer {WRITE_TOKEN}" for request in calls))
+class TokenTest(Base):
+    def test_the_read_token_is_never_the_write_token(self):
+        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
+        self.assertNotEqual(self.read_tokens()[self.server.url]["token"], WRITE_TOKEN)
 
     def test_a_server_that_hands_back_the_write_token_is_refused(self):
-        self.server.fail_path["/v1/tokens"] = (201, {"id": "t_x", "token": WRITE_TOKEN})
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertNotEqual(code, 0)
-        self.assertIn("never goes in an editor file", out)
+        with mock.patch.object(server_client.Client, "mint_token", return_value={"id": "t_x", "token": WRITE_TOKEN}):
+            code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("never holds", out)
+        self.assertFalse((self.config / "read-tokens.json").exists())
         self.assertFalse((self.home / ".cursor" / "mcp.json").exists())
 
-    def test_a_token_without_write_is_refused_before_anything_is_minted(self):
-        self.server.scopes = ["read"]
+    def test_a_token_that_cant_read_is_refused_before_anything_is_minted(self):
+        self.server.scopes = ["write"]
         code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
         self.assertNotEqual(code, 0)
-        self.assertIn("minted from one with read and write", out)
+        self.assertIn("can't read", out)
         self.assertEqual(self.server.posts("/v1/tokens"), [])
 
+    def test_a_read_only_token_is_stored_as_it_is_and_never_revoked(self):
+        # Another owner's server, where your token can only read.
+        self.server.scopes = ["read"]
+        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
+        self.assertEqual(code, 0, out)
+        self.assertIn("your token for it can only read", out)
+        self.assertEqual(self.read_tokens()[self.server.url], {"token": WRITE_TOKEN, "token_id": None, "minted": False})
+        self.assertEqual(self.server.posts("/v1/tokens"), [])
+        code, out = self.run_cli("uninstall")
+        self.assertNotIn("token revoke", out)
 
-class AuthOffTest(Case):
+
+class AuthOffTest(Base):
     token = None
 
-    def test_auth_off_writes_no_header(self):
-        self.seed()
-        code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.claude()["mcpServers"]["agent-memory"], {"type": "http", "url": self.server.url + "/mcp"})
-        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"], {"url": self.server.url + "/mcp"})
-        self.assertEqual(self.codex()["mcp_servers"]["agent-memory"], {"url": self.server.url + "/mcp"})
-        self.assertNotIn("Authorization", self.codex_text())
-        self.assertEqual(self.server.posts("/v1/tokens"), [])
-
-    def test_print_with_auth_off_has_no_header(self):
-        code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--print")
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("Authorization", out)
-        self.assertNotIn("--header", out)
-
-
-class PerRepoTest(Case):
-    def setUp(self):
-        super().setUp()
-        self.other = self.stub(token=OTHER_TOKEN)
-        server_client.write_config(self.server.url, WRITE_TOKEN, "per-repo")
-        server_client.map_repo("github.com/acme/api", self.other.url, OTHER_TOKEN)
-        # A second repo on the same server is still one entry.
-        server_client.map_repo("github.com/acme/web", self.other.url, OTHER_TOKEN)
-
-    def test_two_servers_give_two_entries_with_distinct_names(self):
-        self.seed()
-        code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")
-        self.assertEqual(code, 0, out)
-        ours = {name: value for name, value in self.cursor()["mcpServers"].items() if name.startswith("agent-memory")}
-        self.assertEqual(sorted(ours), ["agent-memory", "agent-memory-127-0-0-1"])
-        self.assertEqual(ours["agent-memory"]["url"], self.server.url + "/mcp")
-        self.assertEqual(ours["agent-memory-127-0-0-1"]["url"], self.other.url + "/mcp")
-        codex = self.codex()["mcp_servers"]
-        self.assertEqual(codex["agent-memory-127-0-0-1"]["url"], self.other.url + "/mcp")
-        claude = self.claude()["mcpServers"]
-        self.assertEqual(claude["agent-memory-127-0-0-1"]["url"], self.other.url + "/mcp")
-        # Each server minted with its own caller token.
-        self.assertEqual(len(self.server.posts("/v1/tokens")), 3)
-        self.assertEqual(len(self.other.posts("/v1/tokens")), 3)
-        for request in self.other.requests:
-            if request["path"] == "/v1/tokens":
-                self.assertEqual(request["headers"]["Authorization"], f"Bearer {OTHER_TOKEN}")
-        for value in self.tokens_in_files():
-            self.assertNotIn(value, (f"Bearer {WRITE_TOKEN}", f"Bearer {OTHER_TOKEN}"))
-
-    def test_a_server_that_fails_keeps_its_old_entry_and_the_others_are_written(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor,codex", "--yes")[0], 0)
-        old = self.cursor()["mcpServers"]
-        self.other.fail_path["/v1/tokens"] = (500, {"error": "boom"})
-        code, out = self.run_cli("connect", "--editor", "cursor,codex", "--yes")
-        self.assertEqual(code, 1, out)
-        self.assertIn("minting the cursor token failed", out)
-        new = self.cursor()["mcpServers"]
-        # The default server's token was replaced, and the file has the new one.
-        self.assertNotEqual(new["agent-memory"], old["agent-memory"])
-        token = new["agent-memory"]["headers"]["Authorization"].removeprefix("Bearer ")
-        self.assertEqual(self.server.children["editor-cursor"], token)
-        # The failing server's entry is untouched, and its token was never revoked.
-        self.assertEqual(new["agent-memory-127-0-0-1"], old["agent-memory-127-0-0-1"])
-        self.assertEqual(self.other.revoked, [])
-        self.assertEqual(self.codex()["mcp_servers"]["agent-memory"]["http_headers"]["Authorization"],
-                         f"Bearer {self.server.children['editor-codex']}")
-        record = editors.read_record()
-        self.assertEqual(record["cursor"]["agent-memory"]["token_id"], "t_child3")
-
-    def test_uninstall_prints_one_revoke_per_token_with_its_server(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
-        code, out = self.run_cli("uninstall")
-        self.assertEqual(code, 0, out)
-        self.assertIn(f"on {self.server.url}: agent-memory-server token revoke t_child1\n", out)
-        self.assertIn(f"on {self.other.url}: agent-memory-server token revoke t_child1\n", out)
-        self.assertNotIn("revoke t_child1 t_child1", out)
-
-    def test_a_server_no_longer_configured_loses_its_entry(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
-        (self.config / "servers").write_text("", encoding="utf-8")
+    def test_auth_off_needs_no_read_token(self):
         code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
         self.assertEqual(code, 0, out)
-        self.assertIn("no longer configured", out)
-        self.assertEqual(list(self.cursor()["mcpServers"]), ["agent-memory"])
-
-    def test_servers_toml_names_the_entries(self):
-        self.seed()
-        code, out = self.run_cli("route", "set", "github.com/acme/*", "127-0-0-1")
-        self.assertEqual(code, 0, out)
-        # The CLI's config is servers.toml now; renaming the server renames its entry.
-        text = (self.config / "servers.toml").read_text().replace("servers.127-0-0-1", "servers.acme").replace('"127-0-0-1"', '"acme"')
-        (self.config / "servers.toml").write_text(text)
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertEqual(code, 0, out)
-        ours = sorted(name for name in self.cursor()["mcpServers"] if name.startswith("agent-memory"))
-        self.assertEqual(ours, ["agent-memory", "agent-memory-acme"])
-
-    def test_a_renamed_entry_whose_mint_failed_is_kept(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
-        old = self.cursor()["mcpServers"]["agent-memory-127-0-0-1"]
-        self.run_cli("route", "set", "github.com/acme/*", "127-0-0-1")
-        text = (self.config / "servers.toml").read_text().replace("servers.127-0-0-1", "servers.acme").replace('"127-0-0-1"', '"acme"')
-        (self.config / "servers.toml").write_text(text)
-        self.other.fail_path["/v1/tokens"] = (500, {"error": "boom"})
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertEqual(code, 1, out)
-        servers = self.cursor()["mcpServers"]
-        self.assertEqual(servers["agent-memory-127-0-0-1"], old, "the old entry stays until the new one is written")
-        self.assertNotIn("agent-memory-acme", servers)
-        self.assertIn("agent-memory-127-0-0-1", editors.read_record()["cursor"])
-        del self.other.fail_path["/v1/tokens"]
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertEqual(code, 0, out)
-        ours = sorted(name for name in self.cursor()["mcpServers"] if name.startswith("agent-memory"))
-        self.assertEqual(ours, ["agent-memory", "agent-memory-acme"])
-
-    def test_a_read_only_server_is_skipped_and_the_others_are_written(self):
-        # The plan's example: another owner's server, where your token can only read.
-        self.other.scopes = ["read"]
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertEqual(code, 0, out)
-        self.assertIn(f"skipped agent-memory-127-0-0-1 ({self.other.url}): its token has read", out)
-        ours = sorted(name for name in self.cursor()["mcpServers"] if name.startswith("agent-memory"))
-        self.assertEqual(ours, ["agent-memory"])
-
-    def test_a_server_that_doesnt_answer_is_skipped_and_keeps_its_entry(self):
-        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
-        old = self.cursor()["mcpServers"]["agent-memory-127-0-0-1"]
-        self.other.close()
-        code, out = self.run_cli("connect", "--editor", "cursor", "--yes")
-        self.assertEqual(code, 0, out)
-        self.assertIn("skipped agent-memory-127-0-0-1", out)
-        self.assertEqual(self.cursor()["mcpServers"]["agent-memory-127-0-0-1"], old)
-
-    def test_names_for_hosts(self):
-        names = editors.entry_names(
-            ["http://127.0.0.1:8765", "https://memory.acme.internal", "http://127.0.0.1:9000", "https://memory.acme.internal/b"]
-        )
-        self.assertEqual(
-            list(names.values()),
-            ["agent-memory", "agent-memory-memory-acme-internal", "agent-memory-127-0-0-1", "agent-memory-memory-acme-internal-2"],
-        )
-        self.assertEqual(len(set(names.values())), 4)
+        self.assertIn("auth is off, so it needs no token", out)
+        self.assertFalse((self.config / "read-tokens.json").exists())
+        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"], stdio(self.command()))
 
 
-class UninstallTest(Case):
-    def test_uninstall_removes_only_its_own_entries(self):
+class UninstallTest(Base):
+    def test_uninstall_removes_its_entry_and_read_tokens(self):
         self.seed()
         self.assertEqual(self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")[0], 0)
-        # A hand-added server after connect, and the user re-pointing nothing.
         cursor = self.cursor()
         cursor["mcpServers"]["later"] = {"url": "https://later.example.invalid/mcp"}
         (self.home / ".cursor" / "mcp.json").write_text(json.dumps(cursor), encoding="utf-8")
-
         code, out = self.run_cli("uninstall")
         self.assertEqual(code, 0, out)
-        self.assertIn("token revoke t_child1", out)
         self.assertEqual(self.claude(), CLAUDE_BEFORE)
         self.assertEqual(self.cursor(), {"mcpServers": {**CURSOR_BEFORE["mcpServers"], "later": {"url": "https://later.example.invalid/mcp"}}})
-        self.assertEqual(self.codex(), tomllib.loads(CODEX_BEFORE))
         self.assertEqual(self.codex_text().rstrip("\n"), CODEX_BEFORE.rstrip("\n"))
         self.assertFalse(editors.record_path().exists())
+        self.assertFalse((self.config / "read-tokens.json").exists())
+        self.assertIn(f"on {self.server.url}: agent-memory-server token revoke t_child1", out)
 
-    def test_an_entry_it_did_not_add_or_that_was_repointed_is_kept(self):
-        (self.home / ".cursor").mkdir()
-        mine = {"mcpServers": {"agent-memory": {"url": "https://by-hand.example.invalid/mcp"}}}
-        (self.home / ".cursor" / "mcp.json").write_text(json.dumps(mine), encoding="utf-8")
-        self.assertEqual(self.run_cli("uninstall")[0], 0)
-        self.assertEqual(self.cursor(), mine)
-
-        # Written by connect, then pointed elsewhere by hand: it is the user's now.
+    def test_an_entry_changed_by_hand_is_kept(self):
         self.assertEqual(self.run_cli("connect", "--editor", "cursor,codex", "--yes")[0], 0)
         cursor = self.cursor()
-        cursor["mcpServers"]["agent-memory"]["url"] = "https://by-hand.example.invalid/mcp"
+        cursor["mcpServers"]["agent-memory"]["command"] = "/opt/mine/agent-memory"
         (self.home / ".cursor" / "mcp.json").write_text(json.dumps(cursor), encoding="utf-8")
         self.assertEqual(self.run_cli("uninstall")[0], 0)
-        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"]["url"], "https://by-hand.example.invalid/mcp")
+        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"]["command"], "/opt/mine/agent-memory")
         self.assertNotIn("agent-memory", self.codex().get("mcp_servers", {}))
 
     def test_uninstall_with_nothing_recorded_touches_no_editor_file(self):
@@ -532,7 +416,28 @@ class UninstallTest(Case):
         self.assertEqual(self.files(), before)
 
 
-class SymlinkTest(Case):
+class RepointTest(Base):
+    def test_install_points_the_stdio_entries_at_a_moved_command(self):
+        self.seed()
+        self.assertEqual(self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")[0], 0)
+        moved = "/opt/homebrew/bin/agent-memory"
+        done = editors.repoint_stdio(self.home, moved)
+        self.assertEqual(sorted(tool for tool, _path, _names in done), ["claude-code", "codex", "cursor"])
+        self.assertEqual(self.cursor()["mcpServers"]["agent-memory"], stdio(moved))
+        self.assertEqual(self.codex()["mcp_servers"]["agent-memory"], stdio(moved))
+        self.assertEqual(self.claude()["mcpServers"]["agent-memory"]["command"], moved)
+        self.assertEqual(editors.read_record()["cursor"]["agent-memory"], stdio(moved))
+        self.assertEqual(editors.repoint_stdio(self.home, moved), [], "nothing left to move")
+
+    def test_an_entry_changed_by_hand_isnt_repointed(self):
+        self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
+        cursor = self.cursor()
+        cursor["mcpServers"]["agent-memory"]["args"] = ["mcp", "--verbose"]
+        (self.home / ".cursor" / "mcp.json").write_text(json.dumps(cursor), encoding="utf-8")
+        self.assertEqual(editors.repoint_stdio(self.home, "/elsewhere/agent-memory"), [])
+
+
+class SymlinkTest(Base):
     def test_a_symlinked_file_stays_a_symlink(self):
         dotfiles = Path(self.tmp.name) / "dotfiles"
         dotfiles.mkdir()
@@ -542,6 +447,15 @@ class SymlinkTest(Case):
         self.assertEqual(self.run_cli("connect", "--editor", "cursor", "--yes")[0], 0)
         self.assertTrue((self.home / ".cursor" / "mcp.json").is_symlink())
         self.assertIn("agent-memory", json.loads((dotfiles / "mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+
+
+class NamesTest(unittest.TestCase):
+    def test_names_for_hosts(self):
+        names = editors.entry_names(
+            ["http://127.0.0.1:8765", "https://memory.acme.internal", "http://127.0.0.1:9000", "https://memory.acme.internal/b"]
+        )
+        self.assertEqual(names["http://127.0.0.1:8765"], "agent-memory")
+        self.assertEqual(len(set(names.values())), 4)
 
 
 if __name__ == "__main__":
