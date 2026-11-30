@@ -1026,6 +1026,22 @@ class NamedServerTest(SetupCase):
             ],
         )
 
+    def test_an_old_compose_without_config_files_reads_them_from_the_labels(self):
+        # Compose before 2.4 (2.2.3 here) lists only Name and Status.
+        self.succeed(name="globex", port=8766)
+        self.probed.clear()
+        self.docker.answers["ls"] = Ran(0, json.dumps([{"Name": "agent-memory-server-globex", "Status": "running(2)"}]), "")
+        self.docker.answers["ps"] = Ran(0, f"agent-memory-server-globex\t{self.named / 'compose.yaml'}\nagent-memory\t/code/agent-memory/compose.yaml\n", "")
+        self.succeed(name="globex")
+        self.assertEqual(self.probed, [])
+        result, out, err = self.setup(list_instances=True)
+        self.assertIn(f"globex  http://127.0.0.1:8766  running  {self.named}", out)
+
+    def test_an_old_compose_from_another_folder_still_refuses(self):
+        self.docker.answers["ls"] = Ran(0, json.dumps([{"Name": "agent-memory-server-globex", "Status": "running(2)"}]), "")
+        self.docker.answers["ps"] = Ran(0, "agent-memory-server-globex\t/elsewhere/compose.yaml\n", "")
+        self.assertIn("/elsewhere", self.refuse(name="globex", port=8766))
+
     def test_list_with_nothing_set_up(self):
         result, out, err = self.setup(list_instances=True)
         self.assertEqual((result, out), (0, "setup runs no server yet. Run agent-memory setup.\n"))

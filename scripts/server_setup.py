@@ -410,10 +410,32 @@ def compose_projects(deps):
             "Update Docker Compose, then run agent-memory setup again."
         )
     projects = []
+    missing = False
     for item in listed:
         files = [part.strip() for part in str(item.get("ConfigFiles") or "").split(",") if part.strip()]
+        missing = missing or "ConfigFiles" not in item
         projects.append((str(item.get("Name") or ""), str(item.get("Status") or ""), files))
+    if missing:
+        # Compose before 2.4 lists no ConfigFiles. Its containers carry them in a label.
+        labelled = config_files_from_labels(deps)
+        projects = [(name, status, files or labelled.get(name, [])) for name, status, files in projects]
     return projects
+
+
+def config_files_from_labels(deps):
+    """{project: [config files]} from the compose labels on every container, running or stopped. {} when docker ps fails."""
+    ran = deps.run(
+        ["docker", "ps", "-a", "--format", '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}']
+    )
+    if ran.returncode != 0:
+        return {}
+    found = {}
+    for line in ran.stdout.splitlines():
+        name, _, files = line.partition("\t")
+        listed = [part.strip() for part in files.split(",") if part.strip()]
+        if name.strip() and listed:
+            found.setdefault(name.strip(), listed)
+    return found
 
 
 def is_running(status):
