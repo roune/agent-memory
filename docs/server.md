@@ -346,7 +346,7 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 | `AGENT_MEMORY_QDRANT_URL` | `http://qdrant:6333` | Qdrant on the compose network. |
 | `AGENT_MEMORY_QDRANT_API_KEY` | none | Sent as `api-key` when Qdrant has one. |
 | `AGENT_MEMORY_PORT` | `8765` | Read by the compose files, not by the server: the port published on the host. The server listens on 8765 inside the container either way. See [deploy.md](deploy.md#a-second-stack-by-hand). |
-| `AGENT_MEMORY_ALLOWED_HOSTS` | `127.0.0.1:8765,localhost:8765` | See the browser rules. The compose files' default is `127.0.0.1:8765` plus `127.0.0.1` and `localhost` on `AGENT_MEMORY_PORT`. If you set it yourself, keep `127.0.0.1:8765`, which the image's health check sends. |
+| `AGENT_MEMORY_ALLOWED_HOSTS` | `127.0.0.1:8765,localhost:8765` | See the browser rules. `compose.yaml`'s default is `127.0.0.1:8765` plus `127.0.0.1` and `localhost` on `AGENT_MEMORY_PORT`. `compose.team.yaml` has no default: it puts `127.0.0.1:8765` in front of the names you set. If you set it yourself, keep `127.0.0.1:8765`, which the image's health check sends. |
 | `AGENT_MEMORY_ALLOWED_ORIGINS` | none | See the browser rules. |
 | `AGENT_MEMORY_MODELS_DIR` | `/opt/agent-memory/models` in the image | Where the baked checkpoint is. The image sets `HF_HUB_OFFLINE=1`, so the server never downloads a model. |
 | `AGENT_MEMORY_EMBEDDER`, `AGENT_MEMORY_EMBED_MODEL` | `fastembed`, `BAAI/bge-small-en-v1.5` | See [embedding-model.md](embedding-model.md). |

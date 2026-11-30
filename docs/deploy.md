@@ -206,7 +206,7 @@ curl -s http://127.0.0.1:8766/v1/health
 ```
 
 - **`AGENT_MEMORY_PORT` comes after v0.2.0.** v0.2.0's `compose.yaml` always publishes 8765. Until the next release, take the file from `main`, as above. It runs the same published image.
-- **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container.
+- **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container. Put it in `.env`, not in your shell: compose prefers a variable from the shell, which would move every stack you start from that shell, `setup`'s included.
 - **The allowed hosts follow the port.** Here they are `127.0.0.1:8766` and `localhost:8766`, plus `127.0.0.1:8765`, which the image's health check sends from inside the container. If you set `AGENT_MEMORY_ALLOWED_HOSTS` yourself, keep `127.0.0.1:8765` in it.
 - **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server`, which is `setup`'s project.
 - **`agent-memory setup` and the clone's `scripts/setup` manage one stack, on 8765.** Don't set `AGENT_MEMORY_PORT` in their folder.
