@@ -226,14 +226,14 @@ It uses the servers that `connect --url` already wrote. Each editor gets an entr
 
 - **Tools:** `search`, `get`, `list`, as on the server's `/mcp`, plus `repos`, which lists each server and the repos it holds, so an agent can find another repo's remote id. Every hit carries `server`, the name of the server it came from, and `get` takes that `server`. Each tool also takes an optional `project`.
 - **Which project:**
-  1. the `project` argument (a folder or a remote id);
+  1. the `project` argument: a folder, whose repo root's remote id is used (its `.agent-memory.toml` `repo =` included), or a remote id such as `github.com/owner/name`. A path that isn't a folder here is an error, not a remote id;
   2. `CLAUDE_PROJECT_DIR`, which Claude Code sets;
   3. the working folder, when it's a git repo and not your home folder (Codex starts the server in the thread's folder).
   
   Without one, it asks the `*` route's servers, or answers an error that lists the routes. Cursor shares one process between windows, so the instructions tell the agent to pass its workspace folder.
 - **Fan-out:**
-  - Every server is asked at once, with 8 seconds each.
-  - A server that fails is listed under `unavailable`, with the fix for a 401, while the others answer. Only when all of them fail is the result an error.
+  - Every server is asked at once. A request gets at most 8 seconds, and a whole tool call 20, so a call stays well inside Codex's 60-second tool timeout. `get` asks every server at once too, and the first in the read set's order that holds the memory answers, so home wins; when a server couldn't be asked, the answer says so rather than that the memory doesn't exist.
+  - A server that fails, a 400 included, is listed under `unavailable`, with the fix for a 401, while the others answer. Only when all of them fail is the result an error.
   - Search merges by score when every server reports the same embedder in `/v1/health`, and otherwise takes each server's best in turn. Then the newer side of a supersede goes first, within each server.
   - `list` merges newest first, and asks each server for at most `offset + limit` rows, up to 2000.
 - **What it reads:** only `servers.toml` and `read-tokens.json` (`{url: {"token", "token_id"}}`, mode 0600), never `tokens` or the old `server` file. So the process an editor starts holds no write token. A server with auth off needs no read token.

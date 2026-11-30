@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -208,6 +209,47 @@ class ProtocolTest(McpCase):
                 self.assertEqual("structuredContent" in answers[1]["result"], structured)
 
 
+class RobustnessTest(McpCase):
+    def test_a_lone_surrogate_doesnt_end_the_server(self):
+        answers = self.run_lines(
+            [
+                '{"jsonrpc":"2.0","id":"\\ud800","method":"\\ud800"}',
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "deploy \ud83d", "project": ACME}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+            ]
+        )
+        self.assertEqual(answers[0]["error"]["code"], -32601)
+        self.assertEqual(answers[-1], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+    def test_one_servers_400_doesnt_throw_away_the_others(self):
+        self.studio.fail_path["/v1/search"] = (400, {"error": "unknown filter: kind"})
+        failed, found = self.call("search", {"query": "deploy", "project": ACME})
+        self.assertFalse(failed, found)
+        self.assertEqual({hit["server"] for hit in found["results"]}, {"acme"})
+        self.assertEqual([(entry["server"], "unknown filter" in entry["error"]) for entry in found["unavailable"]], [("studio", True)])
+        self.acme.fail_path["/v1/search"] = (400, {"error": "unknown filter: kind"})
+        failed, said = self.call("search", {"query": "deploy", "project": ACME})
+        self.assertTrue(failed)
+        self.assertIn("unknown filter: kind", said)
+
+    def test_a_silent_server_costs_one_budget_not_one_per_request(self):
+        from stub_server import SilentServer
+
+        silent = SilentServer()
+        self.addCleanup(silent.close)
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.acme.url}'\n[servers.quiet]\nurl = '{silent.url}'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'acme'\nread = ['quiet']\n"
+        )
+        with mock.patch.object(mcp_local, "CALL_BUDGET", 1.0), mock.patch.object(mcp_local, "SERVER_TIMEOUT", 5.0):
+            started = time.monotonic()
+            failed, found = self.call("list", {"limit": 3})
+            took = time.monotonic() - started
+        self.assertFalse(failed, found)
+        self.assertLess(took, 3.0)
+        self.assertEqual([entry["server"] for entry in found["unavailable"]], ["quiet"])
+
+
 class ProjectTest(McpCase):
     def test_instructions_name_the_project_found_at_start(self):
         environ = {"CLAUDE_PROJECT_DIR": self.clone(ACME)}
@@ -251,6 +293,13 @@ class ProjectTest(McpCase):
 
     def test_a_bad_project_argument_says_so(self):
         self.assertIn("is a folder or a remote id", self.call("repos", {"project": "nonsense"})[1])
+        self.assertIn("is a folder or a remote id", self.call("repos", {"project": "owner/name"})[1], "a remote id starts with its host")
+        self.write_routes(star=True)
+        for missing in ("/Users/someone/work/backend", "~/no/such/folder", "./backend"):
+            with self.subTest(project=missing):
+                failed, said = self.call("repos", {"project": missing})
+                self.assertTrue(failed, "a folder that isn't here must not fall back to the * route")
+                self.assertIn("there is no folder", said)
         no_origin = Path(self.tmp.name) / "no-origin"
         no_origin.mkdir()
         self.assertIn("has no origin remote", self.call("repos", {"project": str(no_origin)})[1])
@@ -350,6 +399,11 @@ class GetListReposTest(McpCase):
         failed, found = self.call("get", {"document_id": "tester-learning-a1", "server": "acme"})
         self.assertEqual(found["server"], "acme")
         self.assertIn("no approved memory nope on acme, studio", self.call("get", {"document_id": "nope", "project": ACME})[1])
+        # Home down: the answer says it wasn't asked, rather than that the memory doesn't exist.
+        self.acme.close()
+        said = self.call("get", {"document_id": "tester-learning-a1", "project": ACME})[1]
+        self.assertIn("no approved memory tester-learning-a1 on studio; not asked, so it may be there: acme:", said)
+        self.assertEqual(self.call("get", {"document_id": "tester-learning-s1", "project": ACME})[1]["server"], "studio")
         self.assertIn("no server named 'web'", self.call("get", {"document_id": "x", "server": "web"})[1])
 
     def test_list_merges_newest_first_and_pages_across_servers(self):
@@ -374,6 +428,27 @@ class GetListReposTest(McpCase):
 
 
 class CommandTest(McpCase):
+    def test_a_subfolder_takes_its_repo_roots_override(self):
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.acme.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n"
+            "[[routes]]\nrepo = 'github.com/acme/private-override'\nhome = 'studio'\n[[routes]]\nrepo = '*'\nhome = 'acme'\n"
+        )
+        clone = Path(self.tmp.name) / "clone"
+        (clone / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", "https://github.com/acme/api.git"], check=True)
+        (clone / ".agent-memory.toml").write_text('repo = "github.com/acme/private-override"\n')
+        env = dict(os.environ, HOME=str(self.home), AGENT_MEMORY_DIR=str(Path(self.tmp.name) / "state"))
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        line = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "repos", "arguments": {"project": str(clone / "src")}}}
+        done = subprocess.run(
+            [sys.executable, str(SCRIPTS / "agent_memory.py"), "mcp"], input=json.dumps(line) + "\n",
+            env=env, cwd=str(clone / "src"), capture_output=True, text=True, timeout=60,
+        )
+        found = json.loads(json.loads(done.stdout)["result"]["content"][0]["text"])
+        self.assertEqual(found["project"], "github.com/acme/private-override")
+        self.assertEqual([server["server"] for server in found["servers"]], ["studio"])
+
     def test_the_command_speaks_only_json_on_stdout_and_moves_no_state(self):
         state = Path(self.tmp.name) / "never-made"
         env = dict(os.environ, HOME=str(self.home), AGENT_MEMORY_DIR=str(state), PATH="/usr/bin:/bin")

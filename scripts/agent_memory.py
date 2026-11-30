@@ -4294,7 +4294,10 @@ def mcp_cmd(args):
 
     stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
     stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n")
-    return mcp_local.serve(stdin, stdout, git_remote=git_remote_repo_id, version_of_cli=cli_version())
+    # A subfolder's remote id is its repo root's, where .agent-memory.toml's repo = sits.
+    return mcp_local.serve(
+        stdin, stdout, git_remote=lambda folder: git_remote_repo_id(git_root(folder)), version_of_cli=cli_version()
+    )
 
 
 def setup_cmd(args):

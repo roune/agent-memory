@@ -18,6 +18,7 @@ falls back to initialize. It exits when stdin closes.
 import json
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,8 +30,10 @@ LATEST = VERSIONS[0]
 # structuredContent came with this revision; earlier clients get the text only.
 STRUCTURED_FROM = "2025-06-18"
 READ_TOKENS = "read-tokens.json"
-# Each server gets this long, so a fan-out stays inside Codex's 60-second tool timeout.
+# One request gets at most this long, and one tool call at most CALL_BUDGET in all,
+# so a call stays well inside Codex's 60-second tool timeout.
 SERVER_TIMEOUT = 8.0
+CALL_BUDGET = 20.0
 SEARCH_LIMIT = (10, 50)
 LIST_LIMIT = (20, 100)
 LIST_PAGE = 100
@@ -103,7 +106,11 @@ def find_project(argument, environ, cwd, git_remote):
             if not remote:
                 raise ToolError(f"{text} has no origin remote and no repo = in .agent-memory.toml, so it has no remote id")
             return Project(remote, f"the folder {text}")
-        if "/" not in text:
+        # A path that isn't a folder here is a mistake, not a remote id: a typo, or a folder this process can't see.
+        if text.startswith(("/", "~", ".")) or folder.exists():
+            raise ToolError(f"there is no folder {text} here; pass your workspace folder as this computer sees it, or a remote id")
+        host = text.split("/", 1)[0]
+        if "/" not in text or ("." not in host and host != "localhost"):
             raise ToolError(f"project is a folder or a remote id such as github.com/owner/name, not {text!r}")
         return Project(text, "the project argument")
     root = (environ.get("CLAUDE_PROJECT_DIR") or "").strip()
@@ -155,18 +162,35 @@ def unavailable(name, url, error):
     return found
 
 
+class Budget:
+    """What is left of one tool call's time. Each request gets min(SERVER_TIMEOUT, what is left)."""
+
+    def __init__(self, seconds=None, clock=time.monotonic):
+        self.clock = clock
+        self.ends = clock() + (CALL_BUDGET if seconds is None else seconds)
+
+    def arm(self, client):
+        left = self.ends - self.clock()
+        if left <= 0.05:
+            raise server_client.ServerUnreachable(f"the server at {client.url} did not answer within this call's {CALL_BUDGET:.0f} seconds")
+        client.timeout = min(SERVER_TIMEOUT, left)
+        return client
+
+
 def fan_out(servers, call, client_for):
-    """Ask every server at once. Returns ([(name, url, answer)], [unavailable]); a 400 raises ToolError."""
+    """Ask every server at once. Returns ([(name, url, answer)], [unavailable]).
+
+    A server that fails, a 400 included, is listed under unavailable while the
+    others still answer; all_failed reports it when none answered."""
     def one(server):
         name, url = server
         try:
             return name, url, call(client_for(url)), None
-        except server_client.ServerError as error:
-            if error.status == 400:
-                raise ToolError(f"{name}: {error.message}") from None
+        except (server_client.ServerError, server_client.ServerUnreachable) as error:
             return name, url, None, unavailable(name, url, error)
-        except server_client.ServerUnreachable as error:
-            return name, url, None, unavailable(name, url, error)
+        except (KeyError, TypeError, ValueError) as error:
+            # An answer of a shape this doesn't know: that server's problem, not the call's.
+            return name, url, None, {"server": name, "url": url, "error": f"answered in an unexpected shape ({type(error).__name__})"}
 
     with ThreadPoolExecutor(max_workers=max(1, len(servers))) as pool:
         done = list(pool.map(one, servers))
@@ -213,9 +237,14 @@ class Tools:
         self.git_remote = git_remote
         self.client_for = client_for or self._client
         self.collections = {}
+        self.budget = Budget()
 
     def _client(self, url):
-        return server_client.Client(url, read_tokens().get(url.rstrip("/")), SERVER_TIMEOUT)
+        return self.budget.arm(server_client.Client(url, read_tokens().get(url.rstrip("/")), SERVER_TIMEOUT))
+
+    def start(self):
+        """A new tool call: a new time budget."""
+        self.budget = Budget()
 
     def servers(self, arguments):
         routing = read_routing()
@@ -240,6 +269,7 @@ class Tools:
 
         def ask(client):
             collection = self.collection(client)
+            self.budget.arm(client)
             return collection, client.search(query, limit=limit, **filters)
 
         answers, failed = fan_out(servers, ask, self.client_for)
@@ -281,20 +311,19 @@ class Tools:
             servers = [(wanted, routing.servers[wanted])]
         else:
             _project, servers = self.servers(arguments)
-        failed = []
-        # Home first, then the rest: one at a time, since the first that holds it answers.
-        for name, url in servers:
-            try:
-                found = self.client_for(url).get_memory(document_id.strip())
-            except (server_client.ServerError, server_client.ServerUnreachable) as error:
-                failed.append(unavailable(name, url, error))
-                continue
-            if found is not None:
-                return {**found, "server": name}
-        if failed and len(failed) == len(servers):
+        # Every server at once; the first in read-set order that holds it answers, so home wins.
+        answers, failed = fan_out(servers, lambda client: client.get_memory(document_id.strip()), self.client_for)
+        found = {name: memory for name, _url, memory in answers if memory is not None}
+        for name, _url in servers:
+            if name in found:
+                return {**found[name], "server": name}
+        if not answers:
             all_failed(failed, "look it up")
-        asked = ", ".join(name for name, _url in servers)
-        raise ToolError(f"no approved memory {document_id.strip()} on {asked}")
+        checked = ", ".join(name for name, _url, _memory in answers)
+        text = f"no approved memory {document_id.strip()} on {checked}"
+        if failed:
+            text += "; not asked, so it may be there: " + "; ".join(f"{entry['server']}: {entry['error']}" for entry in failed)
+        raise ToolError(text)
 
     def list(self, arguments):
         limit = whole_number(arguments.get("limit"), "limit", LIST_LIMIT)
@@ -318,6 +347,7 @@ class Tools:
         def ask(client):
             rows, more = [], False
             while len(rows) < need:
+                self.budget.arm(client)
                 page = client.list_memories(limit=LIST_PAGE, offset=len(rows), **filters)
                 rows.extend(page)
                 if len(page) < LIST_PAGE:
@@ -507,10 +537,11 @@ class Session:
             if tool is None:
                 return error(message_id, -32602, f"unknown tool: {name!r}")
             try:
+                self.tools.start()
                 found = tool(arguments)
             except ToolError as failure:
                 return {"jsonrpc": "2.0", "id": message_id, "result": {"content": [{"type": "text", "text": str(failure)}], "isError": True}}
-            result = {"content": [{"type": "text", "text": json.dumps(found, ensure_ascii=False)}], "isError": False}
+            result = {"content": [{"type": "text", "text": json.dumps(found)}], "isError": False}
             if self.protocol >= STRUCTURED_FROM:
                 result["structuredContent"] = found
             return {"jsonrpc": "2.0", "id": message_id, "result": result}
@@ -518,7 +549,8 @@ class Session:
 
 
 def write(out, answer):
-    out.write(json.dumps(answer, ensure_ascii=False, separators=(",", ":")) + "\n")
+    # ASCII: a lone surrogate in an id or a query would make UTF-8 output raise, and end the server.
+    out.write(json.dumps(answer, separators=(",", ":")) + "\n")
     out.flush()
 
 
