@@ -33,5 +33,5 @@ One PR per piece, each small enough to review on its own.
 - Install hooks into `~/.cursor`, `~/.claude`, `~/.codex`, or Pi.
 - Commit transcripts, inbox dumps, or anything under `data/`.
 - Reopen the decisions in [docs/context.md](docs/context.md). Those are locked.
-- Add a write tool to the MCP server. Writes go through the `/v1` API, which only the CLI calls: review, `sync`, the git hooks, and `migrate`. With auth on, every write needs a token.
-- Build automatic retrieval: no session-start hook that injects memories into a session. Query is on demand only, through the server's read-only MCP tools.
+- Add a write tool to the MCP server or to `agent-memory mcp`. Writes go through the `/v1` API, which only the CLI calls: review, `sync`, the git hooks, and `migrate`. With auth on, every write needs a token.
+- Build automatic retrieval: no session-start hook that injects memories into a session. Query is on demand only, through read-only MCP tools: the server's `/mcp`, or `agent-memory mcp`, which calls the server's read routes.
