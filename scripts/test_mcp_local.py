@@ -359,6 +359,24 @@ class SearchTest(McpCase):
         self.assertEqual(entry["server"], "acme")
         self.assertIn("agent-memory connect --editor", entry["fix"])
 
+    def test_a_server_older_than_the_search_route_says_to_upgrade_it(self):
+        # A server from before 0.3.0 answers 404 to /v1/search and /v1/repos; list and get still work.
+        for path in ("/v1/search", "/v1/repos"):
+            self.studio.fail_path[path] = (404, {"error": "Not Found"})
+        failed, found = self.call("search", {"query": "deploy", "project": ACME})
+        self.assertFalse(failed, found)
+        (entry,) = found["unavailable"]
+        self.assertEqual(entry["server"], "studio")
+        self.assertIn("agent-memory setup", entry["fix"])
+        self.assertIn("older than this CLI", entry["fix"])
+        failed, found = self.call("repos", {"project": ACME})
+        self.assertFalse(failed, found)
+        self.assertIn("older than this CLI", found["unavailable"][0]["fix"])
+        self.acme.close()
+        failed, said = self.call("search", {"query": "deploy", "project": ACME})
+        self.assertTrue(failed)
+        self.assertIn("Upgrade the server", said)
+
     def test_every_server_failing_is_an_error(self):
         self.acme.close()
         self.studio.close()

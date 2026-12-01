@@ -177,10 +177,20 @@ def read_set(project, routing):
 # --- Asking the servers. ------------------------------------------------------------------
 
 
+OLD_SERVER = (
+    "this server is older than this CLI and has no /v1/search or /v1/repos, so search and repos can't ask it; "
+    "list and get still can. Upgrade the server: `agent-memory setup` for one setup runs (with --name for a named one), "
+    "or ask whoever runs it"
+)
+
+
 def unavailable(name, url, error):
     found = {"server": name, "url": url, "error": server_client.explain(error) if isinstance(error, server_client.ServerError) else str(error)}
     if isinstance(error, server_client.ServerError) and error.status == 401:
         found["fix"] = f"{CONNECT_EDITOR}, which saves a read token for it"
+    elif isinstance(error, server_client.ServerError) and error.status == 404:
+        # get turns a 404 into "not found", so only search and repos land here: a server older than them.
+        found["fix"] = OLD_SERVER
     return found
 
 
