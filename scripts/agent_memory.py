@@ -2650,7 +2650,11 @@ def send_to_choices(status, remote):
         route = server_client.route_for(remote, routing) if routing else None
     except server_client.ConfigError:
         return []
-    if route is None or len(route.reads()) < 2:
+    if route is None:
+        return []
+    # The home server is one the page's bundles go to by default: the banner shows it, as server_view does.
+    status.setdefault("homes", set()).add(routing.servers[route.home])
+    if len(route.reads()) < 2:
         return []
     choices = []
     for name in route.reads():

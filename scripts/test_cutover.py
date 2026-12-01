@@ -875,6 +875,20 @@ class SendToTest(ReviewPageCase):
         self.assertIn("acme isn&#x27;t one of github.com/other/x&#x27;s servers", page)
         self.assertEqual((self.server.rows, self.studio.rows), ({}, {}))
 
+    def test_the_banner_names_a_home_that_isnt_the_default_server(self):
+        # Found by hand: a bundle with a Send to choice didn't put its home on the banner.
+        team = self.stub()
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n[servers.team]\nurl = '{team.url}'\n"
+            f"[[routes]]\nrepo = '{REPO}'\nhome = 'acme'\nread = ['studio']\n[[routes]]\nrepo = '*'\nhome = 'team'\n"
+        )
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertIn('<select name="server"', page)
+        self.assertIn(f"Connected to <code>{team.url}</code>", page)
+        self.assertIn(f"Also connected to <code>{self.server.url}</code>", page)
+        self.assertNotIn(f"<code>{self.studio.url}</code>", page, "a read server isn't on the banner")
+
     def test_read_servers_stay_off_the_banner(self):
         self.studio.close()
         self.bundle(tool="claude-code")
