@@ -33,6 +33,7 @@ removes only those entries, and only while they still are as they were written;
 import json
 import os
 import re
+import shlex
 import tempfile
 import tomllib
 from pathlib import Path
@@ -159,7 +160,9 @@ def _toml_key(name):
 
 def toml_block(name, url, token=None):
     if isinstance(url, Stdio):
-        return f"[mcp_servers.{_toml_key(name)}]\ncommand = {json.dumps(url.command)}\nargs = {json.dumps(url.args)}\n"
+        # ensure_ascii=False: a character outside the BMP would come out as a surrogate pair, which TOML refuses.
+        command = json.dumps(url.command, ensure_ascii=False)
+        return f"[mcp_servers.{_toml_key(name)}]\ncommand = {command}\nargs = {json.dumps(url.args)}\n"
     lines = [f"[mcp_servers.{_toml_key(name)}]", f"url = {json.dumps(mcp_url(url))}"]
     if token:
         lines.append(f"http_headers = {{ \"Authorization\" = {json.dumps('Bearer ' + token)} }}")
@@ -183,7 +186,7 @@ def shown(tool, name, url, token=None):
     """What --print shows for one entry: the command to run, or what to put in the file. url may be a Stdio."""
     if isinstance(url, Stdio):
         if tool == "claude-code":
-            return f"claude mcp add --transport stdio --scope user {name} -- {url.command} {' '.join(url.args)}"
+            return f"claude mcp add --transport stdio --scope user {name} -- {shlex.join([url.command, *url.args])}"
         if tool == "cursor":
             return "~/.cursor/mcp.json: " + json.dumps({"mcpServers": {name: entry(tool, url)}})
         return "~/.codex/config.toml:\n" + toml_block(name, url).rstrip("\n")
@@ -360,12 +363,12 @@ def _same_rest(before, after, touched):
     return rest(before) == rest(after)
 
 
-def check(tool, home, names, remove=()):
-    """Refuse now, before any token is minted, a file that apply() would refuse later."""
+def check(tool, home, add, remove=()):
+    """Refuse now, before any token is minted, a file that apply() would refuse later. add is as apply() takes it."""
     path = path_for(tool, home)
     where = display(tool, home)
     if tool == "codex":
-        _edit_codex(path, where, {name: ("http://check.invalid", "am_check") for name in names}, remove)
+        _edit_codex(path, where, add, remove)
     else:
         _read_json(path, where)
 
@@ -404,7 +407,7 @@ def record_path():
 
 
 def read_record():
-    """{tool: {name: {url, token_id}}} of the entries connect --editor wrote."""
+    """{tool: {name: item}} of the entries connect --editor wrote: {command, args} for a stdio entry, {url, token_id} for an HTTP one."""
     path = record_path()
     if not path.is_file():
         return {}
@@ -439,30 +442,50 @@ def ours(tool, home, record):
     return [name for name, item in record.get(tool, {}).items() if _is_as_written(found.get(name), item)]
 
 
+def stale_stdio(home, command, record):
+    """The stdio entries connect --editor wrote, still owns, and that run another command.
+
+    Returns ([(tool, names)], [(tool, error)]): a file that can't be read is
+    in the second list, and its entries are left alone."""
+    command = str(command)
+    stale, failed = [], []
+    for tool in EDITORS:
+        moved = {name: item for name, item in record.get(tool, {}).items() if "command" in item and item["command"] != command}
+        if not moved:
+            continue
+        try:
+            found = current_entries(tool, home)
+        except (EditorError, OSError) as error:
+            failed.append((tool, error))
+            continue
+        names = [name for name, item in moved.items() if _is_as_written(found.get(name), item)]
+        if names:
+            stale.append((tool, names))
+    return stale, failed
+
+
 def repoint_stdio(home, command):
     """Point every stdio entry connect --editor wrote, and still owns, at command.
 
     install calls this when the command moves, for example after a mise
-    upgrade or a switch of install method. Returns [(tool, path, names)]."""
+    upgrade or a switch of install method. The record is saved after each
+    file, so a file that fails later leaves the earlier ones recorded as they
+    now are. Returns ([(tool, path, names)], [(tool, error)])."""
     record = read_record()
     command = str(command)
+    stale, failed = stale_stdio(home, command, record)
     done = []
-    for tool in EDITORS:
-        found = current_entries(tool, home)
-        names = [
-            name
-            for name, item in record.get(tool, {}).items()
-            if "command" in item and item["command"] != command and _is_as_written(found.get(name), item)
-        ]
-        if not names:
+    for tool, names in stale:
+        try:
+            path = apply(tool, home, {name: Stdio(command) for name in names})
+        except (EditorError, OSError) as error:
+            failed.append((tool, error))
             continue
-        path = apply(tool, home, {name: Stdio(command) for name in names})
         for name in names:
             record[tool][name] = Stdio(command).recorded()
-        done.append((tool, path, names))
-    if done:
         write_record(record)
-    return done
+        done.append((tool, path, names))
+    return done, failed
 
 
 def server_of(item):

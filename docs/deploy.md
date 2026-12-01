@@ -239,7 +239,7 @@ curl -s http://127.0.0.1:8766/v1/health
   agent-memory connect --editor claude-code,cursor,codex
   ```
 
-  `connect --editor` writes one entry, `agent-memory mcp`, which asks the servers each repo reads. See [Connecting editors](server.md#connecting-editors).
+  `connect --editor` writes one entry, `agent-memory`, that runs `agent-memory mcp`, which asks the servers each repo reads. See [Connecting editors](server.md#connecting-editors).
 - **A team server and a local one, side by side:** `agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt` makes the team server `default`, with the `*` route. Then `agent-memory server add personal --url http://127.0.0.1:8765` and `agent-memory route set 'github.com/<you>/*' personal` keep your own repos on your laptop.
 - **Each stack is upgraded on its own:** a new `compose.yaml` in its folder, then `docker compose -p <project> pull` and `up -d`.
 

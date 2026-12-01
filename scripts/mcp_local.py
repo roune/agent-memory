@@ -56,7 +56,7 @@ def read_tokens_path():
 
 
 def read_tokens():
-    """{url: read token} from read-tokens.json ({url: {"token", "token_id"}}). {} when missing or unreadable."""
+    """{url: read token} from read-tokens.json ({url: {"token", "token_id", "minted"}}). {} when missing or unreadable."""
     try:
         found = json.loads(read_tokens_path().read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):

@@ -193,7 +193,7 @@ This repo's `.mcp.json` registers the local server for Claude Code as `agent-mem
 {"mcpServers": {"agent-memory-dev": {"type": "http", "url": "http://127.0.0.1:8765/mcp"}}}
 ```
 
-The local compose file has auth off, so it needs no token. The name keeps this project's entry from hiding a team server you register as `agent-memory`. For a server with auth on, add `"headers": {"Authorization": "Bearer am_…"}` with a read token. `agent-memory connect --editor` does that for your user config: see [Connecting editors](#connecting-editors).
+The local compose file has auth off, so it needs no token. The name keeps this project's entry from hiding a team server you register as `agent-memory`. For a server with auth on, add `"headers": {"Authorization": "Bearer am_…"}` with a read token. For your user config, `agent-memory connect --editor` writes one `agent-memory mcp` entry instead, which keeps its read tokens out of the editor's file: see [Connecting editors](#connecting-editors).
 
 ## Connecting editors
 
@@ -218,16 +218,18 @@ Each editor gets one entry, `agent-memory`, that runs [`agent-memory mcp`](#agen
   - Every server of the CLI (`agent-memory server list`) gets one, in `~/.config/agent-memory/read-tokens.json` (mode 0600). They're shared by every editor, and only `agent-memory mcp` reads them.
   - A server with auth off needs none.
   - Otherwise a read-only child of your laptop's token is minted, labelled `agent-memory-mcp`.
-  - When your token for a server can only read, as one another owner gave you usually does, that token is stored as it is.
+  - When your token for a server can only read, as one another owner gave you usually does, that token is stored as it is. After `connect` swaps that token for a new one, the next `connect --editor` stores the new one.
+  - A token that can't write but can do more than read, such as one with read and admin for `migrate`, isn't stored: admin can write through `/v1/admin/import`. That server is skipped.
   - A token saved earlier is kept while `whoami` still answers it, and minted again after a 401, for example once its parent was revoked or rotated.
   - Your laptop's write token never reaches the process an editor starts.
 - **Before anything is written:**
-  - `connect --editor` asks each server with `whoami`. If one doesn't answer, or its token can't read, no editor file is written, and it says which server; remove it with `agent-memory server remove`, or fix it.
+  - `connect --editor` asks each server with `whoami`. A server that doesn't answer, or whose token it can't use, is skipped with a line saying why, and `agent-memory mcp` shows it as unavailable until it answers; run `connect --editor` again then if it needs a read token.
+  - The exception is a server with an old HTTP entry (below): that entry is removed only once `agent-memory mcp` has a token for its server. Until then no editor file is written, and it says which server; fix it, or remove it with `agent-memory server remove`.
   - With only the old `server` and `servers` files, it first writes them out as `servers.toml`, which `agent-memory mcp` reads.
 - **Consent:**
   - It prints what each file gets, and each server's read token, and asks first, like `install`. No token is minted before the yes.
-  - If a mint fails after the yes, no editor file is written; the tokens that worked are saved, and a rerun keeps them.
-  - `--print` saves the read tokens, prints the command for Claude Code and the lines for Cursor and Codex, and writes no editor file. No token is printed.
+  - If a mint fails after the yes, that server is skipped the same way, and no editor file is written while it has an old HTTP entry. The tokens that worked are saved, and a rerun keeps them.
+  - `--print` makes the same config move, saves the read tokens, prints the command for Claude Code and the lines for Cursor and Codex, and writes no editor file. No token is printed.
 - **The old entries.**
   - An earlier `connect --editor` wrote one HTTP entry per server, each with a read token in it (`agent-memory`, `agent-memory-<name>`). They're replaced by the one stdio entry.
   - Each of their tokens stays valid until revoked, so it prints one `agent-memory-server token revoke <id>` for each, with its server.
@@ -257,7 +259,7 @@ Each editor gets one entry, `agent-memory`, that runs [`agent-memory mcp`](#agen
   - A server that fails, a 400 included, is listed under `unavailable`, with the fix for a 401, while the others answer. Only when all of them fail is the result an error.
   - Search merges by score when every server reports the same embedder in `/v1/health`, and otherwise takes each server's best in turn. Then the newer side of a supersede goes first, within each server.
   - `list` merges newest first, and asks each server for at most `offset + limit` rows, up to 2000.
-- **What it reads:** only `servers.toml` and `read-tokens.json` (`{url: {"token", "token_id"}}`, mode 0600), never `tokens` or the old `server` file. So the process an editor starts holds no write token. A server with auth off needs no read token.
+- **What it reads:** only `servers.toml` and `read-tokens.json` (`{url: {"token", "token_id", "minted"}}`, mode 0600), never `tokens` or the old `server` file. So the process an editor starts holds no write token. A server with auth off needs no read token.
 - **It never writes,** and it doesn't run the state move every other command runs first.
 - **The protocol:**
   - one JSON-RPC message per line;

@@ -426,10 +426,10 @@ A local, read-only MCP server that an editor will start in C4b. In this PR it's 
   - `connect --editor` makes the C2a config move first, so `servers.toml` exists.
   - It gets a read token for every server with auth on:
     - If the CLI's token can write, it mints a read-only child labelled `agent-memory-mcp`, one per server, shared by every editor.
-    - If the CLI's token is already read-only, as a token another owner gives you usually is (Studio's in the example), that token is stored as it is, since it can't mint.
+    - If the CLI's token is already read-only, as a token another owner gives you usually is (Studio's in the example), that token is stored as it is, since it can't mint. A token that can't write but can do more than read (read and admin, for `migrate`) is never stored, because admin can write through `/v1/admin/import`.
     - A server with auth off gets no token.
-  - If any server's token can't be had, it changes no editor file, names the server and exits 1. The old entries keep working. This is how it avoids losing an entry the way `agent_memory.py:3702-3712` can.
-- **`read-tokens.json`** (mode 0600) holds `{url: {"token": …, "token_id": …}}`. The id is there so `uninstall` can print `token revoke <id>`. On a rerun, a stored token that `whoami` answers with 401 is minted again; that happens when its parent was revoked or rotated.
+  - If a server's token can't be had while an old HTTP entry for that server would be removed, it changes no editor file, names the server and exits 1. The old entries keep working. This is how it avoids losing an entry the way `agent_memory.py:3702-3712` can. Any other such server is skipped with a line, and `agent-memory mcp` lists it as unavailable, so one stopped stack doesn't block `setup --name` for another (changed after the C4b review).
+- **`read-tokens.json`** (mode 0600) holds `{url: {"token": …, "token_id": …, "minted": …}}`. The id is there so `uninstall` can print `token revoke <id>`. On a rerun, a stored token that `whoami` answers with 401 is minted again; that happens when its parent was revoked or rotated.
 - **The entries:** the command is what the hooks run, `hook_bin()`, which refuses a `uvx` or `pipx run` copy; the args are `["mcp"]`.
 
   | Editor | File | Entry |
