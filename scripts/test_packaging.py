@@ -615,7 +615,17 @@ class ComposeFilesTest(unittest.TestCase):
         self.assertIn("image: ${AGENT_MEMORY_IMAGE:-ghcr.io/roune/agent-memory-server:", server)
         self.assertIn("\n    build: .\n", server)
         self.assertIn('AGENT_MEMORY_AUTH: "off"', server)
-        self.assertIn('- "127.0.0.1:8765:8765"', server)
+        self.assertIn('- "127.0.0.1:${AGENT_MEMORY_PORT:-8765}:8765"', server)
+
+    def test_compose_yaml_allowed_hosts_follow_the_port_and_keep_the_health_check_host(self):
+        # The image's health check sends Host: 127.0.0.1:8765 from inside the
+        # container, whatever port is published, so that host stays first.
+        server = self.service("compose.yaml", "server")
+        self.assertIn(
+            "AGENT_MEMORY_ALLOWED_HOSTS: ${AGENT_MEMORY_ALLOWED_HOSTS:-127.0.0.1:8765,"
+            "127.0.0.1:${AGENT_MEMORY_PORT:-8765},localhost:${AGENT_MEMORY_PORT:-8765}}",
+            server,
+        )
 
     def test_compose_team_yaml_has_auth_on_and_needs_the_team_hosts(self):
         text = (ROOT / "compose.team.yaml").read_text()
@@ -623,7 +633,7 @@ class ComposeFilesTest(unittest.TestCase):
         self.assertNotIn("AGENT_MEMORY_AUTH:", text)
         self.assertNotRegex(text, r"(?m)^\s+build:")
         self.assertIn('AGENT_MEMORY_ALLOWED_HOSTS: "127.0.0.1:8765,${AGENT_MEMORY_ALLOWED_HOSTS:?', server)
-        self.assertIn('- "${AGENT_MEMORY_BIND:-127.0.0.1}:8765:8765"', server)
+        self.assertIn('- "${AGENT_MEMORY_BIND:-127.0.0.1}:${AGENT_MEMORY_PORT:-8765}:8765"', server)
         qdrant = text.split("\n  qdrant:\n", 1)[1].split("\n  server:\n")[0]
         self.assertNotIn("ports:", qdrant)
 

@@ -387,6 +387,43 @@ jobs:
           cat health.json
           if [ -z "$ready" ]; then docker compose -p no-clone logs; exit 1; fi
           python3 -c "import json; h = json.load(open('health.json')); assert h['auth'] == 'off', h"
+          # A second stack beside the first: its own folder and project, and
+          # AGENT_MEMORY_PORT in its .env (docs/deploy.md).
+          second="$RUNNER_TEMP/no-clone-second"
+          mkdir -p "$second/data/server" "$second/data/qdrant"
+          cp compose.yaml "$second/"
+          cd "$second"
+          printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\nAGENT_MEMORY_PORT=8766\n' "$(id -u)" "$(id -g)" > .env
+          docker compose -p no-clone-second pull
+          docker compose -p no-clone-second up -d
+          ready=""
+          for i in $(seq 1 120); do
+            if curl -sf http://127.0.0.1:8766/v1/health > health.json \
+              && python3 -c "import json, sys; h = json.load(open('health.json')); sys.exit(0 if h['qdrant']['ready'] else 1)"; then
+              ready=yes; break
+            fi
+            sleep 1
+          done
+          cat health.json
+          if [ -z "$ready" ]; then docker compose -p no-clone-second logs; exit 1; fi
+          # The allowed hosts follow the port: localhost:8766 is answered, another host isn't.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost:8766' http://127.0.0.1:8766/v1/health)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: other.example.test' http://127.0.0.1:8766/v1/health)" = 421
+          # The first stack still answers on 8765.
+          curl -sf http://127.0.0.1:8765/v1/health > /dev/null
+          # The image's health check sends Host: 127.0.0.1:8765 inside the
+          # container, which the allowed hosts keep whatever the port.
+          id=$(docker compose -p no-clone-second ps -q server)
+          state=""
+          for i in $(seq 1 30); do
+            state=$(docker inspect --format '{{.State.Health.Status}}' "$id")
+            if [ "$state" = healthy ]; then break; fi
+            sleep 5
+          done
+          echo "second stack's health check: $state"
+          if [ "$state" != healthy ]; then docker compose -p no-clone-second logs; exit 1; fi
+          docker compose -p no-clone-second down
+          cd "$dir"
           docker compose -p no-clone down
       - name: compose.team.yaml, auth on and only the team host
         env:
