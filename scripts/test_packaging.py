@@ -71,6 +71,17 @@ class Temp(unittest.TestCase):
         os.environ.pop("AGENT_MEMORY_DIR", None)
 
 
+class ModulesTest(unittest.TestCase):
+    def test_every_module_the_cli_runs_is_packaged(self):
+        # A module left out of py-modules works from a clone and fails in every install.
+        with open(ROOT / "pyproject.toml", "rb") as handle:
+            packaged = set(tomllib.load(handle)["tool"]["setuptools"]["py-modules"])
+        here = {path.stem for path in SCRIPTS.glob("*.py")}
+        not_shipped = {"stub_server", "server_doubles"} | {name for name in here if name.startswith("test_")}
+        self.assertEqual(sorted(here - not_shipped - packaged), [])
+        self.assertEqual(sorted(packaged - here), [])
+
+
 class RootTest(Temp):
     def test_the_xdg_data_directory_is_the_default(self):
         self.assertEqual(local_state.root(), self.xdg / "agent-memory")

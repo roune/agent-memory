@@ -53,6 +53,8 @@ jobs:
           sys.exit(0 if agent_memory_assets.compose_bytes() == open('$GITHUB_WORKSPACE/compose.yaml', 'rb').read() else 1)"
           cd "$GITHUB_WORKSPACE"
           /tmp/venv/bin/agent-memory --help
+          # agent-memory mcp runs from the installed wheel: its module is packaged.
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | HOME=/tmp/mcp-home /tmp/venv/bin/agent-memory mcp | grep -qx '{"jsonrpc":"2.0","id":1,"result":{}}'
           set +e
           /tmp/venv/bin/agent-memory-server 2> /tmp/server.err
           code=$?
