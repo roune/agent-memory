@@ -5,8 +5,13 @@ instead of building one, from a folder that holds compose.yaml, .env and
 data/ together: ${XDG_DATA_HOME:-~/.local/share}/agent-memory/server/, or the
 folder --dir names, which ~/.config/agent-memory/setup remembers.
 
+That is the default server, on port 8765. `--name <name> --port <port>` runs
+another one beside it: its own folder (server-<name>/), compose project
+(agent-memory-server-<name>), data/, Qdrant and port. The record keeps each
+named server's folder and port, so a rerun needs only --name.
+
 The order is strict. Every check runs first and writes nothing: Docker works,
-no newer server's compose.yaml is there, and port 8765 is free or already ours.
+no newer server's compose.yaml is there, and the port is free or already ours.
 Only then does it write compose.yaml (the copy in agent_memory_assets),
 .setup.json, data/ and .env, pull, start, wait for /v1/health, and point the
 CLI at the server. A refusal leaves every file as it was.
@@ -41,12 +46,15 @@ import local_state
 import server_client
 
 # A fixed project name keeps setup's containers apart from a clone's, which
-# compose names after the clone's folder.
+# compose names after the clone's folder. A named server adds -<name>.
 PROJECT = "agent-memory-server"
 URL = "http://127.0.0.1:8765"
-PORT = 8765
+PORT = server_client.DEFAULT_PORT
 # The names that reach the same server; compose.yaml allows both hosts.
 SAME_SERVER = {URL, "http://localhost:8765"}
+# A named server's name: a short, lower-case word, which becomes part of a
+# folder and a compose project name.
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 HEALTH_TIMEOUT = 120
 LOG_LINES = 40
 SIDECAR = ".setup.json"
@@ -75,10 +83,10 @@ class Ran:
     stderr: str = ""
 
 
-def run_docker(argv):
-    """The real runner: argv in, Ran out. Output is captured, never streamed."""
+def run_docker(argv, env=None):
+    """The real runner: argv in, Ran out. Output is captured, never streamed. env, when given, replaces the environment."""
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, errors="replace")
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", env=env)
     except OSError as error:
         return Ran(127, "", str(error))
     return Ran(done.returncode, done.stdout, done.stderr)
@@ -142,46 +150,165 @@ class Deps:
         self.out(line, file=sys.stderr)
 
 
-# The folder.
+# The server: which one, and its folder.
 
 
-def default_dir():
-    """${XDG_DATA_HOME:-~/.local/share}/agent-memory/server. AGENT_MEMORY_DIR is the CLI's state, and doesn't move it."""
-    return local_state.default_root() / "server"
+@dataclass
+class Instance:
+    """One server setup runs. name is "" for the default one on 8765."""
+
+    name: str
+    port: int
+    folder: Path
+    chosen: bool = False  # --dir named the folder
+    moved: bool = False  # a named server's port differs from the one recorded
+    old_port: int = 0  # the recorded port, when moved
+
+    @property
+    def project(self):
+        return f"{PROJECT}-{self.name}" if self.name else PROJECT
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def label(self):
+        return f"the agent-memory server {self.name}" if self.name else "the agent-memory server"
+
+    @property
+    def command(self):
+        """The setup command that reruns this server."""
+        return f"agent-memory setup --name {self.name}" if self.name else "agent-memory setup"
+
+
+def default_dir(name=""):
+    """${XDG_DATA_HOME:-~/.local/share}/agent-memory/server, or server-<name> for a named server.
+
+    AGENT_MEMORY_DIR is the CLI's state, and doesn't move it."""
+    return local_state.default_root() / (f"server-{name}" if name else "server")
 
 
 def record_path():
     return server_client.config_dir() / RECORD
 
 
-def recorded_dir():
-    """The folder an earlier --dir chose, or None."""
-    try:
-        lines = record_path().read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return None
-    found = ""
-    # Not server_client.parse_lines: a folder's name may hold a #, so only a whole line is a comment.
-    for line in lines:
-        key, sep, value = line.partition("=")
-        if sep and not line.lstrip().startswith("#") and key.strip() == "dir":
-            found = value.strip()
+def dir_key(name):
+    return f"dir.{name}" if name else "dir"
+
+
+def recorded_dir(name="", record=None):
+    """The folder an earlier run recorded for that server, or None."""
+    record = server_client.setup_record() if record is None else record
+    found = record.get(dir_key(name), "")
     return Path(found) if found and os.path.isabs(found) else None
 
 
-def pick_dir(flag):
+def pick_dir(flag, name=""):
     """(folder, whether --dir chose it). --dir wins, then the remembered folder, then the default."""
     if flag:
         return Path(os.path.abspath(os.path.expanduser(flag))), True
-    return recorded_dir() or default_dir(), False
+    return recorded_dir(name) or default_dir(name), False
 
 
-def remember_dir(folder):
-    if recorded_dir() == folder:
+def remember(instance):
+    """Record the folder --dir chose, and a named server's folder and port. Every other line stays."""
+    record = server_client.setup_record()
+    want = {}
+    if instance.name:
+        want = {dir_key(instance.name): str(instance.folder), f"port.{instance.name}": str(instance.port)}
+    elif instance.chosen:
+        want = {"dir": str(instance.folder)}
+    if all(record.get(key) == value for key, value in want.items()):
         return
+    record.update(want)
     path = record_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"# Written by agent-memory setup: the server's folder.\ndir = {folder}\n", encoding="utf-8")
+    lines = ["# Written by agent-memory setup: each server's folder, and a named server's port."]
+    lines += [f"{key} = {value}" for key, value in sorted(record.items())]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def same_folder(one, other):
+    """True when two paths name one folder: the same file when both exist (so case and links don't matter), else the same real path."""
+    one, other = Path(one), Path(other)
+    if one.exists() and other.exists():
+        try:
+            return os.path.samefile(one, other)
+        except OSError:
+            pass
+    return os.path.realpath(one) == os.path.realpath(other)
+
+
+def live(folder):
+    """A recorded server still exists while its folder holds compose.yaml. A deleted folder frees its name and port."""
+    return (Path(folder) / COMPOSE).exists()
+
+
+def recorded_servers(record):
+    """{name: (folder, port)} for each named server in the record, live or not."""
+    return {
+        name: (recorded_dir(name, record) or default_dir(name), port)
+        for name, port in server_client.recorded_ports(record).items()
+    }
+
+
+def refuse_a_taken_folder(name, folder, record):
+    """Another server's folder can't be this one's: two stacks on one data/ would share Qdrant's storage."""
+    others = {"": recorded_dir("", record) or default_dir()} if name else {}
+    for other, (other_folder, _port) in recorded_servers(record).items():
+        if other != name and live(other_folder):
+            others[other] = other_folder
+    for other, other_folder in others.items():
+        if same_folder(other_folder, folder):
+            which = f"the server {other}" if other else "the default server"
+            mine = f"--name {name}" if name else "the default server"
+            raise SetupFailed(f"{folder} is {which}'s folder. Pass --dir with another folder for {mine}.")
+
+
+def pick_instance(options):
+    """The server these options name, or SetupFailed. Checks only the options and the record; writes nothing."""
+    name = (getattr(options, "name", "") or "").strip()
+    port = getattr(options, "port", None)
+    if not name:
+        if port is not None:
+            raise SetupFailed(
+                f"--port goes with --name: the default server keeps {PORT}. Run agent-memory setup --name <name> "
+                "--port <port> for another server beside it."
+            )
+        folder, chosen = pick_dir(options.dir)
+        if not options.print_dir:
+            refuse_a_taken_folder("", folder, server_client.setup_record())
+        return Instance("", PORT, folder, chosen)
+    if name == "default":
+        raise SetupFailed("default is the server agent-memory setup starts without --name. Leave --name out to use it.")
+    if not NAME.fullmatch(name):
+        raise SetupFailed(
+            f"{name!r} can't name a server: use lower-case letters, digits and -, starting with a letter or digit, "
+            "at most 32 characters."
+        )
+    record = server_client.setup_record()
+    folder, chosen = pick_dir(options.dir, name)
+    instance = Instance(name, port or 0, folder, chosen)
+    if options.print_dir:
+        return instance
+    recorded = server_client.recorded_ports(record).get(name)
+    if port is None:
+        if recorded is None:
+            raise SetupFailed(f"A new server needs a port: agent-memory setup --name {name} --port <port>.")
+        port = recorded
+    if not 1024 <= port <= 65535:
+        raise SetupFailed(f"--port must be from 1024 to 65535, not {port}.")
+    if port == PORT:
+        raise SetupFailed(f"{PORT} is the default server's port. Pick another one for {name}.")
+    for other, (other_folder, other_port) in recorded_servers(record).items():
+        if other != name and other_port == port and live(other_folder):
+            raise SetupFailed(f"Port {port} is recorded for the server {other}. Pick another one, or run agent-memory setup --list.")
+    refuse_a_taken_folder(name, folder, record)
+    instance.port = port
+    instance.moved = recorded is not None and recorded != port
+    instance.old_port = recorded if instance.moved else 0
+    return instance
 
 
 # Step 3: what's in the folder now.
@@ -265,10 +392,23 @@ def check_downgrade(found, folder, version, force, deps):
 # Steps 1 and 5: Docker, and who holds the port.
 
 
-def compose_argv(folder, *command):
+def compose_argv(instance, *command):
     # -f stops compose from searching parent folders; --project-directory makes
     # it read this folder's .env.
-    return ["docker", "compose", "-p", PROJECT, "-f", str(folder / COMPOSE), "--project-directory", str(folder), *command]
+    folder = instance.folder
+    return ["docker", "compose", "-p", instance.project, "-f", str(folder / COMPOSE), "--project-directory", str(folder), *command]
+
+
+def compose_env(instance):
+    """The environment for a compose call: this one's, with AGENT_MEMORY_PORT set to the server's port.
+
+    A variable in the environment beats .env, so an AGENT_MEMORY_PORT exported
+    in the shell would otherwise move whichever server setup starts."""
+    return {**os.environ, "AGENT_MEMORY_PORT": str(instance.port)}
+
+
+def compose(instance, deps, *command):
+    return deps.run(compose_argv(instance, *command), env=compose_env(instance))
 
 
 def check_docker(deps):
@@ -290,7 +430,7 @@ def compose_projects(deps):
     # -a: a stopped project still owns its containers, and up -d from here would recreate them.
     ran = deps.run(["docker", "compose", "ls", "-a", "--format", "json"])
     if ran.returncode != 0:
-        raise SetupFailed("docker compose ls failed, so setup can't tell what runs on port 8765. Check Docker, then run agent-memory setup again.")
+        raise SetupFailed("docker compose ls failed, so setup can't tell what runs on the server's port. Check Docker, then run agent-memory setup again.")
     text = ran.stdout.strip()
     if not text:
         return []
@@ -300,64 +440,119 @@ def compose_projects(deps):
         listed = None
     if not isinstance(listed, list) or not all(isinstance(item, dict) for item in listed):
         raise SetupFailed(
-            "docker compose ls answered with something setup can't read, so it can't tell what runs on port 8765. "
+            "docker compose ls answered with something setup can't read, so it can't tell what runs on the server's port. "
             "Update Docker Compose, then run agent-memory setup again."
         )
     projects = []
+    missing = False
     for item in listed:
         files = [part.strip() for part in str(item.get("ConfigFiles") or "").split(",") if part.strip()]
+        missing = missing or "ConfigFiles" not in item
         projects.append((str(item.get("Name") or ""), str(item.get("Status") or ""), files))
+    if missing:
+        # Compose before 2.4 lists no ConfigFiles. Its containers carry them in a label.
+        labelled = config_files_from_labels(deps)
+        projects = [(name, status, files or labelled.get(name, [])) for name, status, files in projects]
     return projects
+
+
+def config_files_from_labels(deps):
+    """{project: [config files]} from the compose labels on every container, running or stopped. {} when docker ps fails."""
+    ran = deps.run(
+        ["docker", "ps", "-a", "--format", '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}']
+    )
+    if ran.returncode != 0:
+        return {}
+    found = {}
+    for line in ran.stdout.splitlines():
+        name, _, files = line.partition("\t")
+        listed = [part.strip() for part in files.split(",") if part.strip()]
+        if name.strip() and listed:
+            found.setdefault(name.strip(), listed)
+    return found
 
 
 def is_running(status):
     return "running" in status.lower()
 
 
-def refuse_other_project(folder, status, files):
+def refuse_other_project(instance, status, files):
     """Our project name, from files that aren't this folder's compose.yaml. Says how to stop it, never looping."""
+    project, folder = instance.project, instance.folder
     state = "runs" if is_running(status) else "exists, stopped,"
     if not files:
         raise SetupFailed(
-            f"The {PROJECT} compose project {state} in another folder, and starting it here would replace its "
-            f"containers. Remove it with `docker compose -p {PROJECT} down`, then run agent-memory setup again."
+            f"The {project} compose project {state} in another folder, and starting it here would replace its "
+            f"containers. Remove it with `docker compose -p {project} down`, then run {instance.command} again."
         )
-    down = shlex.join(["docker", "compose", "-p", PROJECT, *[part for path in files for part in ("-f", path)], "down"])
+    down = shlex.join(["docker", "compose", "-p", project, *[part for path in files for part in ("-f", path)], "down"])
     where = Path(files[0]).parent
     real_files = {os.path.realpath(path) for path in files}
     # --dir helps only when that folder's own compose.yaml is what runs. Otherwise
     # (compose.team.yaml, say, or this very folder through another file) it would refuse again.
     if os.path.realpath(where) != os.path.realpath(folder) and os.path.realpath(where / COMPOSE) in real_files:
         raise SetupFailed(
-            f"The {PROJECT} compose project {state} in {where}, and starting it here would replace its containers. "
-            f"Run agent-memory setup --dir {shlex.quote(str(where))} to keep using that folder, or remove it with `{down}`."
+            f"The {project} compose project {state} in {where}, and starting it here would replace its containers. "
+            f"Run {instance.command} --dir {shlex.quote(str(where))} to keep using that folder, or remove it with `{down}`."
         )
     raise SetupFailed(
-        f"The {PROJECT} compose project {state} from {', '.join(files)}, which setup doesn't manage, and starting it "
-        f"here would replace its containers. Remove it with `{down}`, then run agent-memory setup again."
+        f"The {project} compose project {state} from {', '.join(files)}, which setup doesn't manage, and starting it "
+        f"here would replace its containers. Remove it with `{down}`, then run {instance.command} again."
     )
 
 
-def check_port(folder, deps):
-    """Port 8765 must be free, or held by this folder's own project, which setup then restarts."""
-    own = os.path.realpath(folder / COMPOSE)
+def port_owner(port, deps):
+    """The compose project of the container that publishes port, or "" when there is none or Docker doesn't say.
+
+    docker compose ls doesn't show ports, so this asks docker ps."""
+    ran = deps.run(["docker", "ps", "--filter", f"publish={port}", "--format", '{{.Label "com.docker.compose.project"}}'])
+    if ran.returncode != 0:
+        return ""
+    return next((line.strip() for line in ran.stdout.splitlines() if line.strip()), "")
+
+
+def check_port(instance, deps):
+    """The server's port must be free, or held by this folder's own project, which setup then restarts."""
+    own = os.path.realpath(instance.folder / COMPOSE)
     projects = compose_projects(deps)
     for name, status, files in projects:
-        if name != PROJECT:
+        if name != instance.project and any(os.path.realpath(path) == own for path in files):
+            raise SetupFailed(
+                f"The {name} compose project runs from {instance.folder}, so this folder belongs to another server. "
+                f"Pass --dir with another folder, or stop it with `docker compose -p {name} down`."
+            )
+        if name != instance.project:
             continue
         if any(os.path.realpath(path) == own for path in files):
-            return
-        refuse_other_project(folder, status, files)
-    holder = deps.port_holder()
+            # Its own project holds the port, unless the port moves: then the new one must be free.
+            if not instance.moved:
+                return
+            break
+        refuse_other_project(instance, status, files)
+    holder = deps.port_holder(instance.url)
     if holder == "agent-memory":
+        owner = port_owner(instance.port, deps)
         others = [f"{name} in {Path(files[0]).parent}" if files else name for name, status, files in projects if is_running(status)]
         running = f" Running compose projects: {', '.join(others)}." if others else ""
+        if owner == PROJECT or owner.startswith(f"{PROJECT}-"):
+            raise SetupFailed(
+                f"Another agent-memory server already answers on {instance.url}: setup's {owner} compose project. "
+                "Pick another --port; agent-memory setup --list shows which server uses which port."
+            )
+        if owner:
+            another = " or pick another --port," if instance.name else ""
+            raise SetupFailed(
+                f"Another agent-memory server already answers on {instance.url}: the {owner} compose project. "
+                f"Stop it with `docker compose -p {owner} down`,{another} then run {instance.command} again."
+            )
         raise SetupFailed(
-            f"Another agent-memory server already answers on {URL}, most likely a clone's ./scripts/setup.{running} "
-            "Stop it with `docker compose down` in that clone, then run agent-memory setup again."
+            f"Another agent-memory server already answers on {instance.url}, most likely a clone's ./scripts/setup.{running} "
+            f"Stop it with `docker compose down` in that clone, then run {instance.command} again."
         )
     if holder == "other":
-        raise SetupFailed(f"Another program already listens on 127.0.0.1:{PORT}. Stop it, then run agent-memory setup again.")
+        raise SetupFailed(
+            f"Another program already listens on 127.0.0.1:{instance.port}. Stop it, then run {instance.command} again."
+        )
 
 
 # Steps 6 to 8: the writes.
@@ -416,9 +611,13 @@ def env_has(text, key):
     return re.search(rf"^\s*(?:export\s+)?{key}\s*=", text, re.MULTILINE) is not None
 
 
-def write_env(folder, found):
-    """.env, mode 0600, with the host's uid and gid added when missing. Every other line stays."""
-    path = folder / ".env"
+def write_env(instance, found):
+    """.env, mode 0600, with the host's uid and gid added when missing. Every other line stays.
+
+    A named server's .env also holds AGENT_MEMORY_PORT, so a docker compose
+    command run by hand in its folder publishes the same port. A line with
+    another port is replaced."""
+    path = instance.folder / ".env"
     old = found.env or b""
     text = old.decode("utf-8", errors="replace")
     add = []
@@ -427,11 +626,24 @@ def write_env(folder, found):
         add.append(f"AGENT_MEMORY_UID={os.getuid()}")
     if not env_has(text, "AGENT_MEMORY_GID"):
         add.append(f"AGENT_MEMORY_GID={os.getgid()}")
-    if not add and found.env is not None:
+    changed = False
+    if instance.name:
+        line = f"AGENT_MEMORY_PORT={instance.port}"
+        pattern = re.compile(r"^\s*(?:export\s+)?AGENT_MEMORY_PORT\s*=.*$", re.MULTILINE)
+        if pattern.search(text):
+            replaced = pattern.sub(line, text)
+            changed = replaced != text
+            text = replaced
+        else:
+            add.append(line)
+    if not add and not changed and found.env is not None:
         os.chmod(path, 0o600)
         return
-    separator = b"\n" if old and not old.endswith(b"\n") else b""
-    write_atomic(path, old + separator + ("\n".join(add) + "\n").encode("utf-8"), 0o600)
+    data = text.encode("utf-8")
+    if add:
+        separator = b"\n" if data and not data.endswith(b"\n") else b""
+        data += separator + ("\n".join(add) + "\n").encode("utf-8")
+    write_atomic(path, data, 0o600)
 
 
 def env_value(folder, key):
@@ -468,47 +680,49 @@ def show_output(ran, deps, lines=20):
         deps.err(line)
 
 
-def start(folder, deps):
+def start(instance, deps):
+    folder = instance.folder
     image = server_image(folder)
     deps.out(f"Pulling {image} and Qdrant. The first pull can take a few minutes.")
-    pulled = deps.run(compose_argv(folder, "pull"))
+    pulled = compose(instance, deps, "pull")
     if pulled.returncode != 0:
         show_output(pulled, deps)
         raise SetupFailed(
             f"docker compose pull failed for {image}. GHCR may be unreachable, or the image isn't public yet. "
-            "Check your network, then run agent-memory setup again."
+            f"Check your network, then run {instance.command} again."
         )
     # compose can warn, not fail, when a pull fails for a service that also has build:.
     if deps.run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).returncode != 0:
         show_output(pulled, deps)
         raise SetupFailed(
             f"{image} isn't on this machine after the pull. GHCR may be unreachable, or the image isn't public yet. "
-            "Check your network, then run agent-memory setup again."
+            f"Check your network, then run {instance.command} again."
         )
     # --no-build: the packaged file keeps build: . for clones, and this folder has no Dockerfile.
-    started = deps.run(compose_argv(folder, "up", "-d", "--no-build"))
+    started = compose(instance, deps, "up", "-d", "--no-build")
     if started.returncode != 0:
         show_output(started, deps)
         said = f"{started.stderr}\n{started.stdout}".lower()
         if any(words in said for words in MOUNT_ERRORS):
             raise SetupFailed(
                 f"Docker couldn't mount {folder / 'data'}. Snap-installed Docker can't mount hidden folders under your "
-                "home, and Docker Desktop mounts only the folders it shares. Run agent-memory setup --dir with a folder "
-                "Docker can see, such as ~/agent-memory-server."
+                f"home, and Docker Desktop mounts only the folders it shares. Run {instance.command} --dir with a folder "
+                f"Docker can see, such as ~/agent-memory-server{'-' + instance.name if instance.name else ''}."
             )
-        raise SetupFailed("docker compose up failed; its output is above. Fix the cause, then run agent-memory setup again.")
+        raise SetupFailed(f"docker compose up failed; its output is above. Fix the cause, then run {instance.command} again.")
 
 
-def wait_for_health(folder, deps):
-    deps.out(f"Waiting for {URL}/v1/health, for up to {HEALTH_TIMEOUT} seconds.")
+def wait_for_health(instance, deps):
+    url = instance.url
+    deps.out(f"Waiting for {url}/v1/health, for up to {HEALTH_TIMEOUT} seconds.")
     deadline = deps.clock() + HEALTH_TIMEOUT
-    while not deps.health(URL):
+    while not deps.health(url):
         if deps.clock() >= deadline:
             deps.err("Recent logs from the server and Qdrant:")
-            show_output(deps.run(compose_argv(folder, "logs", "--tail", str(LOG_LINES), "server", "qdrant")), deps, lines=2 * LOG_LINES)
+            show_output(compose(instance, deps, "logs", "--tail", str(LOG_LINES), "server", "qdrant"), deps, lines=2 * LOG_LINES)
             raise SetupFailed(
-                f"The server didn't answer {URL}/v1/health within {HEALTH_TIMEOUT} seconds. Check the logs above, "
-                "then run agent-memory setup again."
+                f"The server didn't answer {url}/v1/health within {HEALTH_TIMEOUT} seconds. Check the logs above, "
+                f"then run {instance.command} again."
             )
         deps.sleep(1)
 
@@ -523,6 +737,47 @@ class CliConfig:
     this_server: bool
     why_not: str = ""
     failed: str = ""
+
+
+def connect_named(instance, deps):
+    """A named server: the CLI's config is left alone, and setup says how a repo reaches the server."""
+    path = server_client.config_dir() / "server"
+    try:
+        config = server_client.read_config()
+    except server_client.ConfigError as error:
+        deps.out(f"Left {path} as it is: {error}.")
+        return CliConfig(False, "the CLI's server config can't be read")
+    url = instance.url
+    if instance.moved:
+        old = {f"http://127.0.0.1:{instance.old_port}", f"http://localhost:{instance.old_port}"}
+        deps.out(f"The server {instance.name} moved from http://127.0.0.1:{instance.old_port} to {url}.")
+        stale = [remote for remote, mapped in sorted(server_client.read_servers().items()) if mapped in old]
+        if (config is not None and config["url"] in old) or stale:
+            deps.out("The CLI still sends memories to the old URL. To point it at the new one, run:")
+            if config is not None and config["url"] in old:
+                deps.out(f"  agent-memory connect --url {url}")
+            for remote in stale:
+                deps.out(f"  agent-memory connect --url {url} --repo {remote}")
+            deps.out("Items queued in the outbox for the old URL wait until something answers there.")
+            return CliConfig(False, "the CLI still points at the server's old URL")
+    if config is None:
+        deps.out(f"The CLI has no server yet. To make this one its server, run: agent-memory connect --url {url}")
+        return CliConfig(False, "the CLI's server config names no server")
+    if config["url"] in {url, f"http://localhost:{instance.port}"}:
+        deps.out(f"Left {path} as it is. It already points at {config['url']}.")
+        return CliConfig(True)
+    if url in set(server_client.read_servers().values()):
+        deps.out(f"Left {path} as it is. Per-repo mode already sends some repos to {url}.")
+        return CliConfig(False, f"the CLI's default server is {config['url']}")
+    sends = "Its default server is" if config["mode"] == "per-repo" else "It sends every repo to"
+    deps.out(f"Left {path} as it is. {sends} {config['url']}.")
+    deps.out("To send a repo's memories to this server instead, use per-repo mode:")
+    if config["mode"] != "per-repo":
+        # connect rewrites the server file, so a token there must be given again.
+        token = " --token-stdin < <your token file>" if config["token"] else ""
+        deps.out(f"  agent-memory connect --url {config['url']} --mode per-repo{token}")
+    deps.out(f"  agent-memory connect --url {url} --repo <remote id, such as github.com/owner/name>")
+    return CliConfig(False, f"the CLI sends repos to {config['url']} until you connect a repo to this server")
 
 
 def connect_cli(deps):
@@ -583,8 +838,8 @@ def offer_editors(found, cli, options, deps):
     return code or 0
 
 
-def next_steps(folder, found, deps):
-    compose = shlex.join(compose_argv(folder))
+def next_steps(instance, found, deps):
+    compose = shlex.join(compose_argv(instance))
     deps.out("")
     deps.out("Next steps:")
     deps.out("  agent-memory install    # capture hooks for your editors, after a yes")
@@ -592,15 +847,62 @@ def next_steps(folder, found, deps):
     deps.out("")
     deps.out(f"Logs:    {compose} logs")
     deps.out(f"Stop:    {compose} down")
-    deps.out("After you upgrade the CLI, run agent-memory setup again. It keeps .env and data/.")
+    deps.out(f"After you upgrade the CLI, run {instance.command} again. It keeps .env and data/.")
+    if instance.name:
+        deps.out("agent-memory setup --list shows every server setup runs.")
+
+
+# --list.
+
+
+def instances(record=None):
+    """Every server setup recorded or the default folder holds: [Instance], the default one first."""
+    record = server_client.setup_record() if record is None else record
+    found = []
+    default = Instance("", PORT, recorded_dir("", record) or default_dir())
+    if (default.folder / COMPOSE).exists():
+        found.append(default)
+    for name, (folder, port) in sorted(recorded_servers(record).items()):
+        found.append(Instance(name, port, folder))
+    return found
+
+
+def list_instances(deps):
+    """Print each server setup runs: its name, URL, state and folder."""
+    servers = instances()
+    if not servers:
+        deps.out("setup runs no server yet. Run agent-memory setup.")
+        return 0
+    try:
+        check_docker(deps)
+        projects = compose_projects(deps)
+    except SetupFailed as error:
+        deps.err(str(error))
+        projects = None
+    for instance in servers:
+        if not live(instance.folder):
+            state = "folder missing; its name and port are free"
+        elif projects is None:
+            state = "unknown"
+        else:
+            own = os.path.realpath(instance.folder / COMPOSE)
+            states = [status for name, status, files in projects if name == instance.project and any(os.path.realpath(path) == own for path in files)]
+            state = ("running" if is_running(states[0]) else "stopped") if states else "not started"
+        deps.out(f"{instance.name or 'default'}  {instance.url}  {state}  {instance.folder}")
+    return 0
 
 
 # The command.
 
 
 def setup(options, deps):
-    """options has dir, force, no_input and print_dir. Returns the exit code, or raises SetupFailed."""
-    folder, chosen = pick_dir(options.dir)
+    """options has dir, force, no_input, print_dir, name, port and list_instances.
+
+    Returns the exit code, or raises SetupFailed."""
+    if getattr(options, "list_instances", False):
+        return list_instances(deps)
+    instance = pick_instance(options)
+    folder = instance.folder
     if options.print_dir:
         deps.out(str(folder))
         return 0
@@ -609,30 +911,29 @@ def setup(options, deps):
     check_docker(deps)
     found = read_folder(folder)
     check_downgrade(found, folder, deps.version, options.force, deps)
-    check_port(folder, deps)
+    check_port(instance, deps)
 
     # Writes.
     try:
-        if chosen:
-            remember_dir(folder)
+        remember(instance)
         make_folders(folder)
         write_compose(folder, found, deps.version, deps)
-        write_env(folder, found)
+        write_env(instance, found)
     except OSError as error:
-        raise SetupFailed(f"Could not write {error.filename or folder}: {error.strerror}. Fix that, then run agent-memory setup again.") from None
+        raise SetupFailed(f"Could not write {error.filename or folder}: {error.strerror}. Fix that, then run {instance.command} again.") from None
 
-    start(folder, deps)
-    wait_for_health(folder, deps)
-    deps.out(f"The agent-memory server is ready at {URL}, from {folder}.")
+    start(instance, deps)
+    wait_for_health(instance, deps)
+    deps.out(f"{instance.label[0].upper()}{instance.label[1:]} is ready at {instance.url}, from {folder}.")
     # A custom AGENT_MEMORY_IMAGE can run another version than the pin; say so.
-    warning = server_client.version_line(deps.health_answer(URL), deps.version)
+    warning = server_client.version_line(deps.health_answer(instance.url), deps.version, instance.url if instance.name else None)
     if warning:
         deps.err(warning)
 
-    cli = connect_cli(deps)
+    cli = connect_named(instance, deps) if instance.name else connect_cli(deps)
     tools = [tool for tool in deps.present_tools() if tool not in editors.NO_MCP]
     code = offer_editors(tools, cli, options, deps)
-    next_steps(folder, tools, deps)
+    next_steps(instance, tools, deps)
     if cli.failed:
         raise SetupFailed(cli.failed)
     if code:

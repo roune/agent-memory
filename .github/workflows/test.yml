@@ -509,4 +509,26 @@ jobs:
           test -f "$folder/data/server/memories.sqlite"
           curl -sf "http://127.0.0.1:8765/v1/memories/$id" | grep -q "kept across setup"
           curl -sf http://127.0.0.1:8765/v1/health | python3 -c "import json, sys; h = json.load(sys.stdin); assert h['status'] == 'ok', h"
+
+          # A second server beside it, with its own folder, project, data and port.
+          named="$XDG_DATA_HOME/agent-memory/server-second"
+          test "$("$cli" setup --print-dir --name second)" = "$named"
+          "$cli" setup --no-input --name second --port 8766 2>&1 | tee named.log
+          if grep -q "this CLI is" named.log; then exit 1; fi
+          curl -sf http://127.0.0.1:8766/v1/health | python3 -c "import json, sys; h = json.load(sys.stdin); assert h['status'] == 'ok' and h['version'] == '$VERSION', h"
+          grep -qx "AGENT_MEMORY_PORT=8766" "$named/.env"
+          # The CLI still points at the default server, and the default server still answers.
+          grep -qx "url = http://127.0.0.1:8765" "$HOME/.config/agent-memory/server"
+          curl -sf "http://127.0.0.1:8765/v1/memories/$id" | grep -q "kept across setup"
+          # Its own store: the memory written to the default server isn't there.
+          test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8766/v1/memories/$id")" = 404
+          "$cli" setup --list | tee list.txt
+          grep -q "^default  http://127.0.0.1:8765  running  $folder$" list.txt
+          grep -q "^second  http://127.0.0.1:8766  running  $named$" list.txt
+          # A rerun needs only the name, and keeps the port.
+          "$cli" setup --no-input --name second > /dev/null
+          curl -sf http://127.0.0.1:8766/v1/health > /dev/null
+          # Down on one leaves the other running.
+          docker compose -p agent-memory-server-second -f "$named/compose.yaml" --project-directory "$named" down
+          curl -sf "http://127.0.0.1:8765/v1/memories/$id" | grep -q "kept across setup"
           docker compose -p agent-memory-server -f "$folder/compose.yaml" --project-directory "$folder" down

@@ -16,6 +16,7 @@ import io
 import json
 import os
 import socket
+import shutil
 import stat
 import subprocess
 import sys
@@ -59,6 +60,8 @@ def kind(argv):
         return "ls"
     if argv[:3] == ["docker", "image", "inspect"]:
         return "inspect"
+    if argv[:2] == ["docker", "ps"]:
+        return "ps"
     if argv[:2] == ["docker", "compose"] and "--project-directory" in argv:
         return argv[argv.index("--project-directory") + 2]
     return "other"
@@ -69,10 +72,12 @@ class FakeDocker:
 
     def __init__(self):
         self.calls = []
+        self.envs = []
         self.answers = {"ls": Ran(0, "[]\n", "")}
 
-    def __call__(self, argv):
+    def __call__(self, argv, env=None):
         self.calls.append(list(argv))
+        self.envs.append(env)
         return self.answers.get(kind(argv), Ran(0, "", ""))
 
     def kinds(self):
@@ -145,8 +150,8 @@ class SetupCase(unittest.TestCase):
         # What /v1/health says after the wait: this CLI's own version, so no warning.
         self.answer = {"status": "ok", "version": PINNED}
 
-    def probe(self):
-        self.probed.append(True)
+    def probe(self, url):
+        self.probed.append(url)
         return self.holder
 
     def ask(self, prompt):
@@ -160,7 +165,7 @@ class SetupCase(unittest.TestCase):
         return 0
 
     def options(self, **values):
-        given = {"dir": "", "force": False, "no_input": False, "print_dir": False}
+        given = {"dir": "", "force": False, "no_input": False, "print_dir": False, "name": "", "port": None, "list_instances": False}
         given.update(values)
         return argparse.Namespace(**given)
 
@@ -221,7 +226,7 @@ class FirstRunTest(SetupCase):
                 self.compose(None, "up", "-d", "--no-build"),
             ],
         )
-        self.assertEqual(self.probed, [True])
+        self.assertEqual(self.probed, ["http://127.0.0.1:8765"])
 
     def test_it_writes_the_server_config_when_it_is_missing(self):
         out = self.succeed()
@@ -549,7 +554,8 @@ class RefusalTest(SetupCase):
         message = self.refuse()
         self.assertIn("docker compose down", message)
         self.assertIn("agent-memory in /code/agent-memory", message)
-        self.assertUnchanged(["version", "info", "ls"])
+        # docker ps didn't name the project that holds the port, so the message guesses a clone.
+        self.assertUnchanged(["version", "info", "ls", "ps"])
 
     def test_another_program_on_the_port(self):
         self.holder = "other"
@@ -826,7 +832,10 @@ class WiringTest(SetupCase):
     def test_the_flags_parse(self):
         args = agent_memory.build_parser().parse_args(["setup", "--dir", "/x", "--force", "--no-input", "--print-dir"])
         self.assertEqual((args.dir, args.force, args.no_input, args.print_dir), ("/x", True, True, True))
+        self.assertEqual((args.name, args.port, args.list_instances), ("", None, False))
         self.assertIs(args.func, agent_memory.setup_cmd)
+        args = agent_memory.build_parser().parse_args(["setup", "--name", "globex", "--port", "8766", "--list"])
+        self.assertEqual((args.name, args.port, args.list_instances), ("globex", 8766, True))
 
     def test_print_dir_from_the_command_line(self):
         # AGENT_MEMORY_DIR keeps main()'s one-time state move away from this checkout; it doesn't move the folder.
@@ -839,8 +848,265 @@ class WiringTest(SetupCase):
 
     def test_help_names_the_flags(self):
         done = subprocess.run([sys.executable, str(SCRIPTS / "agent_memory.py"), "setup", "--help"], text=True, capture_output=True)
-        for flag in ("--dir", "--force", "--no-input", "--print-dir"):
+        for flag in ("--dir", "--force", "--no-input", "--print-dir", "--name", "--port", "--list"):
             self.assertIn(flag, done.stdout)
+
+
+class NamedServerTest(SetupCase):
+    """--name and --port: another server beside the default one."""
+
+    def setUp(self):
+        super().setUp()
+        self.named = self.xdg / "agent-memory" / "server-globex"
+
+    def named_compose(self, *command, folder=None):
+        folder = folder or self.named
+        return ["docker", "compose", "-p", "agent-memory-server-globex", "-f", str(folder / "compose.yaml"), "--project-directory", str(folder), *command]
+
+    def record(self):
+        return server_setup.server_client.setup_record()
+
+    def test_a_first_run_uses_its_own_folder_project_port_and_record(self):
+        healths = []
+        self.deps.health = lambda url: healths.append(url) or True
+        out = self.succeed(name="globex", port=8766)
+        self.assertEqual((self.named / "compose.yaml").read_bytes(), PACKAGED)
+        env = (self.named / ".env").read_text()
+        self.assertIn("AGENT_MEMORY_PORT=8766\n", env)
+        self.assertEqual(mode(self.named / ".env"), 0o600)
+        self.assertFalse(self.folder.exists(), "the default server's folder is left alone")
+        compose_calls = [call for call in self.docker.calls if call[:2] == ["docker", "compose"] and "--project-directory" in call]
+        self.assertEqual(compose_calls, [self.named_compose("pull"), self.named_compose("up", "-d", "--no-build")])
+        ports = {env["AGENT_MEMORY_PORT"] for call, env in zip(self.docker.calls, self.docker.envs) if env is not None}
+        self.assertEqual(ports, {"8766"})
+        self.assertEqual(self.probed, ["http://127.0.0.1:8766"])
+        self.assertEqual(healths, ["http://127.0.0.1:8766"])
+        self.assertEqual(self.record(), {"dir.globex": str(self.named), "port.globex": "8766"})
+        self.assertIn("The agent-memory server globex is ready at http://127.0.0.1:8766", out)
+        self.assertIn("agent-memory setup --name globex again", out)
+        self.assertIn("docker compose -p agent-memory-server-globex", out)
+
+    def test_it_leaves_the_cli_config_alone_and_says_how_a_repo_reaches_it(self):
+        server_setup.server_client.write_config("http://127.0.0.1:8765")
+        before = (self.config / "server").read_text()
+        out = self.succeed(name="globex", port=8766)
+        self.assertEqual((self.config / "server").read_text(), before)
+        self.assertIn("agent-memory connect --url http://127.0.0.1:8765 --mode per-repo", out)
+        self.assertIn("agent-memory connect --url http://127.0.0.1:8766 --repo", out)
+        self.assertNotIn("--token-stdin", out)
+
+    def test_a_token_in_the_cli_config_is_asked_for_again(self):
+        server_setup.server_client.write_config("https://memory.acme.internal", "am_secret")
+        out = self.succeed(name="globex", port=8766)
+        self.assertIn("agent-memory connect --url https://memory.acme.internal --mode per-repo --token-stdin", out)
+        self.assertNotIn("am_secret", out)
+
+    def test_with_no_cli_config_it_writes_none_and_names_the_command(self):
+        out = self.succeed(name="globex", port=8766)
+        self.assertFalse((self.config / "server").exists())
+        self.assertIn("agent-memory connect --url http://127.0.0.1:8766", out)
+
+    def test_a_rerun_needs_only_the_name(self):
+        self.succeed(name="globex", port=8766)
+        self.docker.calls.clear()
+        self.probed.clear()
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": str(self.named / "compose.yaml")}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        self.succeed(name="globex")
+        self.assertIn(self.named_compose("up", "-d", "--no-build"), self.docker.calls)
+        # Its own project holds the port, so there is nothing to probe.
+        self.assertEqual(self.probed, [])
+
+    def test_a_new_port_rewrites_env_and_the_record_and_probes_the_new_port(self):
+        self.succeed(name="globex", port=8766)
+        self.probed.clear()
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": str(self.named / "compose.yaml")}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        self.succeed(name="globex", port=8770)
+        env = (self.named / ".env").read_text()
+        self.assertIn("AGENT_MEMORY_PORT=8770\n", env)
+        self.assertNotIn("8766", env)
+        self.assertEqual(self.record()["port.globex"], "8770")
+        self.assertEqual(self.probed, ["http://127.0.0.1:8770"])
+
+    def test_a_new_port_that_is_taken_refuses(self):
+        self.succeed(name="globex", port=8766)
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": str(self.named / "compose.yaml")}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        self.holder = "other"
+        self.assertIn("127.0.0.1:8770", self.refuse(name="globex", port=8770))
+        self.assertEqual(self.record()["port.globex"], "8766")
+
+    def test_the_default_server_gets_8765_whatever_the_shell_exports(self):
+        with mock.patch.dict(os.environ, {"AGENT_MEMORY_PORT": "9999"}):
+            self.succeed()
+        ports = {env["AGENT_MEMORY_PORT"] for env in self.docker.envs if env is not None}
+        self.assertEqual(ports, {"8765"})
+        self.assertNotIn("AGENT_MEMORY_PORT", (self.folder / ".env").read_text())
+
+    def test_the_options_that_refuse(self):
+        cases = [
+            ({"port": 8766}, "--port goes with --name"),
+            ({"name": "globex"}, "needs a port"),
+            ({"name": "default"}, "Leave --name out"),
+            ({"name": "Globex"}, "can't name a server"),
+            ({"name": "-globex", "port": 8766}, "can't name a server"),
+            ({"name": "g" * 33, "port": 8766}, "can't name a server"),
+            ({"name": "globex", "port": 8765}, "default server's port"),
+            ({"name": "globex", "port": 80}, "1024 to 65535"),
+            ({"name": "globex", "port": 70000}, "1024 to 65535"),
+        ]
+        for values, said in cases:
+            with self.subTest(values=values):
+                self.assertIn(said, self.refuse(**values))
+        self.assertEqual(self.docker.calls, [])
+        self.assertFalse((self.config / "setup").exists())
+
+    def test_another_servers_port_or_folder_refuses(self):
+        self.succeed(name="globex", port=8766)
+        self.assertIn("recorded for the server globex", self.refuse(name="initech", port=8766))
+        self.assertIn("the server globex's folder", self.refuse(name="initech", port=8767, dir=str(self.named)))
+        self.assertIn("the default server's folder", self.refuse(name="initech", port=8767, dir=str(self.folder)))
+
+    def test_the_default_server_cant_take_a_named_servers_folder(self):
+        self.succeed(name="globex", port=8766)
+        self.docker.calls.clear()
+        self.assertIn("the server globex's folder", self.refuse(dir=str(self.named)))
+        self.assertEqual(self.docker.calls, [])
+        self.assertNotIn("dir", self.record())
+
+    def test_a_folder_in_another_case_is_the_same_folder_where_the_disk_ignores_case(self):
+        self.succeed(name="globex", port=8766)
+        upper = self.named.with_name(self.named.name.upper())
+        if not upper.exists():
+            self.skipTest("this file system tells case apart")
+        self.assertIn("the server globex's folder", self.refuse(name="initech", port=8767, dir=str(upper)))
+        self.assertIn("the server globex's folder", self.refuse(dir=str(upper)))
+
+    def test_another_project_running_from_this_folder_refuses(self):
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": str(self.folder / "compose.yaml")}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        message = self.refuse()
+        self.assertIn("agent-memory-server-globex compose project runs from", message)
+        self.assertIn("docker compose -p agent-memory-server-globex down", message)
+
+    def test_a_moved_port_says_so_and_how_to_repoint_the_cli(self):
+        self.succeed(name="globex", port=8766)
+        server_setup.server_client.write_config("http://127.0.0.1:8766")
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("The server globex moved from http://127.0.0.1:8766 to http://127.0.0.1:8770.", out)
+        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
+        self.assertNotIn("--mode per-repo", out)
+
+    def test_a_moved_port_names_each_repo_mapped_to_the_old_url(self):
+        self.succeed(name="globex", port=8766)
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://localhost:8766")
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770 --repo github.com/globex/app\n", out)
+        self.assertNotIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
+
+    def test_a_per_repo_config_that_already_uses_it_says_so(self):
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://127.0.0.1:8766")
+        out = self.succeed(name="globex", port=8766)
+        self.assertIn("Per-repo mode already sends some repos to http://127.0.0.1:8766", out)
+        self.assertNotIn("--mode per-repo", out)
+
+    def test_a_deleted_folder_frees_its_name_and_port(self):
+        self.succeed(name="typo", port=8766)
+        shutil.rmtree(self.xdg / "agent-memory" / "server-typo")
+        result, out, err = self.setup(list_instances=True)
+        self.assertIn("typo  http://127.0.0.1:8766  folder missing; its name and port are free", out)
+        self.succeed(name="globex", port=8766)
+        self.assertEqual(self.record()["port.globex"], "8766")
+
+    def test_a_port_held_by_another_compose_project_names_it(self):
+        self.holder = "agent-memory"
+        self.docker.answers["ps"] = Ran(0, "agent-memory\n", "")
+        message = self.refuse(name="globex", port=8766)
+        self.assertIn("the agent-memory compose project", message)
+        self.assertIn("docker compose -p agent-memory down", message)
+        self.assertIn("pick another --port", message)
+
+    def test_a_port_held_by_another_setup_server_says_so(self):
+        self.holder = "agent-memory"
+        self.docker.answers["ps"] = Ran(0, "agent-memory-server-initech\n", "")
+        self.assertIn("setup's agent-memory-server-initech compose project", self.refuse(name="globex", port=8766))
+
+    def test_its_project_from_another_folder_refuses_with_its_name(self):
+        listed = [{"Name": "agent-memory-server-globex", "Status": "running(2)", "ConfigFiles": "/elsewhere/compose.yaml"}]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        message = self.refuse(name="globex", port=8766)
+        self.assertIn("agent-memory-server-globex compose project", message)
+        self.assertIn("agent-memory setup --name globex", message)
+
+    def test_print_dir_needs_no_port(self):
+        result, out, err = self.setup(name="globex", print_dir=True)
+        self.assertEqual((result, out), (0, f"{self.named}\n"))
+        self.assertEqual(self.docker.calls, [])
+
+    def test_dir_is_recorded_per_name(self):
+        elsewhere = self.base / "globex-server"
+        self.succeed(name="globex", port=8766, dir=str(elsewhere))
+        self.assertEqual(self.record()["dir.globex"], str(elsewhere))
+        result, out, err = self.setup(name="globex", print_dir=True)
+        self.assertEqual(out, f"{elsewhere}\n")
+
+    def test_the_record_keeps_the_default_dir_line(self):
+        elsewhere = self.base / "main-server"
+        self.succeed(dir=str(elsewhere))
+        self.succeed(name="globex", port=8766)
+        record = self.record()
+        self.assertEqual(record["dir"], str(elsewhere))
+        self.assertEqual(record["port.globex"], "8766")
+        self.assertEqual(server_setup.pick_dir("")[0], elsewhere)
+
+    def test_list_names_each_server_and_its_state(self):
+        self.succeed()
+        self.succeed(name="globex", port=8766)
+        listed = [
+            {"Name": "agent-memory-server", "Status": "running(2)", "ConfigFiles": str(self.folder / "compose.yaml")},
+            {"Name": "agent-memory-server-globex", "Status": "exited(2)", "ConfigFiles": str(self.named / "compose.yaml")},
+        ]
+        self.docker.answers["ls"] = Ran(0, json.dumps(listed), "")
+        result, out, err = self.setup(list_instances=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            out.splitlines(),
+            [
+                f"default  http://127.0.0.1:8765  running  {self.folder}",
+                f"globex  http://127.0.0.1:8766  stopped  {self.named}",
+            ],
+        )
+
+    def test_an_old_compose_without_config_files_reads_them_from_the_labels(self):
+        # Compose before 2.4 (2.2.3 here) lists only Name and Status.
+        self.succeed(name="globex", port=8766)
+        self.probed.clear()
+        self.docker.answers["ls"] = Ran(0, json.dumps([{"Name": "agent-memory-server-globex", "Status": "running(2)"}]), "")
+        self.docker.answers["ps"] = Ran(0, f"agent-memory-server-globex\t{self.named / 'compose.yaml'}\nagent-memory\t/code/agent-memory/compose.yaml\n", "")
+        self.succeed(name="globex")
+        self.assertEqual(self.probed, [])
+        result, out, err = self.setup(list_instances=True)
+        self.assertIn(f"globex  http://127.0.0.1:8766  running  {self.named}", out)
+
+    def test_an_old_compose_from_another_folder_still_refuses(self):
+        self.docker.answers["ls"] = Ran(0, json.dumps([{"Name": "agent-memory-server-globex", "Status": "running(2)"}]), "")
+        self.docker.answers["ps"] = Ran(0, "agent-memory-server-globex\t/elsewhere/compose.yaml\n", "")
+        self.assertIn("/elsewhere", self.refuse(name="globex", port=8766))
+
+    def test_list_with_nothing_set_up(self):
+        result, out, err = self.setup(list_instances=True)
+        self.assertEqual((result, out), (0, "setup runs no server yet. Run agent-memory setup.\n"))
+
+    def test_list_without_docker_still_lists(self):
+        self.succeed(name="globex", port=8766)
+        self.deps.which = lambda name: None
+        result, out, err = self.setup(list_instances=True)
+        self.assertEqual(result, 0)
+        self.assertIn(f"globex  http://127.0.0.1:8766  unknown  {self.named}", out)
+        self.assertIn("Docker is not installed", err)
 
 
 class ProbeTest(unittest.TestCase):
@@ -879,6 +1145,12 @@ class ProbeTest(unittest.TestCase):
         ran = server_setup.run_docker([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"])
         self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (3, "out\n", "err\n"))
         self.assertEqual(server_setup.run_docker(["/nonexistent/docker", "info"]).returncode, 127)
+
+    def test_the_runner_passes_the_environment(self):
+        ran = server_setup.run_docker(
+            [sys.executable, "-c", "import os; print(os.environ['AGENT_MEMORY_PORT'])"], env={**os.environ, "AGENT_MEMORY_PORT": "8766"}
+        )
+        self.assertEqual(ran.stdout, "8766\n")
 
 
 if __name__ == "__main__":

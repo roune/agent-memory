@@ -9,6 +9,7 @@ import contextlib
 import io
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -60,6 +61,25 @@ class VersionLineTest(unittest.TestCase):
     def test_loopback_8765_either_way_is_the_local_server(self):
         for url in ("http://127.0.0.1:8765", "http://localhost:8765"):
             self.assertIn("run `agent-memory setup`", server_client.version_line({"version": "0.2.0"}, "0.3.0", url))
+
+    def test_a_named_server_on_its_recorded_port_gets_its_setup_command(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict("os.environ", {"HOME": home}):
+            config = Path(home) / ".config" / "agent-memory"
+            config.mkdir(parents=True)
+            (config / "setup").write_text("# Written by agent-memory setup.\ndir.globex = /srv/globex\nport.globex = 8766\n")
+            for url in ("http://127.0.0.1:8766", "http://localhost:8766"):
+                self.assertEqual(
+                    server_client.version_line({"version": "0.2.0"}, "0.3.0", url),
+                    "the server globex runs 0.2.0 and this CLI is 0.3.0: run `agent-memory setup --name globex` to upgrade the server",
+                )
+            self.assertEqual(
+                server_client.version_line({"version": "0.4.0"}, "0.3.0", "http://127.0.0.1:8766"),
+                "the server globex runs 0.4.0 and this CLI is 0.3.0: upgrade this CLI",
+            )
+            # A loopback port no setup server records is someone else's.
+            said = server_client.version_line({"version": "0.2.0"}, "0.3.0", "http://127.0.0.1:8767")
+            self.assertIn("the server at http://127.0.0.1:8767", said)
+            self.assertNotIn("agent-memory setup", said)
 
 
 class ReviewWarningTest(Case):
