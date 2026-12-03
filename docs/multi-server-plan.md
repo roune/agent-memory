@@ -1,6 +1,6 @@
 # Multi-server plan
 
-Status: drafted on 30 November 2026 from Miguel's answers on 29 and 30 November, and approved by him as an outline the same day. Three read-only checks of the code and the editors' behaviour fed it (see [What was checked](#what-was-checked)). This PR is the plan; the work is the PRs below.
+Status: drafted on 30 November 2026 from Miguel's answers on 29 and 30 November, and approved by him as an outline the same day. Three read-only checks of the code and the editors' behaviour fed it (see [What was checked](#what-was-checked)). This PR is the plan; the work is the PRs below. PRs 0 to C4b are merged (#40 to #49, 3 December 2026), and v0.3.0 ships them. C4b's editor probe ran only in the Claude Code CLI; Cursor, Codex and the Claude desktop app are still unconfirmed (see [Editors](#editors)).
 
 This plan covers two things:
 
@@ -89,7 +89,12 @@ How a user-level stdio MCP server learns the project it serves:
 - **The MCP spec moved on, the editors haven't yet.** The current revision, 2026-07-28, drops `initialize` and deprecates roots. All three editors still open stdio servers with `initialize`; Codex sends `2025-06-18`. A server that answers `initialize` for the 2024–2025 versions and returns -32601 for `server/discover` works with all three.
 - **Standard library is enough.** Stdio MCP is one JSON message per line. Stdout carries only protocol messages; logs go to stderr.
 - **Limits to respect:** Codex gives a tool call 60 seconds by default. Claude Code cuts server instructions after 4,096 characters.
-- **Not confirmed:** what Cursor's `${workspaceFolder}` means in the global `mcp.json`, and the working folder of a stdio server in the Claude desktop app, where one report says `$HOME` ([#75266](https://github.com/anthropics/claude-code/issues/75266)). C4a doesn't depend on either, and C4b's probe settles them.
+- **Not confirmed:** what Cursor's `${workspaceFolder}` means in the global `mcp.json`, and the working folder of a stdio server in the Claude desktop app, where one report says `$HOME` ([#75266](https://github.com/anthropics/claude-code/issues/75266)). C4a doesn't depend on either. C4b's probe was to settle them, and they are still open (next point).
+- **C4b's probe, 1 December 2026: the Claude Code CLI only (2.1.332).**
+  - Run from a subfolder, it starts a stdio server in the session's folder, with `CLAUDE_PROJECT_DIR` set to that same folder, not the repo root. `agent-memory mcp` resolves it to the repo root.
+  - It sends `server/discover` first, then falls back to `initialize` 2025-11-25.
+  - End to end, it answered a question from `agent-memory mcp`'s `search`, against a v0.3.0 server.
+  - Still unconfirmed: Cursor (its agent CLI needed a login), Codex (not installed on the machine checked), and the Claude desktop app.
 
 ## Target shape
 
@@ -448,7 +453,7 @@ A local, read-only MCP server that an editor will start in C4b. In this PR it's 
 - **Before it merges, Miguel runs a probe in each editor.**
   - The probe is a tiny stdio server that logs its working folder, the names of its environment variables (with values only for `CLAUDE_PROJECT_DIR` and `PWD`), and its `initialize` traffic.
   - Miguel registers it in each editor himself, because AGENTS.md keeps agents out of `~/.claude`, `~/.cursor` and `~/.codex`.
-  - A summary of what it shows goes in this plan. It settles what [What was checked](#editors) couldn't.
+  - A summary of what it shows goes in this plan. It settles what [What was checked](#editors) couldn't. (It ran only in the Claude Code CLI; the summary is under [Editors](#editors).)
 - **Tests:** `test_editors.py` in a temporary HOME:
   - writing the stdio entries and replacing the HTTP ones;
   - nothing written when one mint fails;

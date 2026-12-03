@@ -257,7 +257,7 @@ Each editor gets one entry, `agent-memory`, that runs [`agent-memory mcp`](#agen
 - **Fan-out:**
   - Every server is asked at once. A request gets at most 8 seconds, and a whole tool call 20, so a call stays well inside Codex's 60-second tool timeout. `get` asks every server at once too, and the first in the read set's order that holds the memory answers, so home wins; when a server couldn't be asked, the answer says so rather than that the memory doesn't exist.
   - A server that fails, a 400 included, is listed under `unavailable`, with the fix for a 401, while the others answer. Only when all of them fail is the result an error.
-  - A server older than this CLI answers `search` and `repos` with a 404, since it has no `/v1/search` or `/v1/repos`. It is listed with the advice to upgrade it; `list` and `get` still work on it.
+  - A server older than 0.3.0 answers `search` and `repos` with a 404, since it has no `/v1/search` or `/v1/repos`. It is listed with the advice to upgrade it; `list` and `get` still work on it.
   - Search merges by score when every server reports the same embedder in `/v1/health`, and otherwise takes each server's best in turn. Then the newer side of a supersede goes first, within each server.
   - `list` merges newest first, and asks each server for at most `offset + limit` rows, up to 2000.
 - **What it reads:** only `servers.toml` and `read-tokens.json` (`{url: {"token", "token_id", "minted"}}`, mode 0600), never `tokens` or the old `server` file. So the process an editor starts holds no write token. A server with auth off needs no read token.
