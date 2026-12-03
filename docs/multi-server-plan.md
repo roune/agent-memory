@@ -1,6 +1,6 @@
 # Multi-server plan
 
-Status: drafted on 30 November 2026 from Miguel's answers on 29 and 30 November, and approved by him as an outline the same day. Three read-only checks of the code and the editors' behaviour fed it (see [What was checked](#what-was-checked)). This PR is the plan; the work is the PRs below.
+Status: drafted on 30 November 2026 from Miguel's answers on 29 and 30 November, and approved by him as an outline the same day. Three read-only checks of the code and the editors' behaviour fed it (see [What was checked](#what-was-checked)). This PR is the plan; the work is the PRs below. All of them are merged (#40 to #49, 3 December 2026), and v0.3.0 ships them.
 
 This plan covers two things:
 

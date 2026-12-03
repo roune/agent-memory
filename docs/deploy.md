@@ -193,7 +193,7 @@ For your own folder layout, or to see each step, do what `setup` does by hand:
 
 ```
 mkdir my-agent-memory && cd my-agent-memory
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.2.0/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.yaml
 mkdir -p data/server data/qdrant
 printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\n' "$(id -u)" "$(id -g)" > .env
 docker compose pull
@@ -203,7 +203,7 @@ agent-memory connect --url http://127.0.0.1:8765
 agent-memory install
 ```
 
-- **`compose.yaml` comes from the release tag** (here `v0.2.0`), so it pins the image of that release.
+- **`compose.yaml` comes from the release tag** (here `v0.3.0`), so it pins the image of that release.
 - **Pull before `up`.** `compose.yaml` keeps `build: .` for clones, and with `build:` set, a plain `up` tries to build a missing image instead of pulling it. There is nothing to build here.
 - **Create `data/server` first, and write `.env`.** On Linux, Docker creates a missing bind folder owned by root, and the server runs as the ids in `.env` (1000:1000 without them), so it couldn't write `memories.sqlite`. `scripts/setup` does both in a clone.
 - **`data/` next to `compose.yaml` is the store.** Back up `data/server/memories.sqlite`.
@@ -218,7 +218,7 @@ To upgrade by hand, download `compose.yaml` from the new tag, then run `docker c
 
 ```
 mkdir ~/globex-memory && cd ~/globex-memory
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.yaml
 mkdir -p data/server data/qdrant
 printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\nAGENT_MEMORY_PORT=8766\n' "$(id -u)" "$(id -g)" > .env
 docker compose -p globex-memory pull
@@ -226,7 +226,7 @@ docker compose -p globex-memory up -d
 curl -s http://127.0.0.1:8766/v1/health
 ```
 
-- **`AGENT_MEMORY_PORT` comes after v0.2.0.** v0.2.0's `compose.yaml` always publishes 8765. Until the next release, take the file from `main`, as above. It runs the same published image.
+- **`AGENT_MEMORY_PORT` is in `compose.yaml` from v0.3.0.** v0.2.0's file always publishes 8765.
 - **`AGENT_MEMORY_PORT`, in `.env`, is the port on this machine.** The server still listens on 8765 inside its container. Put it in `.env`, not in your shell: compose prefers a variable from the shell, which would move every stack you start from that shell, the clone's `scripts/setup` included. `agent-memory setup` passes each server's port itself.
 - **The allowed hosts follow the port.** Here they are `127.0.0.1:8766` and `localhost:8766`, plus `127.0.0.1:8765`, which the image's health check sends from inside the container. If you set `AGENT_MEMORY_ALLOWED_HOSTS` yourself, keep `127.0.0.1:8765` in it.
 - **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server` or `agent-memory-server-<name>`, which are `setup`'s projects.
@@ -293,7 +293,7 @@ One host runs the server with auth on, behind a reverse proxy that adds HTTPS. E
 
 ```
 mkdir agent-memory-server && cd agent-memory-server
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.2.0/compose.team.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.team.yaml
 mkdir -p data/server data/qdrant
 cat > .env <<EOF
 AGENT_MEMORY_ALLOWED_HOSTS=memory.acme.internal
