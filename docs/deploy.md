@@ -257,6 +257,11 @@ curl -s http://127.0.0.1:8766/v1/health
 
 - **`setup` is the upgrade for the server.** It rewrites `compose.yaml` for the new version, keeps `.env` and `data/`, pulls the new image and restarts. The server moves to the new image only then. Run `agent-memory setup --name <name>` too, once for each named server; `agent-memory setup --list` names them.
 - **The CLI tells you when they differ.** `/v1/health` reports the server's `version`. `agent-memory setup` and `agent-memory review` compare it with the CLI's own, and print one line when they differ: `the server runs 0.2.0 and this CLI is 0.3.0: run agent-memory setup to upgrade the server`. A server whose `/v1/health` has no version is older than 0.2.0, and the line says so. A named server's line names it and its command: `the server globex runs 0.2.0 and this CLI is 0.3.0: run agent-memory setup --name globex to upgrade the server`. `capture`, `git-hook` and `sync --quiet` never ask, so the hooks stay fast and silent. `review` asks with a short timeout and says nothing when the server doesn't answer.
+- **From v0.2.0: the editors and the CLI's config.**
+  - v0.2.0's `connect --editor` wrote one HTTP entry per server. They keep working, because every server keeps its `/mcp`.
+  - To switch, run `agent-memory connect --editor <tools>` once. It replaces them with the one [`agent-memory mcp`](server.md#connecting-editors) entry, and prints a `token revoke` line for each old entry's token.
+  - Through that entry, `search` and `repos` need a v0.3.0 server, so upgrade the server first. On a team, wait until the host runs v0.3.0: against an older server only `list` and `get` work, and `agent-memory mcp` says to upgrade it.
+  - The old `server` and `servers` files need nothing. The CLI reads them as before, and the first `server`, `route`, `connect` or `connect --editor` moves them into `servers.toml`.
 - **A server you started another way** (the manual steps, a team host) is upgraded the way you started it.
 - **The hooks keep working.** They run the command as it was called, which Homebrew's `$(brew --prefix)/bin` and uv's and pipx's bin links keep across an upgrade; mise is the exception (see [mise](#other-ways-to-install-the-cli)). See [Git hooks in a folder Cursor manages](#git-hooks-in-a-folder-cursor-manages).
 
