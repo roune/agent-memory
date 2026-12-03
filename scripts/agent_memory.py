@@ -3455,6 +3455,12 @@ def install(args):
             print(f"  {tool}")
         print(f"They run {command}.")
         print("Hooks this tool wrote are updated where they are. Other hooks in those files are left in place.")
+        try:
+            stale, _unread = editors.stale_stdio(HOME, command, editors.read_record())
+        except server_client.ConfigError:
+            stale = []
+        for tool, names in stale:
+            print(f"The MCP entry {', '.join(names)} that connect --editor wrote in {editors.display(tool, HOME)} runs {command} too.")
         if not args.yes:
             if not sys.stdin.isatty():
                 raise SystemExit("re-run in a terminal, or pass --yes")
@@ -3473,6 +3479,15 @@ def install(args):
             for tool in tools:
                 WRITERS[tool](HOME, command)
                 print(f"wrote {tool}")
+            # The MCP entry connect --editor wrote runs the same command: it follows a move too.
+            try:
+                done, failed = editors.repoint_stdio(HOME, command)
+            except (server_client.ConfigError, OSError) as error:
+                done, failed = [], [("the editors", error)]
+            for tool, path, names in done:
+                print(f"pointed the MCP entry {', '.join(names)} in {tool} ({path}) at {command}")
+            for tool, error in failed:
+                print(f"the MCP entry in {tool} was left as it was: {error}")
 
     if args.git_repo:
         repo = Path(args.git_repo).resolve()
@@ -3691,6 +3706,15 @@ def uninstall(args):
         print(f"removed MCP {', '.join(names)} from {tool} ({path})")
         for server, token_id in ids:
             print(f"  its read token stays valid until revoked, on {server}: agent-memory-server token revoke {token_id}")
+    import mcp_local
+
+    held = mcp_local.read_token_entries()
+    if held:
+        mcp_local.save_read_tokens({})
+        print(f"removed {mcp_local.read_tokens_path()}")
+        for url, entry in sorted(held.items()):
+            if entry.get("minted") and entry.get("token_id"):
+                print(f"  agent-memory mcp's read token stays valid until revoked, on {url}: agent-memory-server token revoke {entry['token_id']}")
     return 0
 
 
@@ -3827,90 +3851,197 @@ def describe_caller(who):
     return f"{who.get('person')} in {who.get('org')}/{who.get('team')}, scopes: {scopes}{label}"
 
 
-def editor_servers(config):
-    """([(name, url, token, auth on)], [(name, url, why)]): the servers to register, checked with /v1/whoami
-    first, and the ones skipped. A server that doesn't answer, or whose token can't mint an editor token (a
-    read-only token another owner gave you), is skipped with a line; its entry, if any, is left as it is."""
-    entries = editors.server_entries(config)
-    names = {url: name for name, url in entries}
-    found, skipped = [], []
-    for _name, url in entries:
-        token = server_client.token_for(url, config)
+MCP_LABEL = "agent-memory-mcp"
+
+
+def read_token_plan(routing):
+    """[(name, url, action, token)] for each server, and [(name, url, why)] for those it can't have a token for.
+
+    Asks each with /v1/whoami; mints nothing. action is "none" (auth off),
+    "keep" (the token read-tokens.json holds still works), "mint" (a read-only
+    child of the CLI's read-and-write token) or "store" (the CLI's own token
+    can only read, as another owner's usually does, so agent-memory mcp uses
+    it as it is). A token that can't write but can do more than read, such as
+    migrate's read and admin, is never stored: admin can write through
+    /v1/admin/import."""
+    import mcp_local
+
+    saved = mcp_local.read_token_entries()
+    plans, failures = [], []
+    for name in sorted(routing.servers):
+        url = routing.servers[name]
         try:
+            token = server_client.token_for(url)
             who = server_client.Client(url, token).whoami()
         except (server_client.ServerError, server_client.ServerUnreachable) as error:
-            skipped.append((names[url], url, server_client.explain(error)))
+            failures.append((name, url, server_client.explain(error)))
             continue
-        auth_on = who.get("auth") == "on"
-        if auth_on and not {"read", "write"} <= set(who.get("scopes") or []):
-            scopes = ", ".join(who.get("scopes") or []) or "none"
-            skipped.append((names[url], url, f"its token has {scopes}, and an editor token is minted from one with read and write"))
+        except server_client.ConfigError as error:
+            failures.append((name, url, str(error)))
             continue
-        found.append((names[url], url, token if auth_on else None, auth_on))
-    return found, skipped
+        if who.get("auth") == "off":
+            plans.append((name, url, "none", None))
+            continue
+        held = saved.get(url)
+        if held and held.get("minted") is False and held.get("token") != token:
+            # A token stored as it is follows the CLI's: after connect rotates it, the new one is stored.
+            held = None
+        if held:
+            try:
+                server_client.Client(url, held["token"]).whoami()
+                plans.append((name, url, "keep", None))
+                continue
+            except server_client.ServerError as error:
+                if error.status != 401:
+                    failures.append((name, url, server_client.explain(error)))
+                    continue
+            except server_client.ServerUnreachable as error:
+                failures.append((name, url, server_client.explain(error)))
+                continue
+        scopes = set(who.get("scopes") or [])
+        if {"read", "write"} <= scopes:
+            plans.append((name, url, "mint", token))
+        elif scopes == {"read"}:
+            plans.append((name, url, "store", token))
+        elif "read" in scopes:
+            failures.append((
+                name,
+                url,
+                f"your token for it has {', '.join(sorted(scopes))}: agent-memory mcp keeps only a token that can just "
+                "read, and minting one takes a token with read and write",
+            ))
+        else:
+            failures.append((name, url, "its token can't read, so agent-memory mcp couldn't ask it"))
+    return plans, failures
+
+
+def save_read_token_plan(plans):
+    """Mint or store each server's read token, keeping read-tokens.json's others. Returns [(name, url, why)] for those that failed."""
+    import mcp_local
+
+    entries = mcp_local.read_token_entries()
+    own = set(server_client.read_tokens().values())
+    failures = []
+    for name, url, action, token in plans:
+        if action == "store":
+            entries[url] = {"token": token, "token_id": None, "minted": False}
+        elif action == "mint":
+            try:
+                minted = server_client.Client(url, token).mint_token(MCP_LABEL)
+            except (server_client.ServerError, server_client.ServerUnreachable, server_client.ConfigError) as error:
+                why = error if isinstance(error, server_client.ConfigError) else server_client.explain(error)
+                failures.append((name, url, f"minting its read token failed: {why}"))
+                continue
+            if minted["token"] in own or minted["token"] == token:
+                failures.append((name, url, "the server answered with the CLI's own token, which agent-memory mcp never holds"))
+                continue
+            entries[url] = {"token": minted["token"], "token_id": minted.get("id"), "minted": True}
+    mcp_local.save_read_tokens(entries)
+    return failures
 
 
 def connect_editors(args):
-    """Register the server's /mcp in each editor, with a read token minted for it. Writes only after a yes."""
+    """Register agent-memory mcp in each editor, and save a read token for each server. Writes only after a yes."""
     for flag, value in (("--url", args.url), ("--token-stdin", args.token_stdin), ("--mode", args.mode), ("--repo", args.repo)):
         if value:
             raise SystemExit(f"--editor uses the servers connect already wrote; run connect {flag} on its own first")
     try:
         tools, notes = editors.parse_editors(args.editor)
-        config = server_client.read_config()
         record = editors.read_record()
+        routing, moved = server_client.editable_routing()
     except server_client.ConfigError as error:
         raise SystemExit(str(error)) from None
     for line in notes:
         print(line)
     if not tools:
         return 0
-    if config is None:
-        raise SystemExit("no server is configured: run agent-memory connect --url <server> first")
-    servers, skipped = editor_servers(config)
-    if not servers:
-        lines = "; ".join(f"{name} ({url}): {why}" for name, url, why in skipped)
-        raise SystemExit(f"no server can get an editor entry: {lines}")
-    for name, url, why in skipped:
-        print(f"skipped {name} ({url}): {why}")
-    # A skipped server keeps the entry it has: it isn't stale, only unchecked now.
-    names = [name for name, *_ in servers] + [name for name, _url, _why in skipped]
+    if not routing.servers:
+        raise SystemExit(NO_SERVER)
+    command = str(hook_bin())
 
-    # What each file holds now, so the preview says what changes and nothing is read twice.
+    # Each server's read token, checked with whoami. Nothing is minted before the yes.
+    plans, skipped = read_token_plan(routing)
+
+    # Each editor: the one stdio entry, and the HTTP entries an earlier connect --editor wrote, which it replaces.
     plan = []
+    stdio = {editors.DEFAULT_NAME: editors.Stdio(command)}
     try:
         for tool in tools:
-            present = editors.current(tool, HOME)
             owned = editors.ours(tool, HOME, record)
-            stale = [name for name in owned if name not in names]
-            editors.check(tool, HOME, names, stale)
-            plan.append((tool, present, owned, stale))
+            remove = [name for name in owned if name != editors.DEFAULT_NAME]
+            editors.check(tool, HOME, stdio, remove)
+            present = editors.current_entries(tool, HOME)
+            plan.append((tool, present, owned, remove))
     except editors.EditorError as error:
         raise SystemExit(str(error)) from None
 
-    if args.print:
-        auth_on = {name for name, *_rest, on in servers if on}
-        written = [tool for tool, _present, owned, _stale in plan if auth_on & set(owned)]
-        if written:
-            raise SystemExit(
-                f"connect --editor already wrote {', '.join(written)}, and --print would mint a new token that "
-                "revokes the one in that file. Run it without --print to replace the entry, or run "
-                "agent-memory uninstall first."
-            )
-        return print_editor_lines(tools, servers, config)
+    # An old HTTP entry gives way only once agent-memory mcp has a token for its server, so it never loses one.
+    replaced = {
+        editors.server_of(record[tool][name]).rstrip("/")
+        for tool, _present, owned, _remove in plan
+        for name in owned
+        if "url" in record[tool][name]
+    }
 
-    print("This will write MCP entries for agent-memory:")
-    for tool, present, owned, stale in plan:
+    def blocking(failures):
+        return [url for _name, url, _why in failures if url.rstrip("/") in replaced]
+
+    def say_skipped(failures, indent=""):
+        for name, url, why in failures:
+            print(f"{indent}{name} ({url}): skipped: {why}")
+        if failures:
+            print(
+                f"{indent}agent-memory mcp shows a skipped server as unavailable. Once it answers, run this again "
+                "if it needs a read token."
+            )
+
+    if not args.print and blocking(skipped):
+        say_skipped(skipped)
+        raise SystemExit(
+            "no editor file was written: the old entry for those servers would be removed before agent-memory mcp "
+            "could ask them. Fix the cause, or remove the server with agent-memory server remove, then run this again."
+        )
+
+    actions = {
+        "none": "auth is off, so it needs no token",
+        "keep": "keeps its read token",
+        "mint": f"a new read-only token, label {MCP_LABEL}",
+        "store": "your token for it can only read, so agent-memory mcp uses it as it is",
+    }
+
+    def say_plans():
+        print("It asks every server a repo reads. Read tokens for it, in read-tokens.json:")
+        for name, url, action, _token in plans:
+            print(f"  {name} ({url}): {actions[action]}")
+        say_skipped(skipped, "  ")
+
+    def move_config():
+        if moved:
+            # agent-memory mcp reads servers.toml only, so the old files' routes are written out first.
+            server_client.write_routing(routing)
+            print(server_client.old_files_note(moved))
+
+    if args.print:
+        move_config()
+        say_plans()
+        failed = save_read_token_plan(plans)
+        say_skipped(failed)
+        for tool in tools:
+            print(f"{tool}:")
+            for line in editors.shown(tool, editors.DEFAULT_NAME, editors.Stdio(command)).splitlines():
+                print(f"  {line}")
+        print(f"Read tokens for agent-memory mcp are in {server_client.config_dir() / 'read-tokens.json'}. No editor file was written.")
+        return 0
+
+    print(f"This will write one MCP entry, {editors.DEFAULT_NAME}, that runs `{command} mcp`:")
+    for tool, present, owned, remove in plan:
         print(f"  {tool}: {editors.display(tool, HOME)}")
-        for name, url, _token, auth_on in servers:
-            how = f"a new read token, label {editors.label(tool)}" if auth_on else "auth is off, so no header"
-            note = " (replaces an entry you added)" if name in present and name not in owned else ""
-            print(f"    {name} -> {editors.mcp_url(url)} ({how}){note}")
-        for name in stale:
-            print(f"    {name}: removed, its server is no longer configured")
+        if editors.DEFAULT_NAME in present and editors.DEFAULT_NAME not in owned:
+            print(f"    {editors.DEFAULT_NAME}: replaces an entry you added")
+        for name in remove:
+            print(f"    {name}: removed, agent-memory mcp asks its server")
+    say_plans()
     print("Other MCP servers in those files are left in place.")
-    if any(auth_on for *_, auth_on in servers):
-        print("Running this again replaces each editor's token; the old one stops working.")
     if not args.yes:
         if not sys.stdin.isatty():
             raise SystemExit("re-run in a terminal, or pass --yes (or --print to only print the lines)")
@@ -3919,80 +4050,34 @@ def connect_editors(args):
             print("editor configs left unchanged; no token was minted")
             return 0
 
-    failures = []
-    for tool, _present, _owned, stale in plan:
-        # A server whose mint failed keeps its old entry: the old token wasn't replaced.
-        add, ids, failed = mint_for(tool, servers, config)
-        failures += failed
-        # That includes an entry under an old name: it stays until its server's new entry is written.
-        missed = {editors.mcp_url(url) for name, url, _token, _auth in servers if name not in add}
-        missed |= {editors.mcp_url(url) for _name, url, _why in skipped}
-        stale = [name for name in stale if (record.get(tool, {}).get(name) or {}).get("url") not in missed]
-        if not add and not stale:
-            print(f"{tool}: nothing written")
-            continue
+    move_config()
+    failed = save_read_token_plan(plans)
+    if blocking(failed):
+        for name, url, why in failed:
+            print(f"{name} ({url}): {why}")
+        print("No editor file was written; the read tokens that worked are saved. Fix the cause, then run this again.")
+        return 1
+    say_skipped(failed)
+    for tool, _present, owned, remove in plan:
         try:
-            path = editors.apply(tool, HOME, add, stale)
+            path = editors.apply(tool, HOME, stdio, remove)
         except editors.EditorError as error:
             raise SystemExit(str(error)) from None
         entries = record.setdefault(tool, {})
-        for name in stale:
+        revoke = [
+            (editors.server_of(entries[name]), entries[name]["token_id"])
+            for name in owned
+            if entries.get(name, {}).get("token_id")
+        ]
+        for name in remove:
             entries.pop(name, None)
-        for name, (url, _token) in add.items():
-            entries[name] = {"url": editors.mcp_url(url), "token_id": ids.get(name)}
+        entries[editors.DEFAULT_NAME] = editors.Stdio(command).recorded()
         editors.write_record(record)
-        print(f"wrote {tool}: {path} ({', '.join(add) or 'removed ' + ', '.join(stale)})")
+        print(f"wrote {tool}: {path} ({editors.DEFAULT_NAME} runs {command} mcp)")
+        for server, token_id in revoke:
+            print(f"  the old {tool} entry's read token stays valid until revoked, on {server}: agent-memory-server token revoke {token_id}")
     print("Restart the editors to pick up the change. Pi keeps capture through its extension and has no MCP entry.")
-    if failures:
-        for line in failures:
-            print(line)
-        print("Those entries were left as they were. Fix the cause, then run this again.")
-        return 1
     return 0
-
-
-def mint_for(tool, servers, config):
-    """{name: (url, read token or None)}, {name: token id}, and a line for each server that failed.
-
-    Every server is tried, so one that fails doesn't keep the others from
-    being written. Never the caller's own token.
-    """
-    add, ids, failed = {}, {}, []
-    own = {config.get("token")} | set(server_client.read_tokens().values())
-    for name, url, token, auth_on in servers:
-        if not auth_on:
-            add[name] = (url, None)
-            continue
-        try:
-            minted = server_client.Client(url, token).mint_token(editors.label(tool))
-        except (server_client.ServerError, server_client.ServerUnreachable, server_client.ConfigError) as error:
-            message = server_client.explain(error) if not isinstance(error, server_client.ConfigError) else str(error)
-            failed.append(f"{url}: minting the {tool} token failed: {message}")
-            continue
-        if minted["token"] in own:
-            failed.append(f"{url}: the server answered with the CLI's own token, which never goes in an editor file")
-            continue
-        add[name] = (url, minted["token"])
-        ids[name] = minted.get("id")
-    return add, ids, failed
-
-
-def print_editor_lines(tools, servers, config):
-    """--print: mint the tokens and print the commands and file lines. No file is written."""
-    if any(auth_on for *_, auth_on in servers):
-        print("Each line holds a new read token, and the earlier token with that label stops working.")
-    failures = []
-    for tool in tools:
-        add, _ids, failed = mint_for(tool, servers, config)
-        failures += failed
-        print(f"{tool}:")
-        for name, (url, token) in add.items():
-            for line in editors.shown(tool, name, url, token).splitlines():
-                print(f"  {line}")
-    for line in failures:
-        print(line)
-    print("Nothing was written.")
-    return 1 if failures else 0
 
 
 def connect_cmd(args):
@@ -4451,10 +4536,12 @@ def build_parser():
         "--editor",
         default="",
         metavar="TOOLS",
-        help="register the server's MCP endpoint in these editors: claude-code,cursor,codex (Pi has none)",
+        help="register agent-memory mcp, the local read-only MCP server, in these editors: claude-code,cursor,codex (Pi has none)",
     )
     shown = connect_parser.add_mutually_exclusive_group()
-    shown.add_argument("--print", action="store_true", help="with --editor: print the lines and write nothing")
+    shown.add_argument(
+        "--print", action="store_true", help="with --editor: save the read tokens and print the entries; no editor file is written"
+    )
     shown.add_argument("--yes", action="store_true", help="with --editor: write without prompting")
     connect_parser.set_defaults(func=connect_cmd)
 

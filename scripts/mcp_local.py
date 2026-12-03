@@ -56,7 +56,7 @@ def read_tokens_path():
 
 
 def read_tokens():
-    """{url: read token} from read-tokens.json ({url: {"token", "token_id"}}). {} when missing or unreadable."""
+    """{url: read token} from read-tokens.json ({url: {"token", "token_id", "minted"}}). {} when missing or unreadable."""
     try:
         found = json.loads(read_tokens_path().read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -69,6 +69,28 @@ def read_tokens():
         if isinstance(url, str) and isinstance(token, str) and token:
             tokens[url.rstrip("/")] = token
     return tokens
+
+
+def read_token_entries():
+    """{url: {"token", "token_id", "minted"}} as read-tokens.json holds them. {} when missing or unreadable."""
+    try:
+        found = json.loads(read_tokens_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    return {url: entry for url, entry in found.items() if isinstance(url, str) and isinstance(entry, dict) and entry.get("token")}
+
+
+def save_read_tokens(entries):
+    """Write read-tokens.json, mode 0600. An empty one is removed."""
+    path = read_tokens_path()
+    if not entries:
+        if path.exists():
+            path.unlink()
+        return path
+    server_client._write_private(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+    return path
 
 
 def read_routing():
@@ -155,10 +177,20 @@ def read_set(project, routing):
 # --- Asking the servers. ------------------------------------------------------------------
 
 
+OLD_SERVER = (
+    "this server is older than this CLI and has no /v1/search or /v1/repos, so search and repos can't ask it; "
+    "list and get still can. Upgrade the server: `agent-memory setup` for one setup runs (with --name for a named one), "
+    "or ask whoever runs it"
+)
+
+
 def unavailable(name, url, error):
     found = {"server": name, "url": url, "error": server_client.explain(error) if isinstance(error, server_client.ServerError) else str(error)}
     if isinstance(error, server_client.ServerError) and error.status == 401:
         found["fix"] = f"{CONNECT_EDITOR}, which saves a read token for it"
+    elif isinstance(error, server_client.ServerError) and error.status == 404:
+        # get turns a 404 into "not found", so only search and repos land here: a server older than them.
+        found["fix"] = OLD_SERVER
     return found
 
 

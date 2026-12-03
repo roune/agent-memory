@@ -83,7 +83,7 @@ class StubServer:
                         if stub.embedder:
                             health["embedder"] = stub.embedder
                         return self._answer(200, health)
-                    if stub.token and self.headers.get("Authorization") != f"Bearer {stub.token}":
+                    if stub.token and self.headers.get("Authorization") not in stub.accepted():
                         return self._answer(401, {"error": "unknown or revoked token"})
                     return self._answer(*stub.route(self.command, parts.path, parse_qs(parts.query), body))
 
@@ -110,6 +110,11 @@ class StubServer:
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def accepted(self):
+        """The Authorization headers this stub answers: its own token, and each child it minted and didn't revoke."""
+        secrets = {self.token} | {secret for secret in self.children.values() if secret not in self.revoked}
+        return {f"Bearer {secret}" for secret in secrets if secret}
 
     def hit(self, document):
         return memory_migrate.expected_hit(document)
