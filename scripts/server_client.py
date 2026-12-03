@@ -388,6 +388,16 @@ def editable_routing():
     return routing, config is not None
 
 
+def add_default_server(url):
+    """For a CLI with no config at all: servers.toml with the server default at url and a * route. Returns its path."""
+    return write_routing(Routing({DEFAULT_SERVER: clean_url(url)}, [Route("*", DEFAULT_SERVER)], str(routes_path())))
+
+
+def has_config():
+    """True when the CLI has a config to keep: servers.toml, or the old server file."""
+    return routes_path().exists() or (config_dir() / "server").exists()
+
+
 def old_files_note(moved):
     """The one line a command prints when its write moved the old config into servers.toml, else ""."""
     if not moved:

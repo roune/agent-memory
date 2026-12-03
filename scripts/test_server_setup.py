@@ -228,20 +228,20 @@ class FirstRunTest(SetupCase):
         )
         self.assertEqual(self.probed, ["http://127.0.0.1:8765"])
 
-    def test_it_writes_the_server_config_when_it_is_missing(self):
+    def test_it_writes_the_cli_config_when_it_has_none(self):
         out = self.succeed()
-        written = (self.config / "server").read_text()
-        self.assertIn("url = http://127.0.0.1:8765\n", written)
-        self.assertIn("mode = shared\n", written)
-        self.assertNotIn("token", written)
-        self.assertEqual(mode(self.config / "server"), 0o600)
-        self.assertIn(f"Wrote {self.config / 'server'}", out)
+        routing = server_setup.server_client.read_routing()
+        self.assertEqual(routing.servers, {"default": "http://127.0.0.1:8765"})
+        self.assertEqual([(route.repo, route.home) for route in routing.routes], [("*", "default")])
+        self.assertEqual(mode(self.config / "servers.toml"), 0o600)
+        self.assertFalse((self.config / "server").exists(), "the old server file isn't written any more")
+        self.assertIn(f"Wrote {self.config / 'servers.toml'}", out)
 
-    def test_the_server_config_takes_the_legacy_mode(self):
+    def test_a_legacy_mode_no_longer_matters(self):
         self.config.mkdir(parents=True)
         (self.config / "database").write_text("mode = per-repo\n")
         self.succeed()
-        self.assertIn("mode = per-repo\n", (self.config / "server").read_text())
+        self.assertEqual(server_setup.server_client.target("github.com/any/repo"), ("http://127.0.0.1:8765", None))
 
     def test_an_existing_server_config_for_another_url_is_left_alone_and_printed(self):
         self.config.mkdir(parents=True)
@@ -472,7 +472,7 @@ class RefusalTest(SetupCase):
         self.first_run()
         (self.folder / ".env").write_text((self.folder / ".env").read_text() + "AGENT_MEMORY_EMBEDDER=fastembed\n")
         (self.folder / "data" / "server" / "memories.sqlite").write_bytes(b"rows")
-        (self.config / "server").unlink()
+        (self.config / "servers.toml").unlink()
         self.before = snapshot(self.base)
 
     def assertUnchanged(self, kinds):
@@ -886,25 +886,96 @@ class NamedServerTest(SetupCase):
         self.assertIn("agent-memory setup --name globex again", out)
         self.assertIn("docker compose -p agent-memory-server-globex", out)
 
-    def test_it_leaves_the_cli_config_alone_and_says_how_a_repo_reaches_it(self):
-        server_setup.server_client.write_config("http://127.0.0.1:8765")
-        before = (self.config / "server").read_text()
-        out = self.succeed(name="globex", port=8766)
-        self.assertEqual((self.config / "server").read_text(), before)
-        self.assertIn("agent-memory connect --url http://127.0.0.1:8765 --mode per-repo", out)
-        self.assertIn("agent-memory connect --url http://127.0.0.1:8766 --repo", out)
-        self.assertNotIn("--token-stdin", out)
+    def routing(self):
+        return server_setup.server_client.read_routing()
 
-    def test_a_token_in_the_cli_config_is_asked_for_again(self):
+    def test_it_joins_the_cli_config_by_name_and_leaves_the_routes_alone(self):
+        server_setup.server_client.write_config("http://127.0.0.1:8765")
+        out = self.succeed(name="globex", port=8766)
+        routing = self.routing()
+        self.assertEqual(routing.servers, {"default": "http://127.0.0.1:8765", "globex": "http://127.0.0.1:8766"})
+        self.assertEqual([(route.repo, route.home) for route in routing.routes], [("*", "default")])
+        self.assertIn("moved the CLI's config into", out)
+        self.assertIn(f"Added the server globex (http://127.0.0.1:8766) to {self.config / 'servers.toml'}.", out)
+        self.assertIn("No route uses it yet. To send repos to it: agent-memory route set '<repo pattern>' globex", out)
+
+    def test_the_old_files_token_moves_into_tokens_and_isnt_printed(self):
         server_setup.server_client.write_config("https://memory.acme.internal", "am_secret")
         out = self.succeed(name="globex", port=8766)
-        self.assertIn("agent-memory connect --url https://memory.acme.internal --mode per-repo --token-stdin", out)
+        self.assertEqual(server_setup.server_client.read_tokens(), {"https://memory.acme.internal": "am_secret"})
         self.assertNotIn("am_secret", out)
 
-    def test_with_no_cli_config_it_writes_none_and_names_the_command(self):
+    def test_with_no_cli_config_it_adds_only_this_server(self):
         out = self.succeed(name="globex", port=8766)
-        self.assertFalse((self.config / "server").exists())
-        self.assertIn("agent-memory connect --url http://127.0.0.1:8766", out)
+        routing = self.routing()
+        self.assertEqual((routing.servers, routing.routes), ({"globex": "http://127.0.0.1:8766"}, []))
+        self.assertIn("No route uses it yet", out)
+
+    def test_a_moved_port_repoints_the_server_that_named_it(self):
+        self.succeed(name="globex", port=8766)
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("The server globex moved from http://127.0.0.1:8766 to http://127.0.0.1:8770.", out)
+        self.assertIn("The CLI's server globex now points at http://127.0.0.1:8770.", out)
+        self.assertEqual(self.routing().servers, {"globex": "http://127.0.0.1:8770"})
+
+    def test_a_moved_port_repoints_an_old_per_repo_line(self):
+        self.succeed(name="globex", port=8766)
+        (self.config / "servers.toml").unlink()
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://localhost:8766")
+        out = self.succeed(name="globex", port=8770)
+        self.assertIn("The CLI's server localhost now points at http://127.0.0.1:8770.", out)
+        self.assertEqual(server_setup.server_client.target("github.com/globex/app"), ("http://127.0.0.1:8770", None))
+        self.assertNotIn("globex", self.routing().servers, "the URL is known by another name, so no second one is added")
+
+    def test_a_server_the_cli_already_knows_is_named_once(self):
+        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
+        server_setup.server_client.map_repo("github.com/globex/app", "http://127.0.0.1:8766")
+        out = self.succeed(name="globex", port=8766)
+        self.assertIn("The CLI already has this server, as 127-0-0-1.", out)
+        self.assertNotIn("No route uses it", out)
+        self.assertFalse((self.config / "servers.toml").exists(), "nothing changed, so nothing is written")
+
+    def test_the_default_server_the_cli_already_has_under_another_name_is_named(self):
+        # deploy.md's team server and local one: default is the team server, personal is this one.
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "servers.toml").write_text(
+            "[servers.default]\nurl = 'https://memory.acme.internal'\n[servers.personal]\nurl = 'http://127.0.0.1:8765'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'default'\n[[routes]]\nrepo = 'github.com/me/*'\nhome = 'personal'\n"
+        )
+        before = (self.config / "servers.toml").read_bytes()
+        out = self.succeed()
+        self.assertIn("The CLI already has this server, as personal.", out)
+        self.assertNotIn("agent-memory connect --url", out)
+        self.assertNotIn("doesn't offer", out)
+        self.assertEqual((self.config / "servers.toml").read_bytes(), before)
+
+    def test_routes_that_dont_use_this_server_get_both_ways_to_add_it(self):
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "servers.toml").write_text(
+            "[servers.default]\nurl = 'https://memory.acme.internal'\n[[routes]]\nrepo = '*'\nhome = 'default'\n"
+        )
+        before = (self.config / "servers.toml").read_bytes()
+        out = self.succeed()
+        self.assertIn("agent-memory server add local --url http://127.0.0.1:8765, then agent-memory route set '<repo pattern>' local", out)
+        self.assertIn("To send every repo here instead: agent-memory connect --url http://127.0.0.1:8765", out)
+        self.assertEqual((self.config / "servers.toml").read_bytes(), before)
+
+    def test_a_named_server_first_then_the_default_one_routes_everything_to_the_default(self):
+        self.succeed(name="globex", port=8766)
+        out = self.succeed()
+        self.assertIn("Added the server default (http://127.0.0.1:8765)", out)
+        self.assertEqual(server_setup.server_client.target("github.com/any/repo"), ("http://127.0.0.1:8765", None))
+        self.assertEqual(self.routing().servers, {"default": "http://127.0.0.1:8765", "globex": "http://127.0.0.1:8766"})
+
+    def test_a_name_the_cli_gives_another_url_is_left_alone(self):
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "servers.toml").write_text("[servers.globex]\nurl = 'https://memory.globex.example'\n")
+        before = (self.config / "servers.toml").read_bytes()
+        out = self.succeed(name="globex", port=8766)
+        self.assertIn("The CLI already has a server named globex, at https://memory.globex.example", out)
+        self.assertIn("agent-memory server add globex --url http://127.0.0.1:8766", out)
+        self.assertEqual((self.config / "servers.toml").read_bytes(), before)
 
     def test_a_rerun_needs_only_the_name(self):
         self.succeed(name="globex", port=8766)
@@ -989,29 +1060,6 @@ class NamedServerTest(SetupCase):
         message = self.refuse()
         self.assertIn("agent-memory-server-globex compose project runs from", message)
         self.assertIn("docker compose -p agent-memory-server-globex down", message)
-
-    def test_a_moved_port_says_so_and_how_to_repoint_the_cli(self):
-        self.succeed(name="globex", port=8766)
-        server_setup.server_client.write_config("http://127.0.0.1:8766")
-        out = self.succeed(name="globex", port=8770)
-        self.assertIn("The server globex moved from http://127.0.0.1:8766 to http://127.0.0.1:8770.", out)
-        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
-        self.assertNotIn("--mode per-repo", out)
-
-    def test_a_moved_port_names_each_repo_mapped_to_the_old_url(self):
-        self.succeed(name="globex", port=8766)
-        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
-        server_setup.server_client.map_repo("github.com/globex/app", "http://localhost:8766")
-        out = self.succeed(name="globex", port=8770)
-        self.assertIn("  agent-memory connect --url http://127.0.0.1:8770 --repo github.com/globex/app\n", out)
-        self.assertNotIn("  agent-memory connect --url http://127.0.0.1:8770\n", out)
-
-    def test_a_per_repo_config_that_already_uses_it_says_so(self):
-        server_setup.server_client.write_config("http://127.0.0.1:8765", None, "per-repo")
-        server_setup.server_client.map_repo("github.com/globex/app", "http://127.0.0.1:8766")
-        out = self.succeed(name="globex", port=8766)
-        self.assertIn("Per-repo mode already sends some repos to http://127.0.0.1:8766", out)
-        self.assertNotIn("--mode per-repo", out)
 
     def test_a_deleted_folder_frees_its_name_and_port(self):
         self.succeed(name="typo", port=8766)

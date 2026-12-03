@@ -141,7 +141,7 @@ Then it writes, pulls and starts:
 - **`.env`** (mode 0600) gets `AGENT_MEMORY_UID` and `AGENT_MEMORY_GID`, which make the server write `data/server` as you. Other lines stay.
 - **`data/server` and `data/qdrant`** are created before Docker starts, because on Linux Docker would create them owned by root.
 - **It runs** `docker compose pull` and `up -d --no-build` as the project `agent-memory-server`, so its containers stay apart from a clone's. Then it waits up to 120 seconds for `/v1/health`.
-- **`~/.config/agent-memory/server`** is written with `url = http://127.0.0.1:8765` if it is missing. A file that names another server is left alone, and `setup` prints the `connect --url` command.
+- **`~/.config/agent-memory/servers.toml`** is written when the CLI has no config: the server `default` at `http://127.0.0.1:8765`, and a `*` route to it. A config that already has this server, under any name, is left alone. A `servers.toml` that routes nothing gets this server and a `*` route. Any other config is left alone, and `setup` prints the `server add` and `route set` commands that add this server beside the others, and the `connect --url` command that would send every repo here instead.
 - **It offers the editors.** In a terminal, it asks once whether to run `agent-memory connect --editor` for the editors it found, and `--no-input` skips the question. `connect` shows its diff and asks again.
 
 `data/server/memories.sqlite` in that folder is the store. Back it up. `setup` never runs `docker compose down -v` and never deletes `data/`. It is safe to run again, and running it again is the upgrade step.
@@ -157,11 +157,11 @@ agent-memory setup --list
 
 - **Name and port.** A name is lower-case letters, digits and `-`, at most 32 characters; `default` is the server without `--name`. `--port` is required the first time, and can't be 8765 or another server's port. `--port` without `--name` is refused: the default server keeps 8765.
 - **Where it lives.** The folder is `${XDG_DATA_HOME:-~/.local/share}/agent-memory/server-<name>/`, or the one `--dir` names. The compose project is `agent-memory-server-<name>`. `~/.config/agent-memory/setup` records its folder and port, so a rerun needs only `--name`: `agent-memory setup --name globex`.
-- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. When the CLI's config still names the old URL, setup prints the `connect` commands that point it at the new one.
+- **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. Every server of the CLI that named the old URL is pointed at the new one.
 - **One folder per server.** Setup refuses a folder another server uses, the default server's included, because two stacks on one `data/` would share Qdrant's storage.
 - **A server you no longer want:** stop it with its `down` command, then delete its folder. Its name and port are free again, and `setup --list` marks it `folder missing`.
 - **The port reaches compose two ways.** It is written as `AGENT_MEMORY_PORT` in the folder's `.env`, so a `docker compose` command you run by hand there publishes the same port. Setup also passes it to every `docker compose` call, so an `AGENT_MEMORY_PORT` exported in your shell can't move a server. The default server always gets 8765.
-- **The CLI's config is left alone.** Setup prints the `connect` commands that send a repo's memories to the named server, in per-repo mode, as in [Point the CLI at both](#a-second-stack-by-hand). It doesn't offer to add MCP to your editors for it.
+- **It joins the CLI's servers by its name.** Setup adds it to `~/.config/agent-memory/servers.toml`, and leaves the routes to you: `agent-memory route set 'github.com/globex/*' globex`. A name the CLI already gives another URL is left alone, and setup prints the `server add` command. When a port moves, every server of the CLI that named the old URL is pointed at the new one.
 - **`setup --list`** prints each server: its name, URL, whether its project runs, and its folder.
 - **`--print-dir --name <name>`** prints a named server's folder.
 - **Upgrades:** after you upgrade the CLI, run `agent-memory setup` and `agent-memory setup --name <name>` once for each server.
@@ -207,7 +207,7 @@ agent-memory install
 - **Pull before `up`.** `compose.yaml` keeps `build: .` for clones, and with `build:` set, a plain `up` tries to build a missing image instead of pulling it. There is nothing to build here.
 - **Create `data/server` first, and write `.env`.** On Linux, Docker creates a missing bind folder owned by root, and the server runs as the ids in `.env` (1000:1000 without them), so it couldn't write `memories.sqlite`. `scripts/setup` does both in a clone.
 - **`data/` next to `compose.yaml` is the store.** Back up `data/server/memories.sqlite`.
-- **`connect` writes `~/.config/agent-memory/server`.** `scripts/setup` writes it in a clone.
+- **`connect` writes `~/.config/agent-memory/servers.toml`.** `scripts/setup` writes it in a clone, when the CLI has no config.
 - **Don't run it beside `setup`'s server on the same port.** Both publish port 8765 unless you set `AGENT_MEMORY_PORT` (see [A second stack by hand](#a-second-stack-by-hand)). The folder is called `my-agent-memory`, not `agent-memory-server`, because compose names its project after the folder, and `agent-memory-server` is the project name `setup` uses. `setup` refuses to start when it sees that project running from another folder, and says which one. Pass `--dir` with this folder to let `setup` manage it.
 
 To upgrade by hand, download `compose.yaml` from the new tag, then run `docker compose pull` and `docker compose up -d`. Then upgrade the CLI as the table below says.
@@ -231,15 +231,16 @@ curl -s http://127.0.0.1:8766/v1/health
 - **The allowed hosts follow the port.** Here they are `127.0.0.1:8766` and `localhost:8766`, plus `127.0.0.1:8765`, which the image's health check sends from inside the container. If you set `AGENT_MEMORY_ALLOWED_HOSTS` yourself, keep `127.0.0.1:8765` in it.
 - **`-p` names the compose project.** Without it, compose names the project after the folder, and two stacks in folders with the same name would replace each other's containers. Don't use `agent-memory-server` or `agent-memory-server-<name>`, which are `setup`'s projects.
 - **The clone's `scripts/setup` manages one stack, on 8765.** Don't set `AGENT_MEMORY_PORT` in the clone's `.env`. `agent-memory setup` passes the port itself, so a line in its folders is overridden.
-- **Point the CLI at both with per-repo mode.** Repos you list go to the second server, and every other repo to the first:
+- **Point the CLI at both with a route.** Repos that match go to the second server, and every other repo to the first:
 
   ```
-  agent-memory connect --url http://127.0.0.1:8765 --mode per-repo
-  agent-memory connect --url http://127.0.0.1:8766 --repo github.com/globex/app
+  agent-memory server add globex --url http://127.0.0.1:8766
+  agent-memory route set 'github.com/globex/*' globex
   agent-memory connect --editor claude-code,cursor,codex
   ```
 
-  `connect --editor` registers each server in the editors, as `agent-memory` and `agent-memory-127-0-0-1`.
+  `connect --editor` registers each server in the editors, named after it: `agent-memory` for the `*` route's server, and `agent-memory-globex`. See [Connecting the CLI](server.md#connecting-the-cli).
+- **A team server and a local one, side by side:** `agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt` makes the team server `default`, with the `*` route. Then `agent-memory server add personal --url http://127.0.0.1:8765` and `agent-memory route set 'github.com/<you>/*' personal` keep your own repos on your laptop.
 - **Each stack is upgraded on its own:** a new `compose.yaml` in its folder, then `docker compose -p <project> pull` and `up -d`.
 
 ## Upgrades
@@ -416,6 +417,6 @@ Only the repository owner does these steps. Pushing a tag is the release.
    gh pr create --repo roune/homebrew-tap --fill
    ```
 
-A tag-only workflow can't run in a PR. So on every PR, `test.yml`'s `release-image` job runs the same build for both platforms. It pushes to a registry on the runner instead of GHCR, then pulls each platform and runs `scripts/image-health` on it. It also runs the no-clone `compose.yaml` steps and `compose.team.yaml` against that image. Last, it installs the built wheel and runs `agent-memory setup` twice against that image, with a temporary `HOME`: it checks `/v1/health`, the CLI's server file, and that a memory written before the second run is still there after it. The steps a PR can't cover are the push to GHCR, the native arm64 runner, and the package's visibility.
+A tag-only workflow can't run in a PR. So on every PR, `test.yml`'s `release-image` job runs the same build for both platforms. It pushes to a registry on the runner instead of GHCR, then pulls each platform and runs `scripts/image-health` on it. It also runs the no-clone `compose.yaml` steps and `compose.team.yaml` against that image. Last, it installs the built wheel and runs `agent-memory setup` twice against that image, with a temporary `HOME`: it checks `/v1/health`, the CLI's `servers.toml`, and that a memory written before the second run is still there after it. The steps a PR can't cover are the push to GHCR, the native arm64 runner, and the package's visibility.
 
 The same goes for Homebrew: `test.yml`'s `homebrew` job, on macOS, renders the formula with a `file://` URL to an sdist built from the PR, installs it from source in a local tap, runs `brew test` and `brew audit --strict --new`, and checks that `agent-memory install` points the hooks at `$(brew --prefix)/bin/agent-memory`. The URL is `file://`, so that audit runs without `--online`. The tap's own tests, `brew test-bot`, build the formula from PyPI's URL on the PR the release opens.

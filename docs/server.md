@@ -35,7 +35,7 @@ The server and the laptop never open the same SQLite file. Data moves between th
 curl -s http://127.0.0.1:8765/v1/health
 ```
 
-`scripts/setup` creates `data/server` and `data/qdrant`, writes your uid and gid to `.env`, runs `docker compose up -d --build`, and waits for `/v1/health`. If `~/.config/agent-memory/server` is missing, it writes `url = http://127.0.0.1:8765` there (mode 0600), with the mode of the legacy `database` file, or `shared`. An existing file is left alone.
+`scripts/setup` creates `data/server` and `data/qdrant`, writes your uid and gid to `.env`, runs `docker compose up -d --build`, and waits for `/v1/health`. When the CLI has no config, it writes `~/.config/agent-memory/servers.toml` (mode 0600): the server `default` at `http://127.0.0.1:8765`, and a `*` route to it. An existing `servers.toml`, or an old `server` file, is left alone.
 
 The server keeps its own `data/server/memories.sqlite`, separate from the laptop's old file. Qdrant has no published port: only the server reaches it, as `http://qdrant:6333`. `docker compose stop server` stops the server.
 
@@ -93,7 +93,7 @@ agent-memory route show            # the route this folder's repo takes: its hom
 - It then reads every id back and compares it with what it sent. It checks every rejection with `/v1/commits/status`, prints the server's own count, and exits 1 if anything is missing or different.
 - A rerun is safe. The server keeps a row only when its `updated_at` is newer, so a second run writes nothing. A row the server holds at a later `updated_at`, such as one superseded there since the last run, is listed as "newer on the server" and kept. It doesn't count as a difference.
 - `--dry-run` prints the counts for each server (memories, rejected commits, repos, people) and sends nothing.
-- It reads both local layouts: `data/memories.sqlite` (shared mode) and every file under `~/.local/share/agent-memory/databases/` (per-repo mode). The legacy `database` file's mode names the one in use, and a file in the other layout, left from a mode change, is read too and named in the output, so nothing on the laptop is left behind. An id found in two files is refused. The `server` file's mode decides only where each row goes.
+- It reads both local layouts: `data/memories.sqlite` (shared mode) and every file under `~/.local/share/agent-memory/databases/` (per-repo mode). The legacy `database` file's mode names the one in use, and a file in the other layout, left from a mode change, is read too and named in the output, so nothing on the laptop is left behind. An id found in two files is refused. The routes decide only where each row goes: each to its repo's home server. When no route matches a repo and there is no `*` route, `migrate` lists those repos and exits 1 before sending anything; `--dry-run` lists them too.
 - The client never follows a redirect. urllib would send the token to whatever host the redirect names, so a 3xx is reported as an error.
 
 Since the cutover, Approve sends to the server. Run `migrate` once more after upgrading, so anything approved into the laptop file before the upgrade is copied too. Then `scripts/embed --prune` drops the legacy `memories` collection.
@@ -126,7 +126,7 @@ flowchart TD
 ```
 
 - `agent-memory sync` sends the queue in order. It runs at the start of `review`, `land` and `list`, and detached after the hooks. A lock file (`outbox/.lock`) makes sure one runs at a time: a second one waits, then finds the queue already sent.
-- A server that is down costs one timeout, not one per item. Items for another server in per-repo mode keep going.
+- A server that is down costs one timeout, not one per item. Items for another server keep going.
 - A revoked or rotated token is fixed with `agent-memory connect`. Nothing approved is set aside meanwhile.
 - `agent-memory sync` also lists each item in `outbox/failed/`: its error and its queued text, and for a 409 the stored text next to it.
 - `agent-memory sync --retry-failed` moves `outbox/failed/` back into the queue, in its old place, and sends it. That fixes a 400 or an identity 403 after a fix, but not a 409: a kept memory is never edited, so a resend gets 409 again.
@@ -137,7 +137,7 @@ flowchart TD
 - `sync` exits 1 while anything waits or failed.
 - While something waits for a server, Approve queues behind it, so the order is kept.
 
-The review page shows a banner: connected (as whom), offline, or not configured; how many items wait, and the oldest one's age; and each failed item with its error, and the stored text for a 409. With auth on it fills org and team from `/v1/whoami`, offers only the values the token allows, and shows `person` read-only. In per-repo mode each bundle shows the identity of the server its repo goes to. `connect` doesn't save a token for a server with auth off. The page answers only `Host: 127.0.0.1:<port>`, and takes a POST only when its `Origin` (or else `Referer`) is the page itself, so another web page can't approve or reject.
+The review page shows a banner: connected (as whom), offline, or not configured; how many items wait, and the oldest one's age; and each failed item with its error, and the stored text for a 409. With auth on it fills org and team from `/v1/whoami`, offers only the values the token allows, and shows `person` read-only. Each bundle shows the identity of its repo's home server, and the banner has one line for each other server the page's bundles go to: connected as whom, or offline. A Reject for a repo that no route matches, with no `*` route, is refused with the `route set` command that fixes it. `connect` doesn't save a token for a server with auth off. The page answers only `Host: 127.0.0.1:<port>`, and takes a POST only when its `Origin` (or else `Referer`) is the page itself, so another web page can't approve or reject.
 
 `land` and the hooks skip a commit that the server reports kept or rejected (`/v1/commits/status`, one call per batch), or that an outbox item already covers. If the server can't be reached they offer it anyway: a duplicate costs one Reject, while a missed memory is lost. The git hook's call has a 1-second timeout and it makes no other network call (no `gh` either), so it returns within about two seconds.
 
@@ -216,7 +216,7 @@ It uses the servers that `connect --url` already wrote. Each editor gets an entr
 - **Consent.** It prints what each file gets and asks first, like `install`. No token is minted before the yes. `--print` mints the tokens and prints the command for Claude Code and the lines for Cursor and Codex, and writes no file; the earlier tokens with those labels stop working. So `--print` refuses an editor whose entry `connect --editor` already wrote with a token: run it without `--print`, or `uninstall` first. The printed `claude mcp add` command puts the token in your shell history.
 - **A server that fails.** Each server is tried. One that can't mint a token keeps its old entry, and its old token isn't replaced; the others are written, and the command exits 1 naming the failure.
 - **Other entries stay.** Every other MCP server and setting in those files is kept, and so are comments around the `agent-memory` tables in `config.toml`. A file that isn't valid JSON or TOML, or a Codex entry for `agent-memory` that isn't its own `[mcp_servers.agent-memory]` table, is refused before anything is minted. A symlinked file stays a symlink. A file that holds a token loses its group and other read bits.
-- **Per-repo mode.** One entry for each distinct server URL in `server` and `servers`: `agent-memory` for the `server` file's URL, `agent-memory-<host>` for each other one (with the port, or a number, when two share a host). A server that is no longer configured loses the entry this command added for it.
+- **Several servers.** One entry for each of the CLI's servers (`agent-memory server list`), named after it: `agent-memory` for the CLI's default server (the `*` route's home), `agent-memory-<name>` for each other one. With only the old files, the names come from their hosts, as before. A server that is no longer configured loses the entry this command added for it. A server that doesn't answer, or whose token can only read (another owner's), is skipped with a line, and keeps the entry it has. An entry whose server changed name stays until the new entry is written, so a failed mint loses nothing.
 - **Uninstall.** What it added is recorded in `~/.config/agent-memory/editors`. `agent-memory uninstall` removes those entries, and only while they still point where they were written: an entry you added or re-pointed by hand stays. The read tokens stay valid until revoked, so it prints one `agent-memory-server token revoke <id>` for each, with the server that minted it.
 - Restart the editor after a change. This repo's `.mcp.json` keeps its `agent-memory-dev` entry, so it never hides the user entry named `agent-memory`.
 

@@ -75,7 +75,7 @@ More ways, and the details, are in [deploy.md](docs/deploy.md#other-ways-to-inst
 
 Keep one install. With two on `PATH`, plain `agent-memory` runs whichever comes first.
 
-`setup` writes the release's `compose.yaml` into `~/.local/share/agent-memory/server/` (`--dir` picks another folder), pulls the published image `ghcr.io/roune/agent-memory-server` and Qdrant, starts them, waits for `/v1/health`, and writes `~/.config/agent-memory/server` with `url = http://127.0.0.1:8765` if that file is missing. Auth is off locally, and only loopback can reach the server. After you upgrade the CLI, run `agent-memory setup` again: it keeps your data and moves the server to the new version.
+`setup` writes the release's `compose.yaml` into `~/.local/share/agent-memory/server/` (`--dir` picks another folder), pulls the published image `ghcr.io/roune/agent-memory-server` and Qdrant, starts them, waits for `/v1/health`, and, when the CLI has no config, writes `~/.config/agent-memory/servers.toml` with the server `default` at `http://127.0.0.1:8765` and a `*` route to it. Auth is off locally, and only loopback can reach the server. After you upgrade the CLI, run `agent-memory setup` again: it keeps your data and moves the server to the new version.
 
 To work on agent-memory itself, use a clone. The CLI then runs the clone's code, and the server is built from it:
 
@@ -84,7 +84,7 @@ To work on agent-memory itself, use a clone. The CLI then runs the clone's code,
 ./scripts/setup
 ```
 
-`install` runs `uv tool install --editable .`. `setup` builds the server image from the clone, starts it and Qdrant with `docker compose`, waits for `/v1/health`, and writes the same server file. The clone's server and `agent-memory setup`'s can't both run, because they share port 8765. [docs/deploy.md](docs/deploy.md) has the details, the manual steps without `setup`, a team server with auth on (`compose.team.yaml`), upgrades, and how a release is made.
+`install` runs `uv tool install --editable .`. `setup` builds the server image from the clone, starts it and Qdrant with `docker compose`, waits for `/v1/health`, and writes the same `servers.toml` when the CLI has no config. The clone's server and `agent-memory setup`'s can't both run, because they share port 8765. [docs/deploy.md](docs/deploy.md) has the details, the manual steps without `setup`, a team server with auth on (`compose.team.yaml`), upgrades, and how a release is made.
 
 The distribution is named `roune-agent-memory`; the command is `agent-memory`. On Windows, run everything inside WSL 2: see [Windows (WSL 2)](docs/deploy.md#windows-wsl-2).
 
@@ -162,7 +162,7 @@ agent-memory list --repo github.com/owner/name
 
 `sync` stops at the first item the server doesn't take, so a server that is down costs one timeout and the order is kept. A 401 or 403 keeps the whole queue until you connect again. A 409 or another 4xx moves that item to `outbox/failed/`, where `sync` and the review page list it with its error. A 409 means different text is already kept under that id, so a retry gets 409 again: `sync` shows both texts, and `--resolve <item> supersede` sends yours as a new memory that supersedes the stored one, or `drop` keeps the stored one. See [docs/server.md](docs/server.md#the-outbox). `flush` is retired: it prints "use `agent-memory sync`".
 
-`list` asks the server. To use another server, a token, or several servers with `agent-memory server` and `agent-memory route` (each repo writes to its home server and may read others), see [Connecting the CLI](docs/server.md#connecting-the-cli). `~/.config/agent-memory/database` and `databases` are no longer read, except by `agent-memory migrate`, which copies an old `data/memories.sqlite` into the server.
+`list` asks one server: `--server <name>`, or else the home server of `--repo`, or of the repo you're in. To use another server, a token, or several servers with `agent-memory server` and `agent-memory route` (each repo writes to its home server and may read others), see [Connecting the CLI](docs/server.md#connecting-the-cli). `~/.config/agent-memory/database` and `databases` are no longer read, except by `agent-memory migrate`, which copies an old `data/memories.sqlite` into the server.
 
 File commits that are already on the local default branch. The window defaults to the last 24 hours. `--since` takes an ISO-8601 time or a number of hours ago. The branch name comes from `origin/HEAD` when that local branch exists, otherwise `main` or `master`, and unpushed local commits are included:
 

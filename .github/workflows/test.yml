@@ -497,7 +497,10 @@ jobs:
           # The image was built from this commit, so its version is the CLI's, and setup has no warning to print.
           if grep -q "this CLI is" first.log; then exit 1; fi
           curl -sf http://127.0.0.1:8765/v1/health | python3 -c "import json, sys; h = json.load(sys.stdin); assert h['status'] == 'ok' and h['version'] == '$VERSION', h"
-          grep -qx "url = http://127.0.0.1:8765" "$HOME/.config/agent-memory/server"
+          # The CLI's config: servers.toml, with the server default and a * route to it.
+          "$cli" route show github.com/example/ci | grep -q "home: default (http://127.0.0.1:8765)"
+          test "$(stat -c %a "$HOME/.config/agent-memory/servers.toml")" = 600
+          test ! -e "$HOME/.config/agent-memory/server"
           test -f "$folder/data/server/memories.sqlite"
 
           # One memory through the API, so the second setup has data to keep.
@@ -520,8 +523,9 @@ jobs:
           if grep -q "this CLI is" named.log; then exit 1; fi
           curl -sf http://127.0.0.1:8766/v1/health | python3 -c "import json, sys; h = json.load(sys.stdin); assert h['status'] == 'ok' and h['version'] == '$VERSION', h"
           grep -qx "AGENT_MEMORY_PORT=8766" "$named/.env"
-          # The CLI still points at the default server, and the default server still answers.
-          grep -qx "url = http://127.0.0.1:8765" "$HOME/.config/agent-memory/server"
+          # The second server joins the CLI's servers by name; the * route still goes to the default one.
+          "$cli" server list --json | python3 -c "import json, sys; rows = {row['name']: row for row in json.load(sys.stdin)}; assert rows['default']['answers'] and rows['second']['answers'], rows; assert rows['second']['url'] == 'http://127.0.0.1:8766', rows"
+          "$cli" route show github.com/example/ci | grep -q "home: default (http://127.0.0.1:8765)"
           curl -sf "http://127.0.0.1:8765/v1/memories/$id" | grep -q "kept across setup"
           # Its own store: the memory written to the default server isn't there.
           test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8766/v1/memories/$id")" = 404
