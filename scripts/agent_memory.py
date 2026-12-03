@@ -1990,7 +1990,7 @@ def landed(bundle, branches=None):
 
 def offered(include_all):
     """The bundles the review page shows. git runs only for a bundle the default queue may hide:
-    one that isn't pinned (land, the git hooks and note pin theirs) shows when it has landed."""
+    one that isn't pinned (land, the git hooks, note and keep pin theirs) shows when it has landed."""
     items = []
     branches = {}
     for bundle in bundles():

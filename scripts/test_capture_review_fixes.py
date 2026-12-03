@@ -328,7 +328,12 @@ class ReviewQueueGitCallsTest(Base):
             else os.environ.__setitem__("AGENT_MEMORY_DIR", saved)
         )
         os.environ["AGENT_MEMORY_DIR"] = str(self.store)
-        # main gets its commits in 2001; a commit made in 2005 is only on feature.
+        # init is dated 1999 and main's other commits 2001; a commit made in 2005 is only on feature.
+        env = dict(os.environ, GIT_AUTHOR_DATE="1999-01-01T00:00:00+00:00", GIT_COMMITTER_DATE="1999-01-01T00:00:00+00:00")
+        subprocess.run(
+            ["git", "commit", "-q", "--amend", "--allow-empty", "--no-edit", "--reset-author"],
+            cwd=self.repo, env=env, check=True, capture_output=True,
+        )
         for index in range(self.BUNDLES):
             self.commit(f"landed {index}", "2001-01-01T00:00:00+00:00")
         self.git("checkout", "-q", "-b", "feature")
