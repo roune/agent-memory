@@ -162,7 +162,7 @@ agent-memory list --repo github.com/owner/name
 
 `sync` stops at the first item the server doesn't take, so a server that is down costs one timeout and the order is kept. A 401 or 403 keeps the whole queue until you connect again. A 409 or another 4xx moves that item to `outbox/failed/`, where `sync` and the review page list it with its error. A 409 means different text is already kept under that id, so a retry gets 409 again: `sync` shows both texts, and `--resolve <item> supersede` sends yours as a new memory that supersedes the stored one, or `drop` keeps the stored one. See [docs/server.md](docs/server.md#the-outbox). `flush` is retired: it prints "use `agent-memory sync`".
 
-`list` asks the server. To use another server, or a token, see [Connecting the CLI](docs/server.md#connecting-the-cli). `~/.config/agent-memory/database` and `databases` are no longer read, except by `agent-memory migrate`, which copies an old `data/memories.sqlite` into the server.
+`list` asks the server. To use another server, a token, or several servers with `agent-memory server` and `agent-memory route` (each repo writes to its home server and may read others), see [Connecting the CLI](docs/server.md#connecting-the-cli). `~/.config/agent-memory/database` and `databases` are no longer read, except by `agent-memory migrate`, which copies an old `data/memories.sqlite` into the server.
 
 File commits that are already on the local default branch. The window defaults to the last 24 hours. `--since` takes an ISO-8601 time or a number of hours ago. The branch name comes from `origin/HEAD` when that local branch exists, otherwise `main` or `master`, and unpushed local commits are included:
 

@@ -295,10 +295,13 @@ jobs:
           if python3 scripts/agent_memory.py connect --url http://127.0.0.1:8765; then
             echo "connect without a token should fail"; exit 1
           fi
-          test ! -e "$HOME/.config/agent-memory/server"
+          test ! -e "$HOME/.config/agent-memory/servers.toml"
+          test ! -e "$HOME/.config/agent-memory/tokens"
           docker exec published agent-memory-server token create --person ci --org CI --team CI --scopes read,write,admin | sed -n 2p \
             | python3 scripts/agent_memory.py connect --url http://127.0.0.1:8765 --token-stdin
-          test "$(stat -c %a "$HOME/.config/agent-memory/server")" = 600
+          test "$(stat -c %a "$HOME/.config/agent-memory/servers.toml")" = 600
+          test "$(stat -c %a "$HOME/.config/agent-memory/tokens")" = 600
+          python3 scripts/agent_memory.py route show github.com/example/ci | grep -q "home: default (http://127.0.0.1:8765)"
           python3 scripts/agent_memory.py migrate | tee first.txt
           grep -q "verified: all 3 memories" first.txt
           python3 scripts/agent_memory.py migrate | tee second.txt

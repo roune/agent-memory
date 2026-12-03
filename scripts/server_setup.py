@@ -783,6 +783,9 @@ def connect_named(instance, deps):
 def connect_cli(deps):
     """Write the CLI's server config when it's missing, and say what it names."""
     path = server_client.config_dir() / "server"
+    if server_client.routes_path().exists():
+        # The CLI's config is servers.toml: read_config() gives its default server.
+        path = server_client.routes_path()
     try:
         if not path.exists():
             # The mode the legacy database file had, or shared, as scripts/setup does.

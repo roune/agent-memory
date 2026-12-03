@@ -120,7 +120,28 @@ def legacy_mode():
 
 
 def read_config():
-    """The server file as {url, token, mode}, or None when there is no server file or it has no url."""
+    """The CLI's default server as {url, token, mode}, or None when no server is configured.
+
+    With servers.toml it is built from the routes: url is the * route's home
+    (else the first route's, else the first server's), token the one tokens
+    holds for it, and mode per-repo when there is more than one server. Without
+    it, it is the old server file. Callers that need a repo's server use
+    target(); this is for those that show one server, such as the review banner."""
+    if routes_path().is_file():
+        routing = read_routing()
+        if not routing.servers:
+            return None
+        star = next((route for route in routing.routes if route.repo == "*"), None)
+        first = star or (routing.routes[0] if routing.routes else None)
+        url = routing.servers[first.home] if first else routing.servers[sorted(routing.servers)[0]]
+        # shared only when every repo goes to one server, as the old shared mode meant.
+        shared = star is not None and all(route.home == star.home for route in routing.routes)
+        return {"url": url, "token": read_tokens().get(url), "mode": "shared" if shared else "per-repo"}
+    return read_server_file()
+
+
+def read_server_file():
+    """The old server file as {url, token, mode}, or None when there is no server file or it has no url."""
     path = config_dir() / "server"
     found = _read("server", lower_keys=True)
     if not found.get("url", "").strip():
@@ -133,7 +154,15 @@ def read_config():
 
 
 def read_servers():
-    """remote id -> server URL, from the servers file."""
+    """repo pattern -> server URL: each route's home with servers.toml, else the old servers file."""
+    if routes_path().is_file():
+        routing = read_routing()
+        return {route.repo: routing.servers[route.home] for route in routing.routes}
+    return read_servers_file()
+
+
+def read_servers_file():
+    """remote id -> server URL, from the old servers file."""
     path = config_dir() / "servers"
     return {remote: clean_url(url, f"{path}: {remote}") for remote, url in _read("servers").items()}
 
@@ -171,6 +200,8 @@ class Routing:
     servers: dict
     routes: list
     source: str
+    # Token changes write_routing makes after servers.toml: {url: token, or None to remove}.
+    tokens: dict = field(default_factory=dict)
 
 
 def routes_path():
@@ -179,6 +210,11 @@ def routes_path():
 
 def _routes_error(message):
     return ConfigError(f"{routes_path()}: {message}")
+
+
+def routing_pattern(pattern):
+    """A route's pattern, checked: a remote id, a pattern with *, or *. ConfigError otherwise."""
+    return _check_pattern(pattern, "a route")
 
 
 def _check_pattern(pattern, where):
@@ -260,7 +296,7 @@ def _from_old_files(config):
     servers = {DEFAULT_SERVER: config["url"]}
     routes = [Route("*", DEFAULT_SERVER)]
     if config["mode"] == "per-repo":
-        mapped = read_servers()
+        mapped = read_servers_file()
         names = {_url_key(config["url"]): DEFAULT_SERVER}
         for url in sorted(set(mapped.values())):
             if _url_key(url) in names:
@@ -294,7 +330,114 @@ def read_routing(config=None):
             return parse_routing(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError) as error:
             raise _routes_error(f"can't be read: {error}") from None
-    return _from_old_files(config if config is not None else read_config())
+    return _from_old_files(config if config is not None else read_server_file())
+
+
+def _toml_string(value):
+    # A JSON string is a valid TOML basic string: the same quotes and escapes.
+    return json.dumps(value)
+
+
+def render_routing(routing):
+    """servers.toml's text for a Routing."""
+    lines = ["# Written by agent-memory. Change it with `agent-memory server` and `agent-memory route`.", ""]
+    for name in sorted(routing.servers):
+        lines += [f"[servers.{name}]", f"url = {_toml_string(routing.servers[name])}", ""]
+    for route in routing.routes:
+        lines += ["[[routes]]", f"repo = {_toml_string(route.repo)}", f"home = {_toml_string(route.home)}"]
+        if route.read:
+            lines.append(f"read = [{', '.join(_toml_string(name) for name in route.read)}]")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def write_routing(routing):
+    """Write servers.toml, mode 0600, then the token changes routing holds.
+
+    What it writes is read back first, so a broken file is never left. A
+    command that fails before this call has written nothing, tokens included."""
+    text = render_routing(routing)
+    parse_routing(text)
+    _write_private(routes_path(), text)
+    for url, token in routing.tokens.items():
+        save_token(url, token)
+    return routes_path()
+
+
+def editable_routing():
+    """(Routing to change, moved) for a command that writes the config. It writes nothing itself.
+
+    Without servers.toml, the old files are converted as read_routing does, and
+    moved is True: the caller's write_routing creates servers.toml, and the old
+    files are no longer read. The default server's token goes into tokens then,
+    since servers.toml finds a token by URL there alone: in shared mode the
+    server file's own (a stale tokens line, which shared mode never read, is
+    replaced or removed); in per-repo mode a tokens line for that URL wins, as
+    it did for a mapped remote. Nothing else is deleted."""
+    if routes_path().is_file():
+        return read_routing(), False
+    config = read_server_file()
+    routing = _from_old_files(config) or Routing({}, [], str(routes_path()))
+    if config is not None:
+        held = read_tokens()
+        if config["mode"] == "shared" or config["url"] not in held:
+            if config["token"]:
+                routing.tokens[config["url"]] = config["token"]
+            elif config["url"] in held:
+                routing.tokens[config["url"]] = None
+    return routing, config is not None
+
+
+def old_files_note(moved):
+    """The one line a command prints when its write moved the old config into servers.toml, else ""."""
+    if not moved:
+        return ""
+    return (
+        f"moved the CLI's config into {routes_path()}; {config_dir() / 'server'} and {config_dir() / 'servers'} "
+        "are no longer read, and are left as they were"
+    )
+
+
+def server_name_for(url, routing):
+    """The name of the server at url, or a new name from its host that no server has yet."""
+    url = clean_url(url)
+    for name, known in routing.servers.items():
+        if known == url:
+            return name
+    name, parts = _host_name(url), urlsplit(url)
+    if name in routing.servers and parts.port:
+        name = f"{name}-{parts.port}"[:32]
+    base, count = name, 2
+    while name in routing.servers:
+        suffix = f"-{count}"
+        name, count = f"{base[: 32 - len(suffix)]}{suffix}", count + 1
+    return name
+
+
+def set_route(routing, pattern, home, read=()):
+    """Add or replace the route for pattern (case doesn't matter). Returns the Route."""
+    pattern = _check_pattern(pattern, "a route")
+    for name in [home, *read]:
+        if name not in routing.servers:
+            raise ConfigError(f"there is no server named {name!r}: add it with agent-memory server add {name} --url <url>")
+    route = Route(pattern, home, [name for name in read if name != home])
+    for index, existing in enumerate(routing.routes):
+        if existing.repo.lower() == pattern.lower():
+            routing.routes[index] = route
+            return route
+    routing.routes.append(route)
+    return route
+
+
+def routes_using(routing, name):
+    """[(pattern, "home" or "read")] for each route that names the server."""
+    used = []
+    for route in routing.routes:
+        if route.home == name:
+            used.append((route.repo, "home"))
+        elif name in route.read:
+            used.append((route.repo, "read"))
+    return used
 
 
 def route_for(remote_id, routing):
@@ -393,6 +536,11 @@ def _set_line(name, key, value, private):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return path
+
+
+def save_token(url, token):
+    """Keep url's token in tokens (mode 0600). None removes it."""
+    return _set_line("tokens", clean_url(url), token or None, private=True)
 
 
 def map_repo(remote_id, url, token=None):
@@ -613,7 +761,7 @@ def explain(error):
     """One line for a person, with what to do next."""
     if isinstance(error, ServerError):
         if error.status == 401:
-            return f"{error.message}. Run agent-memory connect again with --token-stdin."
+            return f"{error.message}. Run agent-memory connect again with --token-stdin, or server add <name> --url <url> --token-stdin."
         if error.status == 403:
             return f"{error.message}. Ask for a token with that scope, then run agent-memory connect again."
         return f"the server refused: {error.message} ({error.status})"

@@ -1110,8 +1110,9 @@ def land_bundle_path(tool, session_id):
 
 
 NO_SERVER = (
-    "no agent-memory server is configured: run ./scripts/setup, "
-    "or agent-memory connect --url http://127.0.0.1:8765"
+    "no agent-memory server is configured: run agent-memory setup or ./scripts/setup, "
+    "or agent-memory connect --url http://127.0.0.1:8765, or agent-memory server add <name> --url <url> "
+    "and agent-memory route set '*' <name>"
 )
 # The commits/status check a git hook makes. The hook does no other network work.
 HOOK_STATUS_TIMEOUT = 1.0
@@ -1147,6 +1148,15 @@ def warn_legacy():
             f"{folder / 'server'}; only agent-memory migrate and connect still read the old files.",
             file=sys.stderr,
         )
+    if server_client.routes_path().is_file():
+        old = [name for name in ("server", "servers") if (folder / name).is_file()]
+        if old:
+            names = " and ".join(str(folder / name) for name in old)
+            print(
+                f"note: {names} {'is' if len(old) == 1 else 'are'} no longer read: the CLI uses "
+                f"{server_client.routes_path()} (agent-memory server list, agent-memory route list).",
+                file=sys.stderr,
+            )
 
 
 def server_config():
@@ -3786,32 +3796,277 @@ def connect_cmd(args):
         raise SystemExit("connect needs --url <server>, or --editor <tools>")
     try:
         url = server_client.clean_url(args.url)
-        token = server_client.check_token(sys.stdin.readline()) if args.token_stdin else None
-        if args.token_stdin and not token:
-            raise server_client.ConfigError("--token-stdin read an empty line")
-        existing = server_client.read_config()
-        mode = args.mode or (existing["mode"] if existing else server_client.legacy_mode())
-        who = server_client.Client(url, token).whoami()
+        token = read_token_stdin(args)
+        remote = (args.repo or "").strip()
+        if remote:
+            server_client.routing_pattern(remote)
+        routing, moved = server_client.editable_routing()
     except server_client.ConfigError as error:
         raise SystemExit(str(error)) from None
-    except (server_client.ServerError, server_client.ServerUnreachable) as error:
-        raise SystemExit(server_client.explain(error)) from None
+    who = check_server(url, token)
     if token and who.get("auth") == "off":
         # Approve takes a token to mean the server pins person; with auth off it doesn't.
         print("the server has auth off, so the token is not saved")
-        token = None
-    remote = (args.repo or "").strip()
+    if args.mode:
+        print("--mode is ignored: routes decide where each repo goes (agent-memory route list)")
     if remote:
-        if existing is None or existing["mode"] != "per-repo":
-            raise SystemExit("--repo maps a remote in per-repo mode: connect the default server with --mode per-repo first")
-        servers, tokens = server_client.map_repo(remote, url, token)
-        print(f"{remote} now goes to {url} ({servers}, {tokens})")
+        name = server_client.server_name_for(url, routing)
+        routing.servers[name] = url
+        server_client.set_route(routing, remote, name)
+        save_routing(routing, moved, url, token, who)
+        print(f"{remote} now goes to {url}, the server {name}")
     else:
-        path = server_client.write_config(url, token, mode)
-        print(f"wrote {path} ({mode} mode)")
+        name = server_client.DEFAULT_SERVER
+        before = routing.servers.get(name)
+        routing.servers[name] = url
+        star = next((route for route in routing.routes if route.repo == "*"), None)
+        if star is None:
+            server_client.set_route(routing, "*", name)
+        save_routing(routing, moved, url, token, who)
+        print(f"the server {name} is {url}" + (f" (was {before})" if before and before != url else ""))
+        say_followers(routing, name, before, url)
+        if star is not None and star.home != name:
+            print(f"the * route sends repos to {star.home}; to send them here, run: agent-memory route set '*' {name}")
     print(f"connected to {url} as {describe_caller(who)}")
     if who.get("auth") == "on" and "write" not in (who.get("scopes") or []):
         print("this token can't write: Approve needs a token with the write scope")
+    return 0
+
+
+# --- agent-memory server and agent-memory route ----------------------------------
+
+
+def say_followers(routing, name, before, url):
+    """When a server's URL changed, name the routes other than * that now go to the new URL with it."""
+    if not before or before == url:
+        return
+    following = [f"{repo} ({role})" for repo, role in server_client.routes_using(routing, name) if repo != "*"]
+    if following:
+        print(f"these routes use {name}, so they now go to {url} too: {', '.join(following)}")
+
+
+def read_token_stdin(args):
+    """The token on stdin's first line with --token-stdin, else None."""
+    if not getattr(args, "token_stdin", False):
+        return None
+    token = server_client.check_token(sys.stdin.readline())
+    if not token:
+        raise server_client.ConfigError("--token-stdin read an empty line")
+    return token
+
+
+def check_server(url, token, timeout=server_client.TIMEOUT):
+    """/v1/whoami on url, or SystemExit saying what to do. Nothing is written before it answers."""
+    try:
+        return server_client.Client(url, token, timeout).whoami()
+    except (server_client.ServerError, server_client.ServerUnreachable) as error:
+        raise SystemExit(server_client.explain(error)) from None
+
+
+def save_routing(routing, moved, url=None, token=None, who=None):
+    """Write servers.toml and the token changes, and say once that the old files are no longer read.
+
+    With auth on, url's token is the one given (None keeps the saved one).
+    With auth off (who says so), a token saved for url is removed: Approve
+    takes a token to mean the server pins person, and an auth-off server
+    then refuses the note."""
+    if who is not None and who.get("auth") == "off":
+        if url in server_client.read_tokens() or routing.tokens.get(url):
+            routing.tokens[url] = None
+            print(f"removed the token saved for {url}: the server has auth off")
+    elif url and token:
+        routing.tokens[url] = token
+    path = server_client.write_routing(routing)
+    note = server_client.old_files_note(moved)
+    if note:
+        print(note)
+    return path
+
+
+def editable():
+    try:
+        return server_client.editable_routing()
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
+
+
+def routing_or_exit():
+    try:
+        routing = server_client.read_routing()
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
+    if routing is None:
+        raise SystemExit(NO_SERVER)
+    return routing
+
+
+def server_add(args):
+    name = (args.name or "").strip()
+    if not server_client.SERVER_NAME.fullmatch(name):
+        raise SystemExit(f"{name!r} can't name a server: use lower-case letters, digits and -, at most 32 characters")
+    try:
+        url = server_client.clean_url(args.url)
+        token = read_token_stdin(args)
+        if token is None:
+            # A token already saved for that URL, the old server file's included.
+            token = server_client.token_for(url)
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
+    routing, moved = editable()
+    who = check_server(url, token)
+    if args.token_stdin and who.get("auth") == "off":
+        print("the server has auth off, so the token is not saved")
+    before = routing.servers.get(name)
+    routing.servers[name] = url
+    if who.get("auth") != "off" and not args.token_stdin and token and url not in server_client.read_tokens():
+        # The old server file's token: servers.toml finds a token in tokens alone.
+        routing.tokens[url] = token
+    save_routing(routing, moved, url, token if args.token_stdin else None, who)
+    if before is None:
+        print(f"added the server {name}: {url}")
+    elif before != url:
+        print(f"the server {name} is now {url} (was {before})")
+        say_followers(routing, name, before, url)
+    print(f"connected to {url} as {describe_caller(who)}")
+    if who.get("auth") == "on" and "write" not in (who.get("scopes") or []):
+        print(f"this token can't write: {name} can be read, and can't be a route's home")
+    if not server_client.routes_using(routing, name):
+        print(f"no route uses {name} yet: agent-memory route set '<repo pattern>' {name}, or add it to a route with --read")
+    return 0
+
+
+def describe_server(name, url, routing, instances):
+    """What server list shows for one server: it asks /v1/whoami and /v1/health, two seconds each."""
+    token = server_client.token_for(url)
+    found = {"name": name, "url": url, "answers": False, "auth": None, "who": None, "version": None, "error": ""}
+    try:
+        client = server_client.Client(url, token, timeout=2.0)
+        who = client.whoami()
+        found.update(answers=True, auth=who.get("auth"), who=describe_caller(who))
+        found["version"] = (client.health() or {}).get("version")
+    except (server_client.ServerError, server_client.ServerUnreachable) as error:
+        found["error"] = server_client.explain(error)
+    found["routes"] = [{"repo": repo, "as": role} for repo, role in server_client.routes_using(routing, name)]
+    found["folder"] = instances.get(url)
+    return found
+
+
+def setup_folders():
+    """url -> folder for each server agent-memory setup runs on this machine."""
+    import server_setup
+
+    folders = {}
+    for instance in server_setup.instances():
+        folders[instance.url] = str(instance.folder)
+        folders[f"http://localhost:{instance.port}"] = str(instance.folder)
+    return folders
+
+
+def server_list(args):
+    routing = routing_or_exit()
+    rows = [describe_server(name, routing.servers[name], routing, setup_folders()) for name in sorted(routing.servers)]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['name']}  {row['url']}")
+        if row["answers"]:
+            parts = [f"as {row['who']}" if row["auth"] == "on" else row["who"]]
+            if row["version"]:
+                parts.append(f"version {row['version']}")
+        else:
+            parts = [f"not answering: {row['error']}"]
+        if row["folder"]:
+            parts.append(f"run by agent-memory setup from {row['folder']}")
+        print("  " + "; ".join(parts))
+        routes = ", ".join(f"{route['repo']} ({route['as']})" for route in row["routes"]) or "none"
+        print(f"  routes: {routes}")
+    return 0
+
+
+def server_remove(args):
+    routing, moved = editable()
+    name = args.name
+    url = routing.servers.get(name)
+    if url is None:
+        raise SystemExit(f"there is no server named {name!r}: agent-memory server list shows them")
+    used = server_client.routes_using(routing, name)
+    if used:
+        listed = ", ".join(f"{repo} ({role})" for repo, role in used)
+        raise SystemExit(f"routes use {name}: {listed}. Change them with agent-memory route set, or remove them, first.")
+    root = store_root()
+    waiting = outbox.pending_for(root, url) + sum(1 for _, item in outbox.failed(root) if item and item.get("server_url") == url)
+    if waiting:
+        raise SystemExit(
+            f"{waiting} outbox item{'s' if waiting != 1 else ''} wait for {url}: send them with agent-memory sync, "
+            "or settle a failed one with agent-memory sync --resolve, first."
+        )
+    del routing.servers[name]
+    save_routing(routing, moved)
+    print(f"removed the server {name} ({url})")
+    if url in server_client.read_tokens():
+        print(f"its token stays in {server_client.config_dir() / 'tokens'}")
+    return 0
+
+
+def route_set(args):
+    routing, moved = editable()
+    read = [name.strip() for name in (args.read or "").split(",") if name.strip()]
+    try:
+        route = server_client.set_route(routing, args.pattern, args.home, read)
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
+    save_routing(routing, moved)
+    print(f"route {route.repo}: home {route.home} ({routing.servers[route.home]}), reads {', '.join(route.reads())}")
+    return 0
+
+
+def route_remove(args):
+    routing, moved = editable()
+    pattern = (args.pattern or "").strip().lower()
+    kept = [route for route in routing.routes if route.repo.lower() != pattern]
+    if len(kept) == len(routing.routes):
+        raise SystemExit(f"there is no route {args.pattern!r}: agent-memory route list shows them")
+    routing.routes = kept
+    save_routing(routing, moved)
+    print(f"removed the route {args.pattern}")
+    if not any(route.repo == "*" for route in kept):
+        print("there is no * route: a repo that no route matches can't be approved")
+    return 0
+
+
+def route_list(args):
+    routing = routing_or_exit()
+    if args.json:
+        print(json.dumps([{"repo": route.repo, "home": route.home, "reads": route.reads()} for route in routing.routes], indent=2))
+        return 0
+    if not routing.routes:
+        print("no routes: agent-memory route set '<repo pattern>' <server>")
+    for route in routing.routes:
+        print(f"{route.repo}  home {route.home}  reads {', '.join(route.reads())}")
+    if routing.routes and not any(route.repo == "*" for route in routing.routes):
+        print("there is no * route: a repo that no route matches can't be approved")
+    if routing.source == "old files":
+        print(f"(read from the old server and servers files; the first route or server change writes {server_client.routes_path()})")
+    return 0
+
+
+def route_show(args):
+    target = args.target or os.getcwd()
+    if os.path.isdir(target):
+        remote = git_remote_repo_id(target)
+        if not remote:
+            raise SystemExit(f"{target} has no origin remote and no repo = in .agent-memory.toml, so it has no remote id")
+    else:
+        remote = target
+    routing = routing_or_exit()
+    try:
+        route = server_client.route_for(remote, routing)
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
+    print(f"{remote} matches {route.repo}")
+    print(f"  home: {route.home} ({routing.servers[route.home]})")
+    print(f"  reads: {', '.join(route.reads())}")
     return 0
 
 
@@ -3963,8 +4218,8 @@ def build_parser():
     connect_parser.add_argument(
         "--token-stdin", action="store_true", help="read the bearer token from the first line of stdin"
     )
-    connect_parser.add_argument("--mode", choices=server_client.MODES, default=None, help="default: keep the current mode")
-    connect_parser.add_argument("--repo", default="", help="per-repo mode: send this remote id to --url")
+    connect_parser.add_argument("--mode", choices=server_client.MODES, default=None, help="ignored: routes replace modes")
+    connect_parser.add_argument("--repo", default="", help="send this remote id to --url, through a route of its own")
     connect_parser.add_argument(
         "--editor",
         default="",
@@ -3975,6 +4230,39 @@ def build_parser():
     shown.add_argument("--print", action="store_true", help="with --editor: print the lines and write nothing")
     shown.add_argument("--yes", action="store_true", help="with --editor: write without prompting")
     connect_parser.set_defaults(func=connect_cmd)
+
+    server_parser = sub.add_parser("server", help="add, list and remove the agent-memory servers the CLI knows")
+    server_actions = server_parser.add_subparsers(dest="server_action", required=True)
+    add_parser = server_actions.add_parser("add", help="check a server with /v1/whoami, then add it, or replace its url")
+    add_parser.add_argument("name", help="a short name: lower-case letters, digits and -")
+    add_parser.add_argument("--url", required=True, help="the server's URL, for example https://memory.acme.internal")
+    add_parser.add_argument("--token-stdin", action="store_true", help="read its bearer token from the first line of stdin")
+    add_parser.set_defaults(func=server_add)
+    listed = server_actions.add_parser("list", help="each server, whether it answers, and the routes that use it")
+    listed.add_argument("--json", action="store_true")
+    listed.set_defaults(func=server_list)
+    removed = server_actions.add_parser("remove", help="forget a server no route uses")
+    removed.add_argument("name")
+    removed.set_defaults(func=server_remove)
+
+    route_parser = sub.add_parser("route", help="which server each repo writes to and reads from")
+    route_actions = route_parser.add_subparsers(dest="route_action", required=True)
+    route_set_parser = route_actions.add_parser(
+        "set", help="send repos that match a pattern to a home server; --read adds servers they also read"
+    )
+    route_set_parser.add_argument("pattern", help="a remote id such as github.com/owner/name, a pattern with *, or *")
+    route_set_parser.add_argument("home", help="the server the repos' memories go to")
+    route_set_parser.add_argument("--read", default="", metavar="NAMES", help="other servers these repos read, comma-separated")
+    route_set_parser.set_defaults(func=route_set)
+    route_remove_parser = route_actions.add_parser("remove", help="remove the route for a pattern")
+    route_remove_parser.add_argument("pattern")
+    route_remove_parser.set_defaults(func=route_remove)
+    route_list_parser = route_actions.add_parser("list", help="every route, in the order they were added")
+    route_list_parser.add_argument("--json", action="store_true")
+    route_list_parser.set_defaults(func=route_list)
+    route_show_parser = route_actions.add_parser("show", help="the route a repo takes: its home and the servers it reads")
+    route_show_parser.add_argument("target", nargs="?", default="", help="a folder or a remote id (default: this folder)")
+    route_show_parser.set_defaults(func=route_show)
 
     setup_parser = sub.add_parser(
         "setup",
