@@ -4,11 +4,20 @@ Standard library only (urllib), so the CLI keeps no third-party dependencies.
 
 Config lives in ~/.config/agent-memory/:
 
-- server   url = http://127.0.0.1:8765, token = am_... (optional), mode = shared or per-repo
-- servers  per-repo mode only: <remote id> = <server url>
-- tokens   per-repo mode only: <server url> = am_...
+- servers.toml  named servers and repo routes (docs/multi-server-plan.md):
+                [servers.<name>] url = "..."; [[routes]] repo = "<pattern>",
+                home = "<name>", read = ["<name>", ...]. The CLI writes it.
+- tokens        <server url> = am_...
+- server        the old config: url = ..., token = am_... (optional),
+                mode = shared or per-repo
+- servers       the old per-repo map: <remote id> = <server url>
 
-server and tokens hold secrets, so they are written with mode 0600. The legacy
+When servers.toml is missing, the old files are read and converted in memory:
+the server file's url becomes a server named default with a * route, and in
+per-repo mode each servers line becomes a server named after its host and an
+exact route. Nothing is written.
+
+servers.toml, server and tokens are written with mode 0600. The legacy
 database and databases files are read only to carry their mode over.
 
 Every request sends Content-Type: application/json (the server's browser rules
@@ -16,9 +25,14 @@ refuse a POST without it) and never an Origin header.
 """
 
 import contextlib
+import fnmatch
+import hashlib
 import http.client
 import json
 import os
+import re
+import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -28,6 +42,10 @@ TIMEOUT = 10.0
 HOOK_TIMEOUT = 2.0
 USER_AGENT = "agent-memory-cli"
 MODES = ("shared", "per-repo")
+ROUTES_FILE = "servers.toml"
+# A server's name: a short, lower-case word. agent-memory setup --name uses the same rule.
+SERVER_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+DEFAULT_SERVER = "default"
 
 
 class ConfigError(Exception):
@@ -125,22 +143,203 @@ def read_tokens():
     return {url.strip().rstrip("/"): token.strip() for url, token in _read("tokens").items() if token.strip()}
 
 
-def target(remote_id=None, config=None):
-    """(url, token) for a repo, or None when no server is configured.
+@dataclass
+class Route:
+    """A repo pattern, the server it writes to, and the other servers it reads."""
 
-    In shared mode every repo goes to the server file's url. In per-repo mode a
-    remote listed in servers goes to that url, any other to the server file's;
-    its token is the one tokens names for that url, else the server file's when
-    the url is the same.
-    """
-    config = config if config is not None else read_config()
+    repo: str
+    home: str
+    read: list = field(default_factory=list)
+
+    @property
+    def glob(self):
+        return "*" in self.repo
+
+    def reads(self):
+        """The read set: home first, then the others in order, without repeats."""
+        found = [self.home]
+        for name in self.read:
+            if name not in found:
+                found.append(name)
+        return found
+
+
+@dataclass
+class Routing:
+    """Named servers and repo routes. source is the file they came from, or "old files"."""
+
+    servers: dict
+    routes: list
+    source: str
+
+
+def routes_path():
+    return config_dir() / ROUTES_FILE
+
+
+def _routes_error(message):
+    return ConfigError(f"{routes_path()}: {message}")
+
+
+def _check_pattern(pattern, where):
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise _routes_error(f"{where} needs a repo: a remote id such as github.com/owner/name, a pattern with *, or *")
+    if any(character in pattern for character in "?[]"):
+        raise _routes_error(f"{where}: {pattern!r} may use * as a wildcard, and nothing else")
+    return pattern.strip()
+
+
+def parse_routing(text):
+    """servers.toml's text -> Routing, or ConfigError naming the file and the route."""
+    try:
+        found = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise _routes_error(f"not valid TOML: {error}") from None
+    servers = {}
+    table = found.get("servers", {})
+    if not isinstance(table, dict):
+        raise _routes_error("[servers] must be a table of named servers")
+    for name, entry in table.items():
+        if not SERVER_NAME.fullmatch(name):
+            raise _routes_error(f"server {name!r}: a name is lower-case letters, digits and -, at most 32 characters")
+        if not isinstance(entry, dict) or "url" not in entry:
+            raise _routes_error(f"server {name} needs a url")
+        if not isinstance(entry["url"], str):
+            raise _routes_error(f"server {name}: url must be a string")
+        servers[name] = clean_url(entry["url"], f"{routes_path()}: server {name} url")
+    routes = []
+    seen = set()
+    listed = found.get("routes", [])
+    if not isinstance(listed, list) or not all(isinstance(entry, dict) for entry in listed):
+        raise _routes_error("routes must be [[routes]] tables")
+    for entry in listed:
+        pattern = _check_pattern(entry.get("repo"), "a route")
+        where = f"route {pattern}"
+        if pattern.lower() in seen:
+            raise _routes_error(f"{where} is there twice")
+        seen.add(pattern.lower())
+        home = entry.get("home")
+        if not isinstance(home, str) or not home:
+            raise _routes_error(f"{where} needs a home: the name of a server under [servers]")
+        read = entry.get("read", [])
+        if not isinstance(read, list) or not all(isinstance(name, str) for name in read):
+            raise _routes_error(f"{where}: read must be a list of server names")
+        for name in [home, *read]:
+            if name not in servers:
+                raise _routes_error(f"{where} names server {name!r}, which isn't under [servers]")
+        routes.append(Route(pattern, home, list(read)))
+    return Routing(servers, routes, str(routes_path()))
+
+
+def _host_name(url):
+    """A server name for an old config's url: its host as lower-case words, cut with a hash when too long."""
+    host = urlsplit(url).hostname or ""
+    name = re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-") or "server"
+    if len(name) > 32:
+        name = f"{name[:23].rstrip('-')}-{hashlib.sha256(url.encode()).hexdigest()[:8]}"
+    return name
+
+
+def _url_key(url):
+    """What makes two URLs one server, as editors.server_urls compares them."""
+    parts = urlsplit(url)
+    return (parts.scheme.lower(), parts.netloc.lower(), parts.path)
+
+
+def _from_old_files(config):
+    """The old server and servers files as a Routing, in memory. None when no server is configured.
+
+    Servers are named in the order editors.entry_names names their MCP entries
+    (sorted by URL, the port and then a number on a clash), so an editor entry
+    keeps its name when these become servers.toml. Only routes servers.toml
+    accepts are made: a servers line whose key holds * ? [ or ] never matched a
+    remote id, and is left out; of two keys that differ only in case, the first
+    in sorted order is kept."""
     if config is None:
         return None
-    if config["mode"] == "shared" or not remote_id:
+    servers = {DEFAULT_SERVER: config["url"]}
+    routes = [Route("*", DEFAULT_SERVER)]
+    if config["mode"] == "per-repo":
+        mapped = read_servers()
+        names = {_url_key(config["url"]): DEFAULT_SERVER}
+        for url in sorted(set(mapped.values())):
+            if _url_key(url) in names:
+                continue
+            name, parts = _host_name(url), urlsplit(url)
+            if name in servers and parts.port:
+                name = f"{name}-{parts.port}"[:32]
+            base, count = name, 2
+            while name in servers:
+                suffix = f"-{count}"
+                name, count = f"{base[: 32 - len(suffix)]}{suffix}", count + 1
+            names[_url_key(url)] = name
+            servers[name] = url
+        seen = set()
+        for remote, url in sorted(mapped.items()):
+            if any(character in remote for character in "*?[]") or remote.lower() in seen:
+                continue
+            seen.add(remote.lower())
+            routes.append(Route(remote, names[_url_key(url)]))
+    return Routing(servers, routes, "old files")
+
+
+def read_routing(config=None):
+    """Named servers and routes: servers.toml, else the old files converted in memory, else None.
+
+    config is the old server file as read_config() returns it, for a caller that
+    has read it already; None reads it here when servers.toml is missing."""
+    path = routes_path()
+    if path.is_file():
+        try:
+            return parse_routing(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as error:
+            raise _routes_error(f"can't be read: {error}") from None
+    return _from_old_files(config if config is not None else read_config())
+
+
+def route_for(remote_id, routing):
+    """The route a remote id takes: an exact pattern first, then the glob with the
+    longest text before its first *, then *. Case doesn't matter. ConfigError when none fits."""
+    remote = (remote_id or "").strip().lower()
+    if remote:
+        for route in routing.routes:
+            if not route.glob and route.repo.lower() == remote:
+                return route
+        globs = [route for route in routing.routes if route.glob and route.repo != "*"]
+        globs.sort(key=lambda route: (len(route.repo.split("*", 1)[0]), len(route.repo)), reverse=True)
+        for route in globs:
+            if fnmatch.fnmatchcase(remote, route.repo.lower()):
+                return route
+    for route in routing.routes:
+        if route.repo == "*":
+            return route
+    if remote:
+        raise ConfigError(
+            f"no route sends {remote_id} to a server, and there is no * route: run "
+            f"agent-memory route set {remote_id} <server>, or route set '*' <server>"
+        )
+    raise ConfigError("this repo has no remote id, and there is no * route: run agent-memory route set '*' <server>")
+
+
+def target(remote_id=None, config=None):
+    """(url, token) of the server a repo's memories go to, its route's home, or None when no server is configured.
+
+    config is the old server file, as read_config() returns it. Without
+    servers.toml it is the routes; with it, it only gives its token for its own
+    url. The token is the one tokens names for that url, else the server
+    file's when the url is the same. With only the old files, in shared mode or
+    for no remote id, it is the server file's own token, as it always was.
+    """
+    config = config if config is not None else read_config()
+    routing = read_routing(config)
+    if routing is None:
+        return None
+    if routing.source == "old files" and (config["mode"] == "shared" or not remote_id):
+        # As before routes: the server file's url and its own token. tokens isn't read here.
         return config["url"], config["token"]
-    url = read_servers().get(remote_id, config["url"])
+    url = routing.servers[route_for(remote_id, routing).home]
     token = read_tokens().get(url)
-    if token is None and url == config["url"]:
+    if token is None and config is not None and url == config["url"]:
         token = config["token"]
     return url, token
 

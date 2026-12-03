@@ -53,8 +53,8 @@ PORT = server_client.DEFAULT_PORT
 # The names that reach the same server; compose.yaml allows both hosts.
 SAME_SERVER = {URL, "http://localhost:8765"}
 # A named server's name: a short, lower-case word, which becomes part of a
-# folder and a compose project name.
-NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+# folder and a compose project name. The CLI's server names follow the same rule.
+NAME = server_client.SERVER_NAME
 HEALTH_TIMEOUT = 120
 LOG_LINES = 40
 SIDECAR = ".setup.json"

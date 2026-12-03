@@ -1158,8 +1158,14 @@ def server_config():
 
 
 def server_for(remote_id):
-    """(url, token) of the server that keeps remote_id's memories."""
-    return server_client.target(remote_id or None, server_config())
+    """(url, token) of the server that keeps remote_id's memories: the home server of its route.
+
+    Routes come from servers.toml, or from the old server and servers files when
+    it is missing. A repo no route matches, with no * route, is a ConfigError."""
+    found = server_client.target(remote_id or None)
+    if found is None:
+        raise server_client.ConfigError(NO_SERVER)
+    return found
 
 
 def client_for(url, timeout=server_client.TIMEOUT):
