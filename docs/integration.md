@@ -91,10 +91,10 @@ The inbox keeps every captured session on disk, gitignored. The memory is the ap
 The landing check is local git, run when the page loads. The bundle stores `started_at`, `ended_at`, the git root, the branch, `HEAD`, and the paths touched. The page asks, in that clone:
 
 ```
-git merge-base --is-ancestor <sha> <default-branch>
+git log <default-branch> --since <started_at> -- <paths>
 ```
 
-The default branch is `origin/HEAD` when that ref exists, otherwise `main` or `master`. A commit overlaps the session when its files intersect the paths the session touched and its time is at or after `started_at`. People often commit after the agent stops, so the check looks forward from `started_at` until review time, and the path overlap is what ties the commit to the session. The queue shows the commit subject next to the session so a loose match can be dropped.
+`git log` lists only commits on that branch, so one call per bundle is enough. A pinned bundle (from `keep`, `note`, `land` or the git hooks) is shown without asking, and so is every bundle with `--all`. The default branch is looked up once per repo per page load. It is `origin/HEAD` when that ref exists, otherwise `main` or `master`. A commit overlaps the session when its files intersect the paths the session touched and its time is at or after `started_at`. People often commit after the agent stops, so the check looks forward from `started_at` until review time, and the path overlap is what ties the commit to the session. The queue shows the commit subject next to the session so a loose match can be dropped.
 
 At session end the work is usually still on a feature branch. The hook only writes the inbox. The session appears in the default review view later, after that commit is in the default branch locally. A `git fetch` the person already does is enough for a remote merge to count.
 

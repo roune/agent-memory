@@ -1957,11 +1957,21 @@ def candidate_commits(bundle):
     return commits
 
 
-def landed(bundle):
+def landed(bundle, branches=None):
+    """Commits on the repo's default branch since the session started, touching its paths.
+
+    `git log <branch>` lists only commits reachable from the branch, so each one
+    is on it; no per-commit ancestry check is needed. branches caches
+    default_branch per repo for one page build.
+    """
     repo = bundle.get("repo") or ""
     if not repo or not Path(repo).is_dir():
         return []
-    branch = default_branch(repo)
+    if branches is None:
+        branches = {}
+    if repo not in branches:
+        branches[repo] = default_branch(repo)
+    branch = branches[repo]
     since = bundle.get("started_at") or ""
     paths = (bundle.get("git") or {}).get("paths") or []
     command = ["git", "log", branch, "--since", since, "--pretty=format:%H\t%s"]
@@ -1974,19 +1984,18 @@ def landed(bundle):
         if "\t" not in line:
             continue
         sha, subject = line.split("\t", 1)
-        if ok(["git", "merge-base", "--is-ancestor", sha, branch], repo):
-            commits.append({"sha": sha, "subject": subject, "branch": branch})
+        commits.append({"sha": sha, "subject": subject, "branch": branch})
     return commits
 
 
 def offered(include_all):
+    """The bundles the review page shows. git runs only for a bundle the default queue may hide:
+    one that isn't pinned (land, the git hooks and note pin theirs) shows when it has landed."""
     items = []
+    branches = {}
     for bundle in bundles():
-        commits = landed(bundle)
-        if include_all or bundle.get("pinned") or commits:
-            item = dict(bundle)
-            item["commits"] = commits
-            items.append(item)
+        if include_all or bundle.get("pinned") or landed(bundle, branches):
+            items.append(dict(bundle))
     items.sort(key=lambda item: item.get("ended_at") or "", reverse=True)
     return items
 
