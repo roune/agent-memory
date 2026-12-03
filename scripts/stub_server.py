@@ -229,7 +229,35 @@ class StubServer:
             except ValueError as error:
                 return 400, {"error": str(error)}
             return 200, {"commits": {sha: {"kept": self.kept(sha), "rejected": self.rejected(repo, sha)} for sha in shas}}
+        if path == "/v1/search" and method == "POST":
+            return self.search(body)
+        if path == "/v1/repos" and method == "GET":
+            counts = {}
+            for row in self.rows.values():
+                count, last = counts.get(row["repo"], (0, ""))
+                counts[row["repo"]] = (count + 1, max(last, row.get("occurred_at") or ""))
+            return 200, {"repos": [{"repo": repo, "memories": n, "last_occurred_at": last or None} for repo, (n, last) in sorted(counts.items())]}
         return 404, {"error": "not found"}
+
+    def search(self, body):
+        """POST /v1/search: a substring match over the rows' text, scored by how early it appears. No embedder."""
+        try:
+            query, limit, filters = rules.search_from_body(body)
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        text = (query or "").strip() if isinstance(query, str) else ""
+        if not text:
+            return 400, {"error": "query is blank"}
+        hits = []
+        for row in self.rows.values():
+            if any((filters.get(key) or None) not in (None, row.get(key)) for key in filters):
+                continue
+            at = row["text"].lower().find(text.lower())
+            if at >= 0:
+                hits.append({**self.hit(row), "score": round(1.0 / (1 + at), 4)})
+        hits.sort(key=lambda hit: -hit["score"])
+        size = 10 if limit in (None, "") else max(1, min(int(limit), 50))
+        return 200, {"query": text, "filter": {k: v for k, v in filters.items() if v}, "results": hits[:size], "not_yet_searchable": 0}
 
 
 class SilentServer:

@@ -48,6 +48,27 @@ def _object(body, allowed, what="the body"):
     return body
 
 
+# POST /v1/search: the MCP search tool's arguments.
+SEARCH_KEYS = frozenset({"query", "limit", "repo", "domain", "kind", "org", "team", "person"})
+
+
+def search_from_body(body):
+    """POST /v1/search -> (query, limit, filters), with the types MCP's search tool takes.
+
+    query and each filter are a string or null, and limit a whole number or
+    null, as the tool's schema says; anything else is a 400 here, so a client's
+    bug can't become a search for "['x']". mcp_tools.search checks the values."""
+    body = _object(body, SEARCH_KEYS)
+    for key, value in body.items():
+        if key == "limit":
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"limit must be a whole number, not {value!r}")
+        elif value is not None and not isinstance(value, str):
+            raise ValueError(f"{key} must be a string, not {value!r}")
+    filters = {key: value for key, value in body.items() if key not in {"query", "limit"}}
+    return body.get("query"), body.get("limit"), filters
+
+
 def memory_from_body(body):
     """POST /v1/memories -> the document build_document makes. With auth off, identity comes from the body."""
     body = _object(body, MEMORY_KEYS)

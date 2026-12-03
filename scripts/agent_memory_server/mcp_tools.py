@@ -18,7 +18,7 @@ suite tests it. build_server() needs the server extra.
 import logging
 
 from embedder import EmbedderError
-from store_core import StoreError
+from store_core import StoreError, supersedes_first
 
 from agent_memory_server import rules
 from agent_memory_server.qdrant import QdrantError, QdrantUnavailable
@@ -53,6 +53,14 @@ class QueryError(Exception):
     """A tool call that can't be answered. Its text goes back to the caller."""
 
 
+class QueryRefused(QueryError):
+    """The caller asked for something that can't be answered: a 400 on /v1/search."""
+
+
+class QueryUnavailable(QueryError):
+    """The server can't answer right now (Qdrant, the embedder, the store): a 503 on /v1/search."""
+
+
 def _optional(value):
     """None for a missing or blank argument, else the stripped text."""
     if value is None:
@@ -66,11 +74,11 @@ def clamp_limit(limit, bounds):
     if limit is None or limit == "":
         return default
     if isinstance(limit, bool):
-        raise QueryError(f"limit must be a whole number, not {limit!r}")
+        raise QueryRefused(f"limit must be a whole number, not {limit!r}")
     try:
         number = int(limit)
-    except (TypeError, ValueError):
-        raise QueryError(f"limit must be a whole number, not {limit!r}") from None
+    except (TypeError, ValueError, OverflowError):
+        raise QueryRefused(f"limit must be a whole number, not {limit!r}") from None
     return min(max(number, 1), maximum)
 
 
@@ -78,7 +86,7 @@ def filters_from(**given):
     """The non-blank filters, in FILTER_KEYS order."""
     unknown = sorted(set(given) - set(FILTER_KEYS))
     if unknown:
-        raise QueryError(f"unknown filter: {', '.join(unknown)}")
+        raise QueryRefused(f"unknown filter: {', '.join(unknown)}")
     return {key: text for key in FILTER_KEYS if (text := _optional(given.get(key))) is not None}
 
 
@@ -111,72 +119,40 @@ def clamp_offset(offset):
     if offset is None or offset == "":
         return 0
     if isinstance(offset, bool) or (isinstance(offset, float) and not offset.is_integer()):
-        raise QueryError(f"offset must be a whole number, not {offset!r}")
+        raise QueryRefused(f"offset must be a whole number, not {offset!r}")
     try:
         number = int(offset)
     except (TypeError, ValueError, OverflowError):
-        raise QueryError(f"offset must be a whole number, not {offset!r}") from None
+        raise QueryRefused(f"offset must be a whole number, not {offset!r}") from None
     if not 0 <= number <= MAX_OFFSET:
-        raise QueryError(f"offset must be from 0 to {MAX_OFFSET}, not {number}")
+        raise QueryRefused(f"offset must be from 0 to {MAX_OFFSET}, not {number}")
     return number
-
-
-def supersedes_first(results):
-    """results in score order, except that a superseded hit never comes before its newer hit.
-
-    A hit moves only when its superseded_by is a hit that scored lower: then it
-    goes to just after that newer hit. So it only ever moves down, nothing is
-    dropped, no score changes, and the others keep their order. A chain
-    v1 -> v2 -> v3, scored in that order, comes out v3, v2, v1 at v3's place.
-    When the newer hit already comes first, or isn't a hit, the old one keeps
-    its place; its superseded_by says to get the newer one. Because a move
-    always points further down the list, links that loop can't move a hit
-    twice.
-    """
-    position = {hit["document_id"]: index for index, hit in enumerate(results)}
-    older = {}
-    for index, hit in enumerate(results):
-        newer = hit.get("superseded_by")
-        if position.get(newer, -1) > index:
-            older.setdefault(newer, []).append(hit)
-    moved = {hit["document_id"] for hits in older.values() for hit in hits}
-    ordered = []
-
-    def place(hit):
-        ordered.append(hit)
-        for old in older.get(hit["document_id"], ()):
-            place(old)
-
-    for hit in results:
-        if hit["document_id"] not in moved:  # a moved hit is placed after its newer hit
-            place(hit)
-    return ordered
 
 
 def search(store, embedding, query, limit=None, **given):
     """Semantic search over the active collection. Hits come back in get's shape, plus score."""
     text = _optional(query)
     if text is None:
-        raise QueryError("query is blank")
+        raise QueryRefused("query is blank")
     if len(text) > MAX_QUERY:
-        raise QueryError(f"query is longer than {MAX_QUERY} characters")
+        raise QueryRefused(f"query is longer than {MAX_QUERY} characters")
     size = clamp_limit(limit, SEARCH_LIMIT)
     filters = filters_from(**given)
     if embedding.state == "mismatch":
-        raise QueryError(f"search is off until the embedder is fixed: {embedding.error}")
+        raise QueryUnavailable(f"search is off until the embedder is fixed: {embedding.error}")
     try:
         vector = embedding.embed_query(text)
     except EmbedderError as error:
-        raise QueryError(f"the query could not be embedded: {error}") from None
+        raise QueryUnavailable(f"the query could not be embedded: {error}") from None
     try:
         points = embedding.qdrant.query(embedding.collection, search_body(vector, filters, size))
     except QdrantUnavailable as error:
-        raise QueryError(f"{error}. get and list still work.") from None
+        raise QueryUnavailable(f"{error}. get and list still work.") from None
     except QdrantError as error:
         log.warning("search failed: %s", error)
-        raise QueryError(f"search failed: {error}") from None
+        raise QueryUnavailable(f"search failed: {error}") from None
     if points is None:
-        raise QueryError(
+        raise QueryUnavailable(
             f"collection {embedding.collection} is not in Qdrant yet; the server creates it when "
             "Qdrant answers. get and list still work."
         )
@@ -189,7 +165,7 @@ def search(store, embedding, query, limit=None, **given):
         rows = store.memories_by_ids(list(scores))
         waiting = store.count_pending(embedding.collection)
     except StoreError as error:
-        raise QueryError(str(error)) from None
+        raise QueryUnavailable(str(error)) from None
     results = [{**rows[document_id], "score": score} for document_id, score in scores.items() if document_id in rows]
     return {"query": text, "filter": filters, "results": supersedes_first(results), "not_yet_searchable": waiting}
 
