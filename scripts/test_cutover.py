@@ -787,6 +787,128 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.assertTrue(self.bundle_exists(), "the bundle stays until a route exists")
 
 
+class SendToTest(ReviewPageCase):
+    """Send to: a session or note bundle can go to another server its route reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.studio = self.stub()
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'acme'\nread = ['studio']\n"
+        )
+
+    def approve(self, **form):
+        values = {"session_id": "s1", "tool": "claude-code", "kind": "learning", "domain": "code", "text": "the frontend caches tokens"}
+        values.update(form)
+        return self.post("/approve", **values)
+
+    def test_a_session_bundle_offers_the_routes_servers_home_first(self):
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertIn('<select name="server" data-send-to disabled>', page)
+        self.assertLess(page.index('<option value="acme" selected>'), page.index('<option value="studio">'))
+        self.assertIn('<fieldset data-identity="acme"><legend>As on acme</legend>', page)
+        self.assertIn('<fieldset data-identity="studio" disabled hidden><legend>As on studio</legend>', page)
+
+    def test_a_git_bundle_offers_no_choice(self):
+        self.bundle()
+        self.assertNotIn('<select name="server"', self.get())
+
+    def test_send_to_another_server_stores_it_there_and_says_so(self):
+        self.bundle(tool="claude-code")
+        status, page, url = self.approve(server="studio")
+        self.assertEqual(status, 200, page)
+        self.assertIn("to=studio", url)
+        self.assertIn("Approved and sent to studio.", page)
+        self.assertEqual(list(self.studio.rows), ["tester-learning-s1"])
+        self.assertEqual(self.server.rows, {})
+
+    def test_no_choice_goes_home(self):
+        self.bundle(tool="claude-code")
+        status, page, url = self.approve()
+        self.assertEqual(status, 200, page)
+        self.assertIn("Approved and sent to the server.", page)
+        self.assertEqual(list(self.server.rows), ["tester-learning-s1"])
+
+    def test_a_server_outside_the_route_is_refused(self):
+        self.bundle(tool="claude-code")
+        status, page, _ = self.approve(server="elsewhere")
+        self.assertEqual(status, 400)
+        self.assertIn("elsewhere isn&#x27;t one of", page)
+        self.assertTrue(self.bundle_exists(tool="claude-code"))
+
+    def test_a_memory_that_stores_a_commit_goes_home_only(self):
+        self.bundle(tool="claude-code")
+        status, page, _ = self.approve(server="studio", kind="change", commit=A)
+        self.assertEqual(status, 400)
+        self.assertIn("stores a commit goes to", page)
+        self.bundle()
+        status, page, _ = self.post("/approve", session_id="s1", tool="git", kind="change", domain="code", text="why", commit=A, server="studio")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.studio.rows, {})
+
+    def test_supersedes_is_checked_on_the_chosen_server(self):
+        self.bundle(tool="claude-code")
+        status, page, _ = self.approve(server="studio", supersedes="tester-learning-old")
+        self.assertEqual(status, 400)
+        self.assertIn("studio holds no memory tester-learning-old", page)
+        seeded = self.studio.post_memory({"kind": "learning", "domain": "code", "text": "old", "repo": REPO, "tool": "note",
+                                          "session_id": "old", "org": "Org", "team": "Team", "person": "tester",
+                                          "occurred_at": "2026-11-01T00:00:00+00:00"})
+        self.assertEqual(seeded[0], 201, seeded)
+        status, page, _ = self.approve(server="studio", supersedes="tester-learning-old")
+        self.assertEqual(status, 200, page)
+        self.assertEqual(self.studio.rows["tester-learning-s1"]["supersedes"], "tester-learning-old")
+
+    def test_the_page_sends_the_shown_identitys_server_so_an_edited_repo_id_cant_reroute(self):
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n"
+            "[[routes]]\nrepo = 'github.com/other/*'\nhome = 'studio'\n[[routes]]\nrepo = '*'\nhome = 'acme'\n"
+        )
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertIn('<input type="hidden" name="server" value="acme" data-home>', page)
+        self.assertNotIn('<select name="server"', page, "acme's route reads nothing else")
+        status, page, _ = self.approve(server="acme", remote_repo="github.com/other/x")
+        self.assertEqual(status, 400)
+        self.assertIn("acme isn&#x27;t one of github.com/other/x&#x27;s servers", page)
+        self.assertEqual((self.server.rows, self.studio.rows), ({}, {}))
+
+    def test_the_banner_names_a_home_that_isnt_the_default_server(self):
+        # Found by hand: a bundle with a Send to choice didn't put its home on the banner.
+        team = self.stub()
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{self.studio.url}'\n[servers.team]\nurl = '{team.url}'\n"
+            f"[[routes]]\nrepo = '{REPO}'\nhome = 'acme'\nread = ['studio']\n[[routes]]\nrepo = '*'\nhome = 'team'\n"
+        )
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertIn('<select name="server"', page)
+        self.assertIn(f"Connected to <code>{team.url}</code>", page)
+        self.assertIn(f"Also connected to <code>{self.server.url}</code>", page)
+        self.assertNotIn(f"<code>{self.studio.url}</code>", page, "a read server isn't on the banner")
+
+    def test_read_servers_stay_off_the_banner(self):
+        self.studio.close()
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertNotIn("Offline", page, "nothing goes to studio, so the banner doesn't name it")
+        self.assertNotIn('<select name="server"', page, "a read server that doesn't answer isn't offered")
+
+    def test_a_server_the_token_can_only_read_isnt_offered(self):
+        reader = self.stub(token="am_read", scopes=["read"])
+        (self.config / "servers.toml").write_text(
+            f"[servers.acme]\nurl = '{self.server.url}'\n[servers.studio]\nurl = '{reader.url}'\n"
+            "[[routes]]\nrepo = '*'\nhome = 'acme'\nread = ['studio']\n"
+        )
+        (self.config / "tokens").write_text(f"{reader.url} = am_read\n")
+        self.bundle(tool="claude-code")
+        page = self.get()
+        self.assertNotIn('<select name="server"', page)
+        self.assertNotIn("Also connected", page)
+
+
 class EmbedWrapperTest(unittest.TestCase):
     """scripts/embed with a docker on PATH that only records its arguments."""
 
