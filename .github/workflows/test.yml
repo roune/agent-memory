@@ -114,7 +114,7 @@ jobs:
           grep -q "Removed the old link" "$RUNNER_TEMP/install.out"
           "$UV_TOOL_BIN_DIR/agent-memory" --help > /dev/null
           "$UV_TOOL_DIR/roune-agent-memory/bin/python" -c "import agent_memory; print(agent_memory.__file__)" \
-            | grep -qx "$GITHUB_WORKSPACE/scripts/agent_memory.py"
+            | grep -qx "$GITHUB_WORKSPACE/scripts/agent_memory/__init__.py"
 
   homebrew:
     # The formula in packaging/homebrew, installed from this commit's sdist the
@@ -292,23 +292,23 @@ jobs:
                   'repo': 'github.com/example/ci', 'tool': 'git', 'session_id': f's{number}', 'org': 'CI', 'team': 'CI', 'person': 'ci',
                   'occurred_at': '2026-11-20T11:00:00+01:00', 'commits': []})
           "
-          python3 scripts/agent_memory.py migrate --dry-run | tee dry.txt
+          python3 scripts/agent_memory migrate --dry-run | tee dry.txt
           grep -q "memories: 3" dry.txt
-          if python3 scripts/agent_memory.py connect --url http://127.0.0.1:8765; then
+          if python3 scripts/agent_memory connect --url http://127.0.0.1:8765; then
             echo "connect without a token should fail"; exit 1
           fi
           test ! -e "$HOME/.config/agent-memory/servers.toml"
           test ! -e "$HOME/.config/agent-memory/tokens"
           docker exec published agent-memory-server token create --person ci --org CI --team CI --scopes read,write,admin | sed -n 2p \
-            | python3 scripts/agent_memory.py connect --url http://127.0.0.1:8765 --token-stdin
+            | python3 scripts/agent_memory connect --url http://127.0.0.1:8765 --token-stdin
           test "$(stat -c %a "$HOME/.config/agent-memory/servers.toml")" = 600
           test "$(stat -c %a "$HOME/.config/agent-memory/tokens")" = 600
-          python3 scripts/agent_memory.py route show github.com/example/ci | grep -q "home: default (http://127.0.0.1:8765)"
-          python3 scripts/agent_memory.py migrate | tee first.txt
+          python3 scripts/agent_memory route show github.com/example/ci | grep -q "home: default (http://127.0.0.1:8765)"
+          python3 scripts/agent_memory migrate | tee first.txt
           grep -q "verified: all 3 memories" first.txt
-          python3 scripts/agent_memory.py migrate | tee second.txt
+          python3 scripts/agent_memory migrate | tee second.txt
           grep -q "sent: 0 written, 3 already there or newer" second.txt
-          python3 scripts/agent_memory.py list --repo github.com/example/ci | python3 -c "
+          python3 scripts/agent_memory list --repo github.com/example/ci | python3 -c "
           import json, sys
           hits = json.load(sys.stdin)
           assert len(hits) == 3, hits

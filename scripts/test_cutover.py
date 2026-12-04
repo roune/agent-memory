@@ -36,7 +36,7 @@ import outbox
 import server_client
 from stub_server import SilentServer, StubServer
 
-CLI = [sys.executable, str(SCRIPTS / "agent_memory.py")]
+CLI = [sys.executable, str(SCRIPTS / "agent_memory")]
 REPO = "github.com/example/proj"
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 
@@ -61,10 +61,8 @@ class Case(unittest.TestCase):
         (self.config / "identity").write_text("org = Org\nteam = Team\nperson = tester\n", encoding="utf-8")
         patches = [
             mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_MEMORY_DIR": str(self.state)}),
-            # agent_memory reads HOME once, when it is imported.
-            mock.patch.object(agent_memory, "HOME", self.home),
             # The page and the hooks start a detached sync; in-process tests run it by hand.
-            mock.patch.object(agent_memory, "spawn_sync", lambda: None),
+            mock.patch.object(agent_memory.delivery, "spawn_sync", lambda: None),
         ]
         for patcher in patches:
             patcher.start()
@@ -401,7 +399,7 @@ class SyncTest(Case):
     def test_the_legacy_database_file_gets_one_warning(self):
         (self.config / "database").write_text("mode = shared\n", encoding="utf-8")
         err = io.StringIO()
-        with mock.patch.object(agent_memory, "_warned_legacy", False), contextlib.redirect_stderr(err):
+        with mock.patch.object(agent_memory.delivery, "_warned_legacy", False), contextlib.redirect_stderr(err):
             agent_memory.warn_legacy()
             agent_memory.warn_legacy()
         self.assertEqual(err.getvalue().count("no longer read"), 1)

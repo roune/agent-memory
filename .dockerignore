@@ -7,6 +7,7 @@
 !LICENSE
 !NOTICE
 !scripts/*.py
+!scripts/agent_memory/
 !scripts/agent_memory_server/
 !scripts/agent_memory_assets/
 scripts/test_*.py

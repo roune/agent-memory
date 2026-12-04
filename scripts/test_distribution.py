@@ -50,8 +50,8 @@ class NameTest(unittest.TestCase):
         self.assertIn(agent_memory_server.INSTALL_HINT, err.getvalue())
 
     def test_hook_bin_with_no_command_names_the_install(self):
-        with mock.patch.object(agent_memory, "BIN", Path("/nonexistent/bin/agent-memory")), mock.patch.object(
-            agent_memory.shutil, "which", return_value=None
+        with mock.patch.object(agent_memory.runtime, "BIN", Path("/nonexistent/bin/agent-memory")), mock.patch.object(
+            agent_memory.runtime.shutil, "which", return_value=None
         ), mock.patch.object(sys, "argv", ["python3"]):
             with self.assertRaises(SystemExit) as caught:
                 agent_memory.hook_bin()
@@ -65,14 +65,14 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), f"agent-memory {pyproject()['version']}")
 
     def test_without_an_install_it_reads_pyproject(self):
-        missing = agent_memory.importlib.metadata.PackageNotFoundError
-        with mock.patch.object(agent_memory.importlib.metadata, "version", side_effect=missing):
+        missing = agent_memory.runtime.importlib.metadata.PackageNotFoundError
+        with mock.patch.object(agent_memory.runtime.importlib.metadata, "version", side_effect=missing):
             self.assertEqual(agent_memory.cli_version(), pyproject()["version"])
         with mock.patch.object(agent_memory_server.importlib.metadata, "version", side_effect=missing):
             self.assertEqual(agent_memory_server.package_version(), pyproject()["version"])
 
     def test_an_install_wins_over_pyproject(self):
-        with mock.patch.object(agent_memory.importlib.metadata, "version", return_value="9.9.9") as lookup:
+        with mock.patch.object(agent_memory.runtime.importlib.metadata, "version", return_value="9.9.9") as lookup:
             self.assertEqual(agent_memory.cli_version(), "9.9.9")
         lookup.assert_called_once_with(agent_memory.DIST)
 
@@ -80,7 +80,7 @@ class VersionTest(unittest.TestCase):
 class WindowsGuardTest(Temp):
     def test_main_exits_2_with_the_wsl_message_and_writes_nothing(self):
         err = io.StringIO()
-        with mock.patch.object(agent_memory.os, "name", "nt"), mock.patch.object(
+        with mock.patch.object(agent_memory.cli.os, "name", "nt"), mock.patch.object(
             sys, "argv", ["agent-memory", "config", "."]
         ), contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
@@ -183,8 +183,8 @@ class LastingInstallTest(Temp):
 
     def test_python_dash_m_uses_the_agent_memory_on_path(self):
         found = self.base / "bin" / "agent-memory"
-        with mock.patch.object(agent_memory, "BIN", self.base / "none"), mock.patch.object(
-            agent_memory, "lasting_agent_memory", return_value=str(found)
+        with mock.patch.object(agent_memory.runtime, "BIN", self.base / "none"), mock.patch.object(
+            agent_memory.runtime, "lasting_agent_memory", return_value=str(found)
         ), mock.patch.object(sys, "argv", ["/site-packages/agent_memory.py", "install"]):
             self.assertEqual(agent_memory.hook_bin(), found)
 

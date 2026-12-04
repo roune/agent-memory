@@ -88,7 +88,10 @@ def record(old_root, new_root):
 def is_clone(path):
     """A checkout of this repo: the place the state lived before the move."""
     path = Path(path)
-    return (path / "bin" / "agent-memory").is_file() and (path / "scripts" / "agent_memory.py").is_file()
+    return (path / "bin" / "agent-memory").is_file() and (
+        (path / "scripts" / "agent_memory.py").is_file()
+        or (path / "scripts" / "agent_memory" / "__init__.py").is_file()
+    )
 
 
 def pending(old_root, new_root):

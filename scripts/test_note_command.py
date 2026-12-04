@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENT_MEMORY = ["python3", str(ROOT / "scripts" / "agent_memory.py")]
+AGENT_MEMORY = ["python3", str(ROOT / "scripts" / "agent_memory")]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 

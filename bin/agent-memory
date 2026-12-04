@@ -12,4 +12,4 @@ while [ -L "$self" ]; do
 done
 
 root=$(CDPATH= cd -- "$(dirname "$self")/.." && pwd)
-exec python3 "$root/scripts/agent_memory.py" "$@"
+exec python3 "$root/scripts/agent_memory" "$@"
