@@ -18,16 +18,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "agent_memory.py"
+SCRIPT = ROOT / "scripts" / "agent_memory"
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def load_module(name):
-    spec = importlib.util.spec_from_file_location(name, SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import agent_memory
+
+    return agent_memory
 
 
 def write_jsonl(path, entries):
@@ -168,8 +167,9 @@ class CaptureDatesTest(Base):
         self.assertEqual(bundle["ended_at"], "2026-08-01T10:20:00+00:00")
 
     def test_a_large_transcript_is_read_at_its_head_and_tail(self):
+        from unittest import mock
+
         module = load_module("agent_memory_times_test")
-        module.TRANSCRIPT_TIME_WINDOW = 256
         path = self.root / "big.jsonl"
         pad = [{"type": "progress", "pad": "x" * 40} for _ in range(20)]
         # A time in the middle, outside both windows, would change the answer if it were read.
@@ -181,15 +181,17 @@ class CaptureDatesTest(Base):
             + pad
             + [{"type": "assistant", "timestamp": "2026-07-01T05:00:00Z"}],
         )
-        self.assertGreater(path.stat().st_size, 2 * module.TRANSCRIPT_TIME_WINDOW)
-        self.assertEqual(
-            module.transcript_times(path),
-            ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
-        )
+        with mock.patch.object(module.session_capture, "TRANSCRIPT_TIME_WINDOW", 256):
+            self.assertGreater(path.stat().st_size, 2 * module.session_capture.TRANSCRIPT_TIME_WINDOW)
+            self.assertEqual(
+                module.transcript_times(path),
+                ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
+            )
 
     def test_a_huge_last_line_widens_the_tail_window(self):
+        from unittest import mock
+
         module = load_module("agent_memory_huge_line_test")
-        module.TRANSCRIPT_TIME_WINDOW = 256
         path = self.root / "huge.jsonl"
         pad = [{"type": "progress", "pad": "x" * 40} for _ in range(10)]
         write_jsonl(
@@ -198,11 +200,12 @@ class CaptureDatesTest(Base):
             + pad
             + [{"type": "assistant", "timestamp": "2026-07-01T05:00:00Z", "result": "y" * 900}],
         )
-        self.assertGreater(path.stat().st_size, 2 * module.TRANSCRIPT_TIME_WINDOW)
-        self.assertEqual(
-            module.transcript_times(path),
-            ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
-        )
+        with mock.patch.object(module.session_capture, "TRANSCRIPT_TIME_WINDOW", 256):
+            self.assertGreater(path.stat().st_size, 2 * module.session_capture.TRANSCRIPT_TIME_WINDOW)
+            self.assertEqual(
+                module.transcript_times(path),
+                ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
+            )
 
     def test_auto_approve_keeps_to_the_first_capture_not_the_transcript_start(self):
         """A resumed transcript can start long before this session id was first seen."""
@@ -253,10 +256,12 @@ class CaptureDatesTest(Base):
 
 class ReviewPageTest(Base):
     def page(self, item):
+        from unittest import mock
+
         module = load_module("agent_memory_page_test")
-        module.HOME = self.home
         os.environ["AGENT_MEMORY_DIR"] = str(self.store)
-        page = module.render_page([item], True)
+        with mock.patch.object(module.runtime, "HOME", self.home):
+            page = module.render_page([item], True)
         return module, page, page.split('action="/approve"', 1)[1].split("</form>", 1)[0]
 
     def item(self, **extra):
@@ -365,16 +370,18 @@ class ReviewQueueGitCallsTest(Base):
         (folder / "bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
 
     def offered(self, include_all=False):
+        from unittest import mock
+
         module = load_module("agent_memory_queue_git_calls_test")
         calls = []
-        real = module.git
+        real = module.runtime.git
 
         def counting(command, cwd):
             calls.append(command[1] if command[0] == "git" else command[0])
             return real(command, cwd)
 
-        module.git = counting
-        items = module.offered(include_all)
+        with mock.patch.object(module.runtime, "git", counting):
+            items = module.offered(include_all)
         return sorted(item["session_id"] for item in items), calls
 
     def test_pinned_bundles_need_no_git(self):

@@ -800,7 +800,7 @@ class EditorFilesTest(SetupCase):
 
         before = state()
         self.deps.interactive = lambda: True
-        with mock.patch.object(agent_memory, "HOME", self.home):
+        with mock.patch.object(agent_memory.runtime, "HOME", self.home):
             self.deps.present_tools = agent_memory.present_tools
             for answer in ("y", "n", ""):
                 self.answers = [answer]
@@ -815,7 +815,7 @@ class WiringTest(SetupCase):
 
     def test_a_yes_runs_connect_editor_for_those_tools_which_asks_again(self):
         seen = []
-        with mock.patch.object(agent_memory, "connect_editors", lambda args: seen.append(args) or 0):
+        with mock.patch.object(agent_memory.commands.routing, "connect_editors", lambda args: seen.append(args) or 0):
             self.assertEqual(agent_memory.connect_found_editors(["claude-code", "cursor"]), 0)
         (args,) = seen
         self.assertEqual(args.editor, "claude-code,cursor")
@@ -841,13 +841,13 @@ class WiringTest(SetupCase):
         # AGENT_MEMORY_DIR keeps main()'s one-time state move away from this checkout; it doesn't move the folder.
         env = dict(os.environ, PATH="/usr/bin:/bin", AGENT_MEMORY_DIR=str(self.base / "state"))
         done = subprocess.run(
-            [sys.executable, str(SCRIPTS / "agent_memory.py"), "setup", "--print-dir"], env=env, text=True, capture_output=True
+            [sys.executable, str(SCRIPTS / "agent_memory"), "setup", "--print-dir"], env=env, text=True, capture_output=True
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, f"{self.folder}\n")
 
     def test_help_names_the_flags(self):
-        done = subprocess.run([sys.executable, str(SCRIPTS / "agent_memory.py"), "setup", "--help"], text=True, capture_output=True)
+        done = subprocess.run([sys.executable, str(SCRIPTS / "agent_memory"), "setup", "--help"], text=True, capture_output=True)
         for flag in ("--dir", "--force", "--no-input", "--print-dir", "--name", "--port", "--list"):
             self.assertIn(flag, done.stdout)
 

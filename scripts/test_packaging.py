@@ -73,13 +73,23 @@ class Temp(unittest.TestCase):
 
 class ModulesTest(unittest.TestCase):
     def test_every_module_the_cli_runs_is_packaged(self):
-        # A module left out of py-modules works from a clone and fails in every install.
+        # A module or subpackage left out of pyproject works from a clone and fails in every install.
         with open(ROOT / "pyproject.toml", "rb") as handle:
-            packaged = set(tomllib.load(handle)["tool"]["setuptools"]["py-modules"])
+            setuptools_cfg = tomllib.load(handle)["tool"]["setuptools"]
+        packaged = set(setuptools_cfg["py-modules"])
         here = {path.stem for path in SCRIPTS.glob("*.py")}
         not_shipped = {"stub_server", "server_doubles"} | {name for name in here if name.startswith("test_")}
         self.assertEqual(sorted(here - not_shipped - packaged), [])
         self.assertEqual(sorted(packaged - here), [])
+
+        packaged_pkgs = set(setuptools_cfg["packages"])
+        found_pkgs = {
+            ".".join(path.parent.relative_to(SCRIPTS).parts)
+            for path in SCRIPTS.rglob("__init__.py")
+            if "__pycache__" not in path.parts
+        }
+        self.assertEqual(sorted(found_pkgs - packaged_pkgs), [])
+        self.assertEqual(sorted(packaged_pkgs - found_pkgs), [])
 
 
 class RootTest(Temp):
@@ -239,6 +249,11 @@ def make_clone(base):
     for path in SCRIPTS.glob("*.py"):
         if not path.name.startswith("test_"):
             shutil.copy2(path, clone / "scripts" / path.name)
+    shutil.copytree(
+        SCRIPTS / "agent_memory",
+        clone / "scripts" / "agent_memory",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     return clone
 
 
@@ -613,7 +628,8 @@ class PackagedComposeTest(unittest.TestCase):
             packages = tomllib.load(handle)["tool"]["setuptools"]["packages"]
         lines = (ROOT / ".dockerignore").read_text().splitlines()
         for package in packages:
-            self.assertIn(f"!scripts/{package}/", lines)
+            top = package.split(".")[0]
+            self.assertIn(f"!scripts/{top}/", lines)
 
 
 class ComposeFilesTest(unittest.TestCase):

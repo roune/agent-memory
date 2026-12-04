@@ -51,7 +51,6 @@ agent-memory-server = "agent_memory_server:main"
 # Modules stay in scripts/, so the test command does not change.
 package-dir = { "" = "scripts" }
 py-modules = [
-    "agent_memory",
     "editors",
     "embed",
     "embedder",
@@ -68,7 +67,14 @@ py-modules = [
 ]
 # The server. Its HTTP parts import Starlette from the server extra; the rest
 # is standard library, so the plain-python3 suite tests it too.
-packages = ["agent_memory_server", "agent_memory_assets"]
+packages = [
+    "agent_memory",
+    "agent_memory.commands",
+    "agent_memory.hooks",
+    "agent_memory.review_ui",
+    "agent_memory_server",
+    "agent_memory_assets",
+]
 
 [tool.setuptools.package-data]
 # The compose file the CLI writes for `agent-memory setup`.

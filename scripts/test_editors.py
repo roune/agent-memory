@@ -68,7 +68,6 @@ class Case(unittest.TestCase):
         self.config.mkdir(parents=True)
         for patcher in (
             mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_MEMORY_DIR": str(Path(self.tmp.name) / "state")}),
-            mock.patch.object(agent_memory, "HOME", self.home),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -352,7 +351,7 @@ class PrintTest(Base):
 
     def test_the_printed_claude_command_quotes_a_folder_with_a_space(self):
         command = Path("/Users/some one/.local/bin/agent-memory")
-        with mock.patch.object(agent_memory, "hook_bin", return_value=command):
+        with mock.patch.object(agent_memory.runtime, "hook_bin", return_value=command):
             code, out = self.run_cli("connect", "--editor", "claude-code", "--print")
         self.assertEqual(code, 0, out)
         self.assertIn("-- '/Users/some one/.local/bin/agent-memory' mcp", out)
@@ -526,8 +525,8 @@ class RepointTest(Base):
     def test_install_names_the_entries_it_moves_and_the_file_it_couldnt(self):
         self.break_codex()
         moved = Path("/opt/homebrew/bin/agent-memory")
-        with mock.patch.object(agent_memory, "hook_bin", return_value=moved), mock.patch.object(
-            agent_memory, "present_tools", return_value=["cursor"]
+        with mock.patch.object(agent_memory.runtime, "hook_bin", return_value=moved), mock.patch.object(
+            agent_memory.hooks.editors, "present_tools", return_value=["cursor"]
         ):
             code, out = self.run_cli("install", "--yes")
         self.assertEqual(code, 0, out)
@@ -537,7 +536,7 @@ class RepointTest(Base):
         self.assertEqual(self.cursor()["mcpServers"]["agent-memory"], stdio(str(moved)))
 
     def test_install_doesnt_mention_an_entry_it_never_wrote(self):
-        with mock.patch.object(agent_memory, "present_tools", return_value=["cursor"]):
+        with mock.patch.object(agent_memory.hooks.editors, "present_tools", return_value=["cursor"]):
             code, out = self.run_cli("install", "--yes")
         self.assertEqual(code, 0, out)
         self.assertNotIn("MCP entry", out)
@@ -547,7 +546,7 @@ class CommandTest(Base):
     def test_a_command_outside_the_bmp_is_written_as_valid_toml(self):
         command = Path("/Users/someone/\U0001f9e0/bin/agent-memory")
         self.seed()
-        with mock.patch.object(agent_memory, "hook_bin", return_value=command):
+        with mock.patch.object(agent_memory.runtime, "hook_bin", return_value=command):
             code, out = self.run_cli("connect", "--editor", "claude-code,cursor,codex", "--yes")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.codex()["mcp_servers"]["agent-memory"], stdio(str(command)))

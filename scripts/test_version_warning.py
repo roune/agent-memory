@@ -90,8 +90,8 @@ class ReviewWarningTest(Case):
         with (
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
-            mock.patch.object(agent_memory, "cli_version", lambda: CLI_VERSION),
-            mock.patch.object(agent_memory, "ThreadingHTTPServer", side_effect=OSError),
+            mock.patch.object(agent_memory.runtime, "cli_version", lambda: CLI_VERSION),
+            mock.patch.object(agent_memory.review_ui.server, "ThreadingHTTPServer", side_effect=OSError),
             self.assertRaises(SystemExit),
         ):
             agent_memory.review(argparse.Namespace(port=0))

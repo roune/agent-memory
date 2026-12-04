@@ -460,7 +460,7 @@ class CommandTest(McpCase):
         env.pop("CLAUDE_PROJECT_DIR", None)
         line = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "repos", "arguments": {"project": str(clone / "src")}}}
         done = subprocess.run(
-            [sys.executable, str(SCRIPTS / "agent_memory.py"), "mcp"], input=json.dumps(line) + "\n",
+            [sys.executable, str(SCRIPTS / "agent_memory"), "mcp"], input=json.dumps(line) + "\n",
             env=env, cwd=str(clone / "src"), capture_output=True, text=True, timeout=60,
         )
         found = json.loads(json.loads(done.stdout)["result"]["content"][0]["text"])
@@ -477,7 +477,7 @@ class CommandTest(McpCase):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "deploy", "project": ACME}}},
         ]
         done = subprocess.run(
-            [sys.executable, str(SCRIPTS / "agent_memory.py"), "mcp"],
+            [sys.executable, str(SCRIPTS / "agent_memory"), "mcp"],
             input="".join(json.dumps(line) + "\n" for line in lines),
             env=env,
             cwd=str(self.home),
