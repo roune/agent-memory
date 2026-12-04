@@ -189,6 +189,7 @@ def create_app(settings, store, embedding, retry_seconds=None):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            embedding.qdrant.close()
             store.close()
 
     async def health(request):
