@@ -229,7 +229,7 @@ docker compose exec server agent-memory-server owner add --email miguel@acme.com
 
 That person's first sign-in completes it. The org named here is the server's: every member writes as it, as every hand-made token does today.
 
-The host commands keep working when the provider doesn't, so a server whose sign-in is broken can still be fixed: `owner add`, `owner list`, `owner remove`, `token create` and `token revoke`.
+The host commands keep working when the provider doesn't, so a server whose sign-in is broken can still be fixed: `owner add`, `owner list`, `owner remove`, `member rebind`, `token create` and `token revoke`.
 
 ### Members and roles
 
@@ -244,6 +244,14 @@ The host commands keep working when the provider doesn't, so a server whose sign
 Every member has a person name, an email, a role, a team, and the other teams they may write as. Every token reads every memory on the server, whatever the role, as today.
 
 The `signin_identity` table binds the provider's `(iss, sub)` to a member at their first sign-in. A later sign-in with the same `sub` gets the same person, even after an email change.
+
+**A recreated account needs a rebind.** When an organization deletes someone's account at the provider and creates it again, the new account has a new `sub`.
+- Its sign-in is refused, even with the same email. The refusal says an admin must rebind the member.
+- An admin rebinds them with `agent-memory-server member rebind --email miguel@acme.com` on the host, or Reconnect sign-in on the panel's Members page.
+- A rebind drops the old binding and keeps the person, role, team and tokens. The next sign-in with that verified email binds the new `sub`.
+- The old `sub` is refused from then on.
+- Rebind is for the same person only. When an email has passed to someone else, the admin removes the old member and invites the new person under another name, so they don't write as the old one.
+- The first owner is rebound only on the host.
 
 ### Sign-in settings, in the panel
 
@@ -276,6 +284,7 @@ At every sign-in the server checks:
   - Under Automatic, a newcomer joins with the role and team from the group mappings, or else the defaults.
   - With group mappings on, each sign-in sets the person's role and team from their groups, and a person in no mapped group is refused. The first owner is exempt, so a mapping mistake can't lock the server out.
   - A removed member is refused, under both settings, until an admin invites them again.
+  - A member's email with a `sub` other than the bound one is refused until an admin [rebinds them](#members-and-roles).
 - **The person name:**
   - A name already bound to another `sub`, such as `miguel` for both miguel@acme.com and miguel@acme.co.uk, is refused. The refusal tells an admin to invite this person under another name.
   - A name that already has hand-made tokens is refused until an admin invites that email under that name. That keeps the protection `--same-person` gives today.
@@ -390,6 +399,7 @@ At `/admin` on a team server with sign-in on. Pages are plain HTML forms, built 
   - Invite: an email, a person name, a role and a team. No mail is sent; the person signs in when told to.
   - Change a role or team, for one person or several.
   - Sign out everywhere: revoke their tokens and sessions, and keep them a member.
+  - Reconnect sign-in: rebind a member whose provider account was recreated. Owners may rebind anyone but the first owner; admins, Members and Readers.
   - Remove: the same, and block their sign-in until they're invited again.
 - **Tokens.**
   - Every active token: person, source, label, scopes, resource, created, ends, last used. Revoke any.
@@ -464,6 +474,7 @@ The confirmation and consent pages, `/oauth/code`, the panel and the account pag
 
 - **Removing someone from Google or Okta doesn't end their tokens.** It stops new provider sign-ins. For up to an hour after their last provider sign-in, a live browser session can still mint new tokens. Removing them in the panel ends every token and session at once. With no maximum lifetime, a token someone chose to keep `never` lasts until one of those happens. The Tokens page shows each token's age and last use.
 - **A grant plus a live session lets any web page start an authorization that needs no click,** for a client the person already approved. The code still goes only to that client's approved redirect URI. That redirect URI is the boundary.
+- **A rebind trusts the provider's verified email once.** Whoever signs in next with that email becomes the member. The admin rebinds only after checking it is the same person.
 - **A process that runs as the person can read their token,** as today.
 - **The consent page is the only check on a new client.** Anyone can publish a metadata document; only a person who approves it gives it a token. An admin can block a client, or allow only listed ones.
 - **An owner can do anything,** including create a token for any person. The audit log records it.
@@ -529,7 +540,7 @@ They're built in that order. MCP sign-in for the editors (S3a, S3b) comes before
   - Every check in [Sign-in settings](#sign-in-settings-in-the-panel) after the code exchange, with roles mapped to scopes.
   - `caller()` reads the member's current role and team for every token from sign-in.
   - Sign-in tokens skip the one-top-level-token guard.
-  - `agent-memory-server owner add`, `owner list`, `owner remove` and `member list` on the host.
+  - `agent-memory-server owner add`, `owner list`, `owner remove`, `member list` and `member rebind` on the host.
   - Every sign-in, refusal, and token created or revoked goes to `audit`.
 - **Tests:**
   - An in-process fake provider, with discovery, JWKS and a token endpoint, signing with a key generated per test run. The tests call the sign-in checks directly; S2b adds the routes.
@@ -545,6 +556,7 @@ They're built in that order. MCP sign-in for the editors (S3a, S3b) comes before
     - a person in no mapped group, with the first owner exempt;
     - a removed member refused under both settings.
   - Names: a person name bound to another `sub`, a name with hand-made tokens, and a name with `/`.
+  - A recreated account: a new `sub` with a member's email is refused. After `member rebind`, it signs in as the same person with the same tokens, and the old `sub` is refused.
   - Roles:
     - A group change between two sign-ins.
     - A Member made a Reader can't write with the token they already hold.
@@ -590,6 +602,7 @@ They're built in that order. MCP sign-in for the editors (S3a, S3b) comes before
   - An Admin can't change an owner, an admin or a setting. Nobody can demote or remove the first owner from the panel.
   - A POST with no one-time value, the wrong one, or another `Origin` gets 403.
   - Removing a member revokes their tokens and sessions, and refuses their next sign-in.
+  - Reconnect sign-in: an Admin can't rebind an owner or an admin, nobody can rebind the first owner from the panel, and every rebind is in the audit log.
   - A demotion applies at the next request, in the panel and to the tokens they hold.
   - Sessions:
     - A session expires after eight hours.
