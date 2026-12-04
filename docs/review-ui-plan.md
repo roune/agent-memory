@@ -59,7 +59,7 @@ All of it lives in one 30-line `<style>` inside the `PAGE` string (`scripts/agen
 Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. `review.css` owns the look: type scale, colour, surfaces and layout. The critique's verdict was that Pico used as a theme held the page back, and that Pico used this way works.
 
 - **Pico is never edited.** Overrides go in `review.css`, which has no `!important`.
-- **Pico is beaten by scope, not by force.** These are the collisions the concepts hit, and what to do about each:
+- **Pico is beaten by scope, not by force.** These are the collisions the concepts and the plan's review hit, and what to do about each:
 
   | Pico rule | What it broke | What `review.css` does |
   |---|---|---|
@@ -69,6 +69,7 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | `[type=radio]:disabled` sets opacity 0.5 | The hidden radio of a disabled option showed through | The rule that hides the radios names `:disabled` too |
   | `.outline` hover, at (0,4,0) | A red Reject turned green on hover | The rules are scoped as `.bundle > footer button.outline.reject` |
   | Pico's theme block sets `--pico-card-box-shadow` | Setting it on `:root` didn't remove the seven-layer shadow | `article.bundle { box-shadow: none }` |
+  | Pico's theme blocks set every `--pico-*` colour, such as `--pico-muted-color`, at (0,2,0) (`:root:not([data-theme])`) | A `:root` override of the dark muted grey lost, and the side column stayed at 4.34:1 | `:root:root`, after Pico, at (0,2,0), for any `--pico-*` colour we change |
   | Pico's root font size grows to 131.25% on wide screens | The page grew on a big monitor | `--pico-font-size: 87.5%`, later in the cascade, holds 14px at every width |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
@@ -121,7 +122,7 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   | warn | `#b25e00` | `#f2c46b` | Queued, offline, long note |
   | ok | `#12915f` | `#2fcf8f` | Connected dot, done icon |
 
-  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1. White on jade is 5.39:1, light warn 4.67:1, and drop at least 6.18:1 in both themes. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
+  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1, light warn 4.67:1, and drop at least 6.18:1 in both themes. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
 - **Surfaces.** Cards have a 1px border, a 10px radius and no shadow. Controls have a 6px radius.
 - **Icons.** Four inline SVG symbols in the page, for a commit, a pull request, an agent session and a check. No icon font.
 - **Layout.**
@@ -171,14 +172,18 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - `review.js`, the page script moved out of the `PAGE` string.
 
   `agent_memory_assets/__init__.py` pins `PICO_VERSION = "2.1.1"` and `PICO_SHA256`, as it already pins the compose image. NOTICE gains one line naming Pico, its version, its licence and the licence file.
-- **Served from the review server.** `ReviewHandler.do_GET` answers `/assets/<name>` for those four names only, read with `importlib.resources`. Any other name is a 404, and no part of the URL becomes a filesystem path. The answers get the same Host check, a `text/css` or `text/javascript` type, and a `?v=<cli version>` in the page's links, so an upgrade isn't hidden by the browser cache. The page stays small and the browser caches Pico's 83 KB. Everything is local, so the page still opens offline.
+  `pyproject.toml`'s `package-data` names all four (it lists files by name, `pyproject.toml:76`), and CI's wheel and sdist checks list them too (`.github/workflows/test.yml:42-44`), since Homebrew builds from the sdist.
+- **Served from the review server.** `ReviewHandler.do_GET` answers `/assets/<name>` for those four names only, read with `importlib.resources`. Any other name is a 404, and no part of the URL becomes a filesystem path.
+  - **Headers.** The answers get the same Host check, a `text/css` or `text/javascript` type, and `Cache-Control: max-age=31536000, immutable`. `_send` sets no caching header today, so without one the browser would fetch Pico's 83 KB on every load.
+  - **Cache busting.** The page links each file with `?v=` and the first 12 characters of the file's own SHA-256, not the CLI version. An edit to `review.css` in a clone then reaches the browser at once, though the version doesn't change.
+  - The page stays small, and everything is local, so it still opens offline.
 - **`render_page` splits** into small functions: the bar, the bundle header, the source, the note, the side column, and the footer. Still f-strings and `html.escape`; no template engine.
 - **The bar:**
   - The product name.
   - **Queue (n)** and **All inbox (n)** as tabs: links to `/` and `/?all=1`, the current one marked with `aria-current`. They replace the lead sentence and the "Show the hidden sessions" link at the bottom (`agent_memory.py:2865`). Each tab's `title` says what it holds.
   - **All inbox says why a bundle is hidden.** A bundle the queue hides (not pinned, and nothing on its default branch since the session started touches its files) gets a "Not on main yet" badge, named after its default branch. Its source shows `agent-memory keep <id>`, which pins it into the queue. Marking them takes the same `landed` check the queue already runs, once per unpinned bundle; pinned bundles still cost no git.
   - A chip for the home server, one for each other server, and one for the outbox. Each has a dot `<span>`, its detail in `data-tooltip`, and `tabindex="0"` so the tooltip reaches the keyboard. The detail is also the chip's `aria-label`, because a tooltip isn't announced.
-- **The done message** is one line with a check icon and `role="status"`. Failed items stay a bordered panel, because they carry commands to run.
+- **The done message** is one line in the bar, with a check icon and `role="status"`, so it stays in view when the page opens at the next bundle. Failed items stay a bordered panel, because they carry commands to run.
 - **The bundle header:**
   - The remote id's `owner/name`, with the local path beside it in muted mono.
   - The source as a badge with its icon: the tool's name, such as "Claude Code", or "git" for a land or hook bundle.
@@ -200,6 +205,7 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - **Closed,** its summary shows Org, Team, Person, Repo and When as a key-value list.
   - **Open,** it shows the inputs. With a token they are the allowed-orgs and allowed-teams selects, and person read-only, as today.
   - **It opens by itself** when a value needs attention: a blank organization, team or person when auth is off, or a blank remote repo id.
+  - **With Send to,** each server has its own identity fieldset, as `send_to_fields` renders them today. Filed under holds all of them, the summary shows the chosen server's, and "opens by itself" judges home's, the one sent without JS. When the select changes, the page script switches the summary and opens Filed under if the chosen server's values need attention.
   - The page script refreshes the summary when an input changes. Without JS the summary shows the values the page loaded with, as the long-text note does today.
 - **Linked record** is a second `<details>`, open when any of its fields has a value. Its fields sit in a `div` so they pair up.
 - **The footer** sticks to the bottom of the window while its bundle is in view, so Approve stays in reach on a long card or a phone:
@@ -208,14 +214,19 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - Reject is a neutral outline button that turns red on hover, and Approve is Pico's primary button.
   - The Reject form stays separate and empty but for its hidden fields, and its button uses `form="reject-…"`, so a Reject never sends the Approve fields.
 - **Submitting shows it.** On submit the page script sets `aria-busy="true"` on the button, which Pico draws as a spinner, and disables both buttons, so a double click can't approve twice.
-- **After Approve or Reject, the page opens at the next bundle,** through a fragment on the 303's `Location`, instead of at the top.
-- **And it stays on the tab it came from.** Today the redirect is `/?done=…` (`agent_memory.py:2978`) and every error page's Back link is `/`, so an Approve from All inbox lands on Queue. On All inbox, the forms post to `/approve?all=1` and `/reject?all=1`. The handler already routes on the path alone, so the posted fields don't change. The redirect and the Back links keep `all=1`.
+- **After Approve or Reject, the page opens at the next bundle,** through a fragment on the 303's `Location`, instead of at the top:
+  - **The page names the next bundle.** Each form's action carries `next=<anchor>`, the id of the bundle after it, written when the page renders. Working it out on the server would mean another `offered()` per POST, and so git for every unpinned bundle, the cost PR #51 removed.
+  - **The handler checks it.** `next` must match `[A-Za-z0-9_-]+` before it goes into `Location`, because http.server doesn't check header values. Anything else is dropped, and the page opens at the top.
+  - **The anchor clears the bar.** Each bundle has `scroll-margin-top` for the sticky bar.
+  - **The done message stays in view.** It sits in the sticky bar, not above the first bundle, so a jump to the next bundle can't scroll "queued: the server didn't answer" away. A page load doesn't announce `role="status"`, so R3's review checks what a screen reader says after the redirect.
+- **And it stays on the tab it came from.** Today the redirect is `/?done=…` (`agent_memory.py:2978`) and every error page's Back link is `/`, so an Approve from All inbox lands on Queue. On All inbox, the forms post to `/approve?all=1&next=…` and `/reject?all=1&next=…`. The handler already routes on the path alone, so the posted fields don't change. The redirect and the Back links keep `all=1`.
 - **States:**
   - **Empty:** what fills the inbox, with the commands. A hook files sessions, and `agent-memory land <repo>` files default-branch commits.
   - **Offline:** the server's chip turns amber, and each footer says the note will queue.
+  - **Not configured:** there is no home server, so no home chip. A red chip says no server is set up and names the command that sets one, and each footer says Approve and Reject need a server, as the banner does today (`agent_memory.py:2570`).
   - **Failed:** a bordered panel, each item with its error and each command in its own block.
   - **Long note:** an amber line under the note, which keeps `aria-live`.
-- **A long queue.** Over five bundles, an index sits above them: one row per bundle, with repo, kind dot and time, linking to it. `j` and `k` move between bundles, and no key approves or rejects.
+- **A long queue.** Over five bundles, an index sits above them: one row per bundle, with repo, kind dot and time, linking to it. `j` and `k` move between bundles, and no key approves or rejects. They do nothing while focus is in an input, a textarea, a select or anything editable, or while a modifier key is held, so typing "j" in the note never jumps away (WCAG 2.1.4).
 - **Error pages** (the 400 and 409 answers) link the same stylesheets and keep their Back link.
 - **Accessibility.** Real `<label>`s, visible focus on every control including the segmented ones, AA contrast in both themes as measured above, and `prefers-reduced-motion` respected.
 
@@ -241,10 +252,10 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
   - The vendored file's SHA-256 matches `PICO_SHA256`, so nobody edits Pico by hand.
   - `review.css` has no `!important`.
   - None of the served CSS has `@import`, `@font-face` or a remote `url()`, so the page never reaches the network.
-  - The built wheel holds all four files (`test_packaging.py`).
-  - The route serves each of them with its type, refuses any other name with a 404 (`../`, encoded slashes, `/assets/` alone), and keeps the Host check.
-  - The page links both stylesheets, with the version.
-  - The existing page tests pass unchanged.
+  - `pyproject.toml`'s `package-data` names all four files, and CI's wheel and sdist checks (`.github/workflows/test.yml:42-44`) look for each of them. `test_packaging.py` builds no wheel, so the check lives there.
+  - The route serves each of them with its type and `Cache-Control`, refuses any other name with a 404 (`../`, encoded slashes, `/assets/` alone), and keeps the Host check.
+  - The page links both stylesheets and the script, each with its own content hash in `?v=`.
+  - The page tests that assert on the inline script (`test_capture_review_fixes.py:303-304`) assert on `review.js` instead. The other page tests pass unchanged.
 - **`scripts/release-check`:** fails when the Pico file doesn't match its pin.
 
 ### PR R2: The bar and the bundle sheet
@@ -254,7 +265,8 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 - The source, including the commit list with radios for a session bundle with several candidates.
 - The note with its label, the side column with Filed under and Linked record folded, and the sticky footer with Send to.
 - **Tests:**
-  - The Approve form, with the footer's Send to, still posts every field it posts today.
+  - The Approve form, with the footer's Send to, still posts every field it posts today. A small `html.parser` helper in the tests collects the controls a form submits: its own, plus those joined to it with `form=`, skipping disabled controls and those in a disabled fieldset.
+  - The exact-markup asserts in `test_cutover.py` move with the markup; what they check stays.
   - The Reject button belongs to the Reject form, and that form holds only `session_id` and `tool`.
   - Filed under opens when a value needs attention, and Linked record when a field has a value.
   - A time renders with its ISO value in `datetime`.
@@ -271,7 +283,8 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 - **Tests:**
   - A bundle without commits shows Change disabled, with its reason.
   - The checked radio matches today's default kind and domain.
-  - The redirect names the next bundle.
+  - The redirect names the next bundle from the form's `next`, and a `next` that isn't `[A-Za-z0-9_-]+` is dropped.
+  - No POST runs `offered()`.
   - An Approve, a Reject and an error page from All inbox all lead back to `/?all=1`, and from Queue to `/`.
 
 ### PR R4: States and long queues
@@ -279,7 +292,7 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 - The empty, offline, failed and long-note states, and styled error pages.
 - The index over five bundles, and `j` and `k`.
 - **Tests:**
-  - Each state renders from its status: no bundles, an unreachable server, a failed item, a long note.
+  - Each state renders from its status: no bundles, no server configured, an unreachable server, a failed item, a long note.
   - The index appears at six bundles and not at five.
   - An error page links the stylesheets.
 - **Docs:** the review page in the README, and a screenshot in `docs/images/` if Miguel wants one there.
@@ -302,4 +315,4 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 ## Questions for Miguel
 
 1. Is the note in sans, as the critique proposed, fine, or should it stay in serif?
-2. Are `j` and `k` for moving between bundles welcome? The earlier drafts had no keys at all.
+2. Are `j` and `k` for moving between bundles welcome? The earlier drafts had no keys at all. They only move, and only when you aren't typing.
