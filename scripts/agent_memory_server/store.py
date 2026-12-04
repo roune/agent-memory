@@ -22,9 +22,11 @@ from store_core import (
     StoreError,
     _commits_by_id,
     _sha,
+    _sync_fts,
     _text,
     _write_commits,
     document_from_row,
+    fts_query,
     hit_from_row,
     normalize_document,
     utc_now,
@@ -96,6 +98,7 @@ class ServerStore(Store):
                 [*(row[name] for name in COPY_COLUMNS), written_by],
             )
             _write_commits(connection, row["id"], row["commits"])
+            _sync_fts(connection, row, is_insert=True)
             old = None
             if row["supersedes"]:
                 old = connection.execute(
@@ -143,6 +146,7 @@ class ServerStore(Store):
                 cursor = connection.execute(sql, [*(row[name] for name in COPY_COLUMNS), written_by])
                 if cursor.rowcount:
                     _write_commits(connection, row["id"], row["commits"])
+                    _sync_fts(connection, row)
                     written += 1
                     continue
                 held = connection.execute("SELECT updated_at FROM memory WHERE id = ?", (row["id"],)).fetchone()
@@ -192,22 +196,88 @@ class ServerStore(Store):
             ).fetchone()[0]
 
     def mark_embedded_in(self, collection, pairs):
-        """Record that the collection holds these rows, unless a row changed since it was read."""
+        """Record that the collection holds these rows, unless a row changed since it was read.
+
+        Each entry is (memory_id, updated_at) or (memory_id, updated_at, chunk_count).
+        """
         if not pairs:
             return
 
         def work(connection):
-            for memory_id, updated_at in pairs:
+            for entry in pairs:
+                if len(entry) == 3:
+                    memory_id, updated_at, chunk_count = entry
+                else:
+                    memory_id, updated_at = entry
+                    chunk_count = 1
                 connection.execute(
                     """
-                    INSERT INTO memory_embedding (memory_id, collection, updated_at)
-                    SELECT id, ?, updated_at FROM memory WHERE id = ? AND updated_at = ?
-                    ON CONFLICT(memory_id, collection) DO UPDATE SET updated_at = excluded.updated_at
+                    INSERT INTO memory_embedding (memory_id, collection, updated_at, chunk_count)
+                    SELECT id, ?, updated_at, ? FROM memory WHERE id = ? AND updated_at = ?
+                    ON CONFLICT(memory_id, collection) DO UPDATE SET
+                      updated_at = excluded.updated_at,
+                      chunk_count = excluded.chunk_count
                     """,
-                    (collection, memory_id, updated_at),
+                    (collection, max(int(chunk_count), 1), memory_id, updated_at),
                 )
 
         self._transaction(work, "could not mark embedded")
+
+    def expected_points(self, collection):
+        """(embedded_rows, total_chunk_points) recorded for collection."""
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0, 0
+            row = connection.execute(
+                "SELECT count(*), COALESCE(SUM(chunk_count), 0) FROM memory_embedding WHERE collection = ?",
+                (collection,),
+            ).fetchone()
+            return int(row[0]), int(row[1])
+
+    def chunk_counts_for(self, collection, memory_ids):
+        """{memory_id: chunk_count} already recorded for collection."""
+        wanted = [memory_id for memory_id in dict.fromkeys(memory_ids) if memory_id]
+        if not wanted:
+            return {}
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return {}
+            marks = ", ".join("?" for _ in wanted)
+            rows = connection.execute(
+                f"SELECT memory_id, chunk_count FROM memory_embedding WHERE collection = ? AND memory_id IN ({marks})",
+                [collection, *wanted],
+            ).fetchall()
+            return {row["memory_id"]: int(row["chunk_count"]) for row in rows}
+
+    def search_fts(self, query, limit=40, **filters):
+        """Lexical FTS5 search, ordered best BM25 match first. Returns [document_id, ...]."""
+        match = fts_query(query)
+        if not match:
+            return []
+        clauses = ["memory_fts MATCH ?"]
+        params = [match]
+        for name in ("repo", "domain", "kind", "org", "team", "person"):
+            value = filters.get(name)
+            if value:
+                clauses.append(f"m.{name} = ?")
+                params.append(value)
+        where = " AND ".join(clauses)
+        sql = f"""
+            SELECT f.memory_id
+            FROM memory_fts f
+            JOIN memory m ON m.id = f.memory_id
+            WHERE {where}
+            ORDER BY bm25(memory_fts) ASC, m.occurred_at DESC, m.id DESC
+            LIMIT ?
+        """
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
+            try:
+                rows = connection.execute(sql, [*params, max(int(limit), 1)]).fetchall()
+            except sqlite3.Error as error:
+                raise StoreError(f"lexical search failed: {error}") from error
+        return [row["memory_id"] for row in rows]
 
     def is_embedded(self, memory_id, collection):
         with self._connection(create=False) as connection:

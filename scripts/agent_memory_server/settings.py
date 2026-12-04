@@ -10,6 +10,9 @@ AGENT_MEMORY_AUTH             "off" turns auth off (local compose only); anythin
 AGENT_MEMORY_ALLOWED_HOSTS    Host headers to answer (127.0.0.1:8765,localhost:8765)
 AGENT_MEMORY_ALLOWED_ORIGINS  browser Origins to answer (none)
 AGENT_MEMORY_EMBED_RETRY      seconds between embed retries (30)
+AGENT_MEMORY_FTS_FALLBACK     "on" (default) falls back to SQLite FTS5 keyword
+                              search with a notice when semantic search is
+                              unavailable; "off" returns 503 / QueryUnavailable
 
 The embedder comes from AGENT_MEMORY_EMBEDDER and AGENT_MEMORY_EMBED_MODEL,
 read by embedder.config_from_env().
@@ -28,6 +31,17 @@ def _csv(value, default=()):
     return tuple(item.strip().lower() for item in value.split(",") if item.strip())
 
 
+def _bool_env(value, default=True, name="AGENT_MEMORY_FTS_FALLBACK"):
+    if value is None or not str(value).strip():
+        return default
+    cleaned = str(value).strip().lower()
+    if cleaned in ("on", "true", "1", "yes"):
+        return True
+    if cleaned in ("off", "false", "0", "no"):
+        return False
+    raise ValueError(f"{name} must be on or off, not {value!r}")
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -38,6 +52,7 @@ class Settings:
     allowed_hosts: tuple = DEFAULT_HOSTS
     allowed_origins: tuple = ()
     retry_seconds: float = 30.0
+    fts_fallback: bool = True
 
     @property
     def db_path(self):
@@ -66,4 +81,5 @@ class Settings:
             allowed_hosts=_csv(environ.get("AGENT_MEMORY_ALLOWED_HOSTS"), DEFAULT_HOSTS),
             allowed_origins=_csv(environ.get("AGENT_MEMORY_ALLOWED_ORIGINS")),
             retry_seconds=float(retry) if retry else 30.0,
+            fts_fallback=_bool_env(environ.get("AGENT_MEMORY_FTS_FALLBACK"), default=True),
         )

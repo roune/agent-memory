@@ -48,12 +48,21 @@ def _cosine(left, right):
 
 
 def _matches(payload, query_filter):
-    """Qdrant's `must` of keyword matches: a list payload matches when it holds the value."""
+    """Qdrant's `must` of keyword matches: supports match.value and match.any."""
     for condition in (query_filter or {}).get("must", []):
         value = payload.get(condition["key"])
-        wanted = condition["match"]["value"]
-        if value != wanted and not (isinstance(value, list) and wanted in value):
-            return False
+        match = condition["match"]
+        if "any" in match:
+            allowed = match["any"]
+            if isinstance(value, list):
+                if not any(item in allowed for item in value):
+                    return False
+            elif value not in allowed:
+                return False
+        else:
+            wanted = match["value"]
+            if value != wanted and not (isinstance(value, list) and wanted in value):
+                return False
     return True
 
 
@@ -127,6 +136,15 @@ class FakeQdrant:
                     if len(point["vector"]) != found["vectors"]["size"]:
                         return 400, b'{"status":{"error":"Wrong input: Vector dimension error"}}'
                     found["points"][point["id"]] = point
+                return self._ok({"status": "completed"})
+            if rest == ["points", "delete"] and method == "POST":
+                for pid in (data or {}).get("points") or []:
+                    found["points"].pop(pid, None)
+                flt = (data or {}).get("filter")
+                if flt is not None:
+                    remove = [pid for pid, pt in found["points"].items() if _matches(pt["payload"], flt)]
+                    for pid in remove:
+                        del found["points"][pid]
                 return self._ok({"status": "completed"})
             if rest == ["points", "count"] and method == "POST":
                 return self._ok({"count": len(found["points"])})

@@ -155,7 +155,7 @@ def create_app(settings, store, embedding, retry_seconds=None):
                 log.exception("embed retry failed")
             await asyncio.sleep(retry)
 
-    mcp_server = mcp_tools.build_server(store, embedding)
+    mcp_server = mcp_tools.build_server(store, embedding, fts_fallback=settings.fts_fallback)
     # Builds the SDK's session manager. Its own Starlette app is not used: /mcp
     # is a route of this app, so there is one path, one lifespan, and the auth
     # check below runs first.
@@ -234,7 +234,9 @@ def create_app(settings, store, embedding, retry_seconds=None):
         await caller(request, "read")
         query, limit, filters = rules.search_from_body(await _body(request))
         try:
-            answer = await run_in_threadpool(lambda: mcp_tools.search(store, embedding, query, limit=limit, **filters))
+            answer = await run_in_threadpool(
+                lambda: mcp_tools.search(store, embedding, query, limit=limit, fts_fallback=settings.fts_fallback, **filters)
+            )
         except mcp_tools.QueryRefused as error:
             return JSONResponse({"error": str(error)}, status_code=400)
         except mcp_tools.QueryError as error:

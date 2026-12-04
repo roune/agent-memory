@@ -114,6 +114,22 @@ class Qdrant:
     def upsert(self, name, points):
         self._call("PUT", f"/collections/{name}/points?wait=true", {"points": points})
 
+    def delete_points(self, name, point_ids):
+        ids = [point_id for point_id in dict.fromkeys(point_ids) if point_id]
+        if not ids:
+            return
+        self._call("POST", f"/collections/{name}/points/delete?wait=true", {"points": ids})
+
+    def delete_by_document_ids(self, name, document_ids):
+        ids = [doc_id for doc_id in dict.fromkeys(document_ids) if doc_id]
+        if not ids:
+            return
+        self._call(
+            "POST",
+            f"/collections/{name}/points/delete?wait=true",
+            {"filter": {"must": [{"key": "document_id", "match": {"any": ids}}]}},
+        )
+
     def query(self, name, body):
         """The universal query API. Returns Qdrant's points, or None when the collection is missing."""
         found = self._call("POST", f"/collections/{name}/points/query", body, missing_ok=True)
