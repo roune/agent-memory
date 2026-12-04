@@ -409,6 +409,16 @@ class ReviewQueueGitCallsTest(Base):
         self.assertEqual(len(calls) - calls.count("log"), 2)
         self.assertEqual(sorted(self.offered(include_all=True)[0]), sorted(shown + ["later"]))
 
+    def test_all_inbox_runs_the_same_git_as_the_queue(self):
+        # All inbox shows the bundles the queue hides, with why: the reason comes from the same log, not more git.
+        for index in range(self.BUNDLES):
+            self.file(f"s{index:02}", pinned=False)
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        _, queue = self.offered()
+        shown, everything = self.offered(include_all=True)
+        self.assertEqual(len(shown), self.BUNDLES + 1)
+        self.assertEqual(sorted(everything), sorted(queue))
+
     def test_all_inbox_says_why_the_queue_hides_a_bundle_and_counts_both_tabs(self):
         self.file("pinned", pinned=True)
         self.file("landed", pinned=False)

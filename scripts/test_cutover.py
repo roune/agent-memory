@@ -780,6 +780,21 @@ class ReviewRedirectTest(ReviewPageCase):
         self.assertEqual(status, 409)
         self.assertIn("<a href='/?all=1'>Back</a>", page)
 
+    def test_an_error_page_is_styled_and_says_what_didnt_go_through(self):
+        form = {"session_id": "nope", "tool": "git", "kind": "change", "domain": "code", "text": "why <b>", "commit": A}
+        status, _, page = self.post_raw("/approve", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<title>Approve didn&#x27;t go through – agent-memory</title>", page)
+        self.assertIn('<h1 id="problem-h">Approve didn&#x27;t go through</h1>', page)
+        self.assertIn('<link rel="stylesheet" href="/assets/pico.jade.min.css?v=', page)
+        self.assertIn('<link rel="stylesheet" href="/assets/review.css?v=', page)
+        self.assertIn('<meta name="viewport"', page)
+        self.assertNotIn("<script", page)
+        status, _, page = self.post_raw("/reject", session_id="nope", tool="git")
+        self.assertEqual(status, 400)
+        self.assertIn('<h1 id="problem-h">Reject didn&#x27;t go through</h1>', page)
+        self.assertIn("<a href='/'>Back</a>", page)
+
     def test_no_post_runs_offered(self):
         # offered() runs git for every unpinned bundle: a POST takes the next bundle from the form instead.
         with mock.patch.object(agent_memory.inbox, "offered", side_effect=AssertionError("a POST ran offered()")) as offered:
@@ -841,6 +856,15 @@ class ReviewAssetsTest(ReviewPageCase):
                 self.assertEqual(headers["Content-Type"], agent_memory_assets.REVIEW_ASSETS[name])
                 self.assertEqual(headers["Cache-Control"], "max-age=31536000, immutable")
                 self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    def test_a_file_asked_for_with_another_version_is_never_kept(self):
+        # A page an older or newer CLI served links another ?v=: caching this file under it would last a year.
+        for query in ("?v=000000000000", "", "?v="):
+            with self.subTest(query=query):
+                status, headers, body = self.fetch("/assets/review.css" + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, agent_memory_assets.asset_bytes("review.css"))
+                self.assertEqual(headers["Cache-Control"], "no-store")
 
     def test_the_licence_is_served_too(self):
         status, _, body = self.fetch("/assets/pico.LICENSE.md")
@@ -919,10 +943,12 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.assertEqual(chip_with(page, f"Also connected to {team.url} as miguel in Acme/Platform")[0], "ok")
         team.close()
         page = self.get()
-        offline = f"Offline: {team.url} didn't answer (the server at {team.url} did not answer"
+        # server_client's message names the URL already, so the line says it once.
+        offline = f"Offline: the server at {team.url} did not answer"
         self.assertEqual(chip_with(page, offline)[0], "warn")
         # A server that didn't answer is also a line above the bundles, where nobody has to hover to see it.
-        self.assertIn(f"<p class=\"notice warn\">Offline: <code>{team.url}</code> didn't answer", page)
+        self.assertIn(f"<p class=\"notice warn\">Offline: the server at <code>{team.url}</code> did not answer", page)
+        self.assertEqual(page.count(f"<code>{team.url}</code>"), 1)
 
     def test_a_reject_with_no_route_says_which_command_adds_one(self):
         (self.config / "servers.toml").write_text(f"[servers.acme]\nurl = '{self.server.url}'\n[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n")

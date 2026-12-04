@@ -179,3 +179,71 @@ window.addEventListener("pageshow", function () {
     else if (form.reviewRefresh) form.reviewRefresh();
   });
 });
+
+// A long queue: j and k move to the next and the previous bundle, and focus it. No key approves or
+// rejects. They do nothing while focus is in a field or anything editable, or with a modifier held,
+// so a "j" typed in the note never jumps away.
+(function () {
+  var bundles = Array.from(document.querySelectorAll("article.bundle"));
+  var keys = document.querySelector("[data-keys]");
+  if (keys) keys.hidden = bundles.length < 2;
+  if (bundles.length < 2) return;
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)");
+  bundles.forEach(function (bundle) { bundle.tabIndex = -1; });
+
+  // The line a bundle's top sits on after a jump: its scroll margin, under the sticky bar.
+  function line(bundle) {
+    return parseFloat(getComputedStyle(bundle).scrollMarginTop) || 0;
+  }
+
+  // The bundle at the top of the window: the last one whose top is at or above that line.
+  function current() {
+    var at = -1;
+    bundles.forEach(function (bundle, index) {
+      if (bundle.getBoundingClientRect().top <= line(bundle) + 2) at = index;
+    });
+    return at;
+  }
+
+  // Where the last j or k is going. Until its scroll ends, the next press counts from there: the
+  // window is still on its way, so current() would send a quick second j to the same bundle.
+  var going = -1;
+  var settled = 0;
+  function arrived() {
+    going = -1;
+    clearTimeout(settled);
+  }
+  window.addEventListener("scrollend", arrived);
+
+  function go(index) {
+    var bundle = bundles[index];
+    if (!bundle) return;
+    going = index;
+    clearTimeout(settled);
+    // Safari has no scrollend: a smooth scroll is over well within a second.
+    settled = setTimeout(arrived, 1000);
+    bundle.focus({ preventScroll: true });
+    bundle.scrollIntoView({ behavior: still.matches ? "auto" : "smooth", block: "start" });
+  }
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "j" && event.key !== "k") return;
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    var target = event.target;
+    if (target.isContentEditable || (target.closest && target.closest("input, textarea, select, [contenteditable]"))) return;
+    event.preventDefault();
+    if (going >= 0) {
+      go(event.key === "j" ? going + 1 : going - 1);
+      return;
+    }
+    var at = current();
+    if (event.key === "j") {
+      go(at + 1);
+    } else if (at >= 0 && bundles[at].getBoundingClientRect().top < line(bundles[at]) - 2) {
+      // Partway down a bundle: k goes back to its top first.
+      go(at);
+    } else {
+      go(at - 1);
+    }
+  });
+})();

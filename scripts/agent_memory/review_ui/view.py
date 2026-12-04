@@ -38,11 +38,24 @@ def page_status():
     except (server_client.ServerError, server_client.ServerUnreachable) as error:
         status["error"] = server_client.explain(error)
         status["whos"][config["url"]] = None
+        note_refused(status, config["url"], error)
         return status
     if isinstance(who, dict):
         status.update(connected=True, who=who)
         status["whos"][config["url"]] = who
     return status
+
+
+def note_refused(status, url, error):
+    """A 4xx from whoami: the server answered and turned this CLI down. Approve and Reject then get the same
+    answer, and deliver() queues nothing (it raises Refused); only no answer or a 5xx queues."""
+    if isinstance(error, server_client.ServerError) and error.status < 500:
+        status.setdefault("refused", set()).add(url)
+
+
+def refused(status, url):
+    """Whether url answered whoami with a 4xx on this page."""
+    return url in ((status or {}).get("refused") or ())
 
 
 def server_who(status, url, token):
@@ -54,6 +67,7 @@ def server_who(status, url, token):
         except (server_client.ServerError, server_client.ServerUnreachable) as error:
             found = None
             status.setdefault("errors", {})[url] = server_client.explain(error)
+            note_refused(status, url, error)
         whos[url] = found if isinstance(found, dict) else None
     who = whos[url]
     return bool(token) and (who is None or who.get("auth") == "on"), who
