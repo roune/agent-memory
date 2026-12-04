@@ -22,13 +22,13 @@ Seen by rendering `render_page` with two sample bundles (a land bundle with a PR
 - **Text that doesn't apply.** "A change stores the context of its commits" shows on every bundle, learnings included.
 - **No dark mode, no focus styles, narrow inputs, and the assistant's last message is set in monospace.**
 
-All of it lives in one 30-line `<style>` inside the `PAGE` string (`scripts/agent_memory.py:2361`), and markup built with f-strings in `render_page` (`agent_memory.py:2744`).
+All of it lives in one 30-line `<style>` inside the `PAGE` string (`scripts/agent_memory/review_ui/render.py:16`), and markup built with f-strings in `render_page` (`render.py:300`).
 
 ## What stays locked
 
 - **No Python dependency.** `pyproject.toml` keeps `dependencies = []`.
 - **One vendored stylesheet, nothing else.** AGENTS.md rules out a dependency for capture or review until section 1 of [research.md](research.md) is answered. PR 0 adds one exception: Pico CSS, as one pinned, hashed file. No other CSS or JS library, no icon font, no web font, and no build step.
-- **Server-rendered by `ReviewHandler`** (`agent_memory.py:2875`) on 127.0.0.1, with its Host and Origin checks, form POSTs and 303 redirects. No JSON API.
+- **Server-rendered by `ReviewHandler`** (`review_ui/server.py:21`) on 127.0.0.1, with its Host and Origin checks, form POSTs and 303 redirects. No JSON API.
 - **Works without JavaScript.** The page script only adds to the page. Every control is a native form control first, and a closed `<details>` still posts the inputs inside it.
 - **Opens offline.** The page has to load when the server is down, so nothing comes from the network: no CDN, no web fonts. Pico uses the system font stack, and the icons are inline SVG.
 - **What Approve and Reject send doesn't change.** The same field names reach `approve()` and `reject_bundle()`, including the hidden `session_id`, `tool` and `commit`.
@@ -177,10 +177,10 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - **Headers.** The answers get the same Host check, a `text/css` or `text/javascript` type, and `Cache-Control: max-age=31536000, immutable`. `_send` sets no caching header today, so without one the browser would fetch Pico's 83 KB on every load.
   - **Cache busting.** The page links each file with `?v=` and the first 12 characters of the file's own SHA-256, not the CLI version. An edit to `review.css` in a clone then reaches the browser at once, though the version doesn't change.
   - The page stays small, and everything is local, so it still opens offline.
-- **`render_page` splits** into small functions: the bar, the bundle header, the source, the note, the side column, and the footer. Still f-strings and `html.escape`; no template engine.
+- **`render_page` splits** into small functions: the bar, the bundle header, the source, the note, the side column, and the footer. Still f-strings and `html.escape`; no template engine. The page's functions stay in `review_ui/render.py`, and the bundle card's go in a new `review_ui/bundle.py`, so neither passes the 800 lines `test_architecture.py` allows a module.
 - **The bar:**
   - The product name.
-  - **Queue (n)** and **All inbox (n)** as tabs: links to `/` and `/?all=1`, the current one marked with `aria-current`. They replace the lead sentence and the "Show the hidden sessions" link at the bottom (`agent_memory.py:2865`). Each tab's `title` says what it holds.
+  - **Queue (n)** and **All inbox (n)** as tabs: links to `/` and `/?all=1`, the current one marked with `aria-current`. They replace the lead sentence and the "Show the hidden sessions" link at the bottom (`render.py:421`). Each tab's `title` says what it holds.
   - **All inbox says why a bundle is hidden.** A bundle the queue hides (not pinned, and nothing on its default branch since the session started touches its files) gets a "Not on main yet" badge, named after its default branch. Its source shows `agent-memory keep <id>`, which pins it into the queue. Marking them takes the same `landed` check the queue already runs, once per unpinned bundle; pinned bundles still cost no git.
   - A chip for the home server, one for each other server, and one for the outbox. Each has a dot `<span>`, its detail in `data-tooltip`, and `tabindex="0"` so the tooltip reaches the keyboard. The detail is also the chip's `aria-label`, because a tooltip isn't announced.
 - **The done message** is one line in the bar, with a check icon and `role="status"`, so it stays in view when the page opens at the next bundle. Failed items stay a bordered panel, because they carry commands to run.
@@ -219,11 +219,11 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - **The handler checks it.** `next` must match `[A-Za-z0-9_-]+` before it goes into `Location`, because http.server doesn't check header values. Anything else is dropped, and the page opens at the top.
   - **The anchor clears the bar.** Each bundle has `scroll-margin-top` for the sticky bar.
   - **The done message stays in view.** It sits in the sticky bar, not above the first bundle, so a jump to the next bundle can't scroll "queued: the server didn't answer" away. A page load doesn't announce `role="status"`, so R3's review checks what a screen reader says after the redirect.
-- **And it stays on the tab it came from.** Today the redirect is `/?done=…` (`agent_memory.py:2978`) and every error page's Back link is `/`, so an Approve from All inbox lands on Queue. On All inbox, the forms post to `/approve?all=1&next=…` and `/reject?all=1&next=…`. The handler already routes on the path alone, so the posted fields don't change. The redirect and the Back links keep `all=1`.
+- **And it stays on the tab it came from.** Today the redirect is `/?done=…` (`server.py:124`) and every error page's Back link is `/`, so an Approve from All inbox lands on Queue. On All inbox, the forms post to `/approve?all=1&next=…` and `/reject?all=1&next=…`. The handler already routes on the path alone, so the posted fields don't change. The redirect and the Back links keep `all=1`.
 - **States:**
   - **Empty:** what fills the inbox, with the commands. A hook files sessions, and `agent-memory land <repo>` files default-branch commits.
   - **Offline:** the server's chip turns amber, and each footer says the note will queue.
-  - **Not configured:** there is no home server, so no home chip. A red chip says no server is set up and names the command that sets one, and each footer says Approve and Reject need a server, as the banner does today (`agent_memory.py:2570`).
+  - **Not configured:** there is no home server, so no home chip. A red chip says no server is set up and names the command that sets one, and each footer says Approve and Reject need a server, as the banner does today (`render.py:192`).
   - **Failed:** a bordered panel, each item with its error and each command in its own block.
   - **Long note:** an amber line under the note, which keeps `aria-live`.
 - **A long queue.** Over five bundles, an index sits above them: one row per bundle, with repo, kind dot and time, linking to it. `j` and `k` move between bundles, and no key approves or rejects. They do nothing while focus is in an input, a textarea, a select or anything editable, or while a modifier key is held, so typing "j" in the note never jumps away (WCAG 2.1.4).
