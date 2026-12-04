@@ -211,7 +211,9 @@ The laptop file stays in place as a backup. The CLI no longer opens it, apart fr
 
 ## License
 
-Noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+Free for personal use and small businesses (fewer than 100 individuals and under $1M 2019-indexed annual revenue) under the [PolyForm Small Business License 1.0.0](LICENSE).
+
+Want to use agent-memory at a larger company or team? Reach out at [m.porcar.querol@gmail.com](mailto:m.porcar.querol@gmail.com) to ask permission or arrange a commercial license.
 
 Required Notice: Copyright (c) 2026 Miguel Porcar (https://github.com/roune/agent-memory)
 
