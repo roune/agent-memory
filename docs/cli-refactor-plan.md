@@ -45,7 +45,8 @@ scripts/agent_memory/
 ├── review_ui/
 │   ├── __init__.py
 │   ├── view.py          # page_status, server_view, server_who, bundle_home, send_to_choices, identity_summary
-│   ├── render.py        # Pure HTML rendering: PAGE, bar, chips, notices, failed, bundle cards, render_page, assets
+│   ├── render.py        # Pure HTML rendering: PAGE, bar, chips, notices, failed, render_page, assets
+│   ├── bundle.py        # One bundle's card: header, source, note, Kind and Domain, Filed under, footer (review-ui-plan R2)
 │   └── server.py        # ReviewHandler, ThreadingHTTPServer, review_state_path, review_alive, warn_server_version, review()
 ├── hooks/
 │   ├── __init__.py
@@ -69,7 +70,7 @@ Every import between modules inside `agent_memory` must strictly flow downward (
 | **1 — Runtime & Repo** | `agent_memory.runtime`, `agent_memory.repo` | Layer 0, sibling infra (`server_client`, `outbox`, `editors`, etc.), `runtime` (for `repo`) |
 | **2 — Delivery & Storage** | `agent_memory.delivery`, `agent_memory.inbox` | Layers 0–1 |
 | **3 — Domain Logic** | `agent_memory.git_history`, `agent_memory.session_capture`, `agent_memory.approval`, `agent_memory.hooks.git`, `agent_memory.hooks.editors` | Layers 0–2 (and `session_capture` → `git_history`, `approval`; `approval` → `git_history`; `hooks.editors` → `hooks.git`) |
-| **4 — Surfaces & CLI** | `agent_memory.review_ui.view`, `agent_memory.review_ui.render`, `agent_memory.review_ui.server`, `agent_memory.commands.*`, `agent_memory.cli` | Layers 0–3 (`review_ui.render` → `review_ui.view`; `review_ui.server` → `review_ui.view`, `review_ui.render`; `cli` → `commands.*`, `hooks.*`, `review_ui.server`, Layer 2–3) |
+| **4 — Surfaces & CLI** | `agent_memory.review_ui.view`, `agent_memory.review_ui.bundle`, `agent_memory.review_ui.render`, `agent_memory.review_ui.server`, `agent_memory.commands.*`, `agent_memory.cli` | Layers 0–3 (`review_ui.bundle` → `review_ui.view`; `review_ui.render` → `review_ui.bundle`, `review_ui.view`; `review_ui.server` → `review_ui.view`, `review_ui.render`; `cli` → `commands.*`, `hooks.*`, `review_ui.server`, Layer 2–3) |
 
 `scripts/test_architecture.py` parses the AST of every `.py` file under `scripts/agent_memory/` and asserts that:
 1. No circular imports exist.

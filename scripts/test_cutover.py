@@ -8,6 +8,7 @@ so nothing touches the real ~/.config, data/ or Qdrant.
 
 import argparse
 import contextlib
+import html
 import io
 import json
 import os
@@ -37,10 +38,26 @@ import agent_memory_assets
 import outbox
 import server_client
 from stub_server import SilentServer, StubServer
+from test_review_page import APPROVE_FIELDS, submitted
 
 CLI = [sys.executable, str(SCRIPTS / "agent_memory")]
 REPO = "github.com/example/proj"
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+
+
+def chips(page):
+    """[(kind, detail)] for each status chip in the page's bar, its detail unescaped from data-tooltip."""
+    return [
+        (kind, html.unescape(detail))
+        for kind, detail in re.findall(r'<span class="chip (ok|warn|bad)" tabindex="0" data-tooltip="([^"]*)"', page)
+    ]
+
+
+def chip_with(page, text):
+    """The (kind, detail) of the one chip whose detail holds text."""
+    found = [chip for chip in chips(page) if text in chip[1]]
+    assert len(found) == 1, (text, chips(page))
+    return found[0]
 
 
 def mode_bits(path):
@@ -831,17 +848,20 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.assertIn('name="person" type="text" value="miguel" readonly>', page)
         self.assertEqual([request["path"] for request in team.requests], ["/v1/whoami"])
 
-    def test_the_banner_has_a_line_for_each_server_the_bundles_use(self):
+    def test_the_bar_has_a_chip_for_each_server_the_bundles_use(self):
         team = self.stub(token="am_team", person="miguel", org="Acme", team="Platform")
         server_client.write_config(self.server.url, None, "per-repo")
         server_client.map_repo(REPO, team.url, "am_team")
         self.bundle()
         page = self.get()
-        self.assertIn(f"Connected to <code>{self.server.url}</code>", page)
-        self.assertIn(f"Also connected to <code>{team.url}</code> as miguel in Acme/Platform", page)
+        self.assertEqual(chip_with(page, f"Connected to {self.server.url}")[0], "ok")
+        self.assertEqual(chip_with(page, f"Also connected to {team.url} as miguel in Acme/Platform")[0], "ok")
         team.close()
         page = self.get()
-        self.assertIn(f"Offline: <code>{team.url}</code> didn't answer (the server at {team.url} did not answer", page)
+        offline = f"Offline: {team.url} didn't answer (the server at {team.url} did not answer"
+        self.assertEqual(chip_with(page, offline)[0], "warn")
+        # A server that didn't answer is also a line above the bundles, where nobody has to hover to see it.
+        self.assertIn(f"<p class=\"notice warn\">Offline: <code>{team.url}</code> didn't answer", page)
 
     def test_a_reject_with_no_route_says_which_command_adds_one(self):
         (self.config / "servers.toml").write_text(f"[servers.acme]\nurl = '{self.server.url}'\n[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n")
@@ -872,14 +892,23 @@ class SendToTest(ReviewPageCase):
     def test_a_session_bundle_offers_the_routes_servers_home_first(self):
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertIn('<select name="server" data-send-to disabled>', page)
+        # In the footer, joined to the Approve form; off until the page script turns it on.
+        self.assertRegex(page, r'<select form="approve-b-claude-code-s1" name="server" data-send-to disabled[ >]')
         self.assertLess(page.index('<option value="acme" selected>'), page.index('<option value="studio">'))
         self.assertIn('<fieldset data-identity="acme"><legend>As on acme</legend>', page)
         self.assertIn('<fieldset data-identity="studio" disabled hidden><legend>As on studio</legend>', page)
 
+    def test_without_js_the_approve_form_sends_home_and_homes_identity_once(self):
+        self.bundle(tool="claude-code")
+        sent = submitted(self.get(), "approve-b-claude-code-s1")
+        # The footer's Send to is off without JS, and studio's identity block is disabled: home's hidden field goes.
+        self.assertEqual(set(sent), APPROVE_FIELDS | {"server"})
+        self.assertEqual(sent["server"], "acme")
+        self.assertEqual(sent["person"], "tester")
+
     def test_a_git_bundle_offers_no_choice(self):
         self.bundle()
-        self.assertNotIn('<select name="server"', self.get())
+        self.assertNotIn('data-send-to', self.get())
 
     def test_send_to_another_server_stores_it_there_and_says_so(self):
         self.bundle(tool="claude-code")
@@ -935,7 +964,7 @@ class SendToTest(ReviewPageCase):
         self.bundle(tool="claude-code")
         page = self.get()
         self.assertIn('<input type="hidden" name="server" value="acme" data-home>', page)
-        self.assertNotIn('<select name="server"', page, "acme's route reads nothing else")
+        self.assertNotIn('data-send-to', page, "acme's route reads nothing else")
         status, page, _ = self.approve(server="acme", remote_repo="github.com/other/x")
         self.assertEqual(status, 400)
         self.assertIn("acme isn&#x27;t one of github.com/other/x&#x27;s servers", page)
@@ -950,17 +979,17 @@ class SendToTest(ReviewPageCase):
         )
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertIn('<select name="server"', page)
-        self.assertIn(f"Connected to <code>{team.url}</code>", page)
-        self.assertIn(f"Also connected to <code>{self.server.url}</code>", page)
-        self.assertNotIn(f"<code>{self.studio.url}</code>", page, "a read server isn't on the banner")
+        self.assertIn('name="server" data-send-to', page)
+        self.assertEqual(chip_with(page, f"Connected to {team.url}")[0], "ok")
+        self.assertEqual(chip_with(page, f"Also connected to {self.server.url}")[0], "ok")
+        self.assertFalse([chip for chip in chips(page) if self.studio.url in chip[1]], "a read server has no chip")
 
     def test_read_servers_stay_off_the_banner(self):
         self.studio.close()
         self.bundle(tool="claude-code")
         page = self.get()
         self.assertNotIn("Offline", page, "nothing goes to studio, so the banner doesn't name it")
-        self.assertNotIn('<select name="server"', page, "a read server that doesn't answer isn't offered")
+        self.assertNotIn('data-send-to', page, "a read server that doesn't answer isn't offered")
 
     def test_a_server_the_token_can_only_read_isnt_offered(self):
         reader = self.stub(token="am_read", scopes=["read"])
@@ -971,7 +1000,7 @@ class SendToTest(ReviewPageCase):
         (self.config / "tokens").write_text(f"{reader.url} = am_read\n")
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertNotIn('<select name="server"', page)
+        self.assertNotIn('data-send-to', page)
         self.assertNotIn("Also connected", page)
 
 

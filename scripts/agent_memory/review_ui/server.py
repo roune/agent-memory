@@ -82,7 +82,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
         include_all = query.get("all", ["0"])[0] == "1"
         done = query.get("done", [""])[0]
         sent_to = query.get("to", [""])[0]
-        self._send(200, render.render_page(inbox.offered(include_all), include_all, view.page_status(), done, sent_to))
+        counts = {}
+        items = inbox.offered(include_all, counts)
+        self._send(200, render.render_page(items, include_all, view.page_status(), done, sent_to, counts))
 
     def do_POST(self):
         if not self._host_ok():

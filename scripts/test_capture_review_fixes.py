@@ -408,6 +408,45 @@ class ReviewQueueGitCallsTest(Base):
         self.assertEqual(len(calls) - calls.count("log"), 2)
         self.assertEqual(sorted(self.offered(include_all=True)[0]), sorted(shown + ["later"]))
 
+    def test_all_inbox_says_why_the_queue_hides_a_bundle_and_counts_both_tabs(self):
+        self.file("pinned", pinned=True)
+        self.file("landed", pinned=False)
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        module = load_module("agent_memory_hidden_reason_test")
+        counts = {}
+        items = {item["session_id"]: item for item in module.offered(True, counts)}
+        self.assertEqual(counts, {"queue": 2, "all": 3})
+        self.assertNotIn("hidden", items["pinned"])
+        self.assertNotIn("hidden", items["landed"])
+        hidden = items["later"]["hidden"]
+        self.assertEqual(hidden["label"], "Not on main yet")
+        self.assertEqual(hidden["keep"], "agent-memory keep later --tool claude-code")
+        # The queue page counts the same, and shows no hidden bundle.
+        counts = {}
+        self.assertEqual(sorted(item["session_id"] for item in module.offered(False, counts)), ["landed", "pinned"])
+        self.assertEqual(counts, {"queue": 2, "all": 3})
+
+    def test_the_badge_names_the_branch_without_origin(self):
+        # default_branch() names origin/HEAD's target, origin/main.
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        module = load_module("agent_memory_hidden_branch_test")
+        [item] = module.offered(True)
+        self.assertEqual(module.default_branch(str(self.repo)), "origin/main")
+        self.assertEqual(item["hidden"]["label"], "Not on main yet")
+
+    def test_a_bundle_whose_repo_is_gone_says_so(self):
+        self.file("gone", pinned=False)
+        path = self.store / "inbox" / "claude-code" / "gone" / "bundle.json"
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+        bundle["repo"] = str(self.root / "deleted")
+        path.write_text(json.dumps(bundle), encoding="utf-8")
+        module = load_module("agent_memory_hidden_gone_test")
+        [item] = module.offered(True)
+        self.assertEqual(item["hidden"]["label"], "Repo folder missing")
+        self.assertIn(str(self.root / "deleted"), item["hidden"]["why"])
+
     def test_a_commit_only_on_another_branch_does_not_land(self):
         # Started after main's last commit and before the feature commit.
         self.file("feature-only", pinned=False, started_at="2003-01-01T00:00:00+00:00")
