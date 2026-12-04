@@ -103,11 +103,11 @@ class ReviewCssTest(unittest.TestCase):
         for block in blocks:
             self.assertLessEqual(set(re.findall(r"(--pico-[a-z-]+)\s*:", block)), sizes)
         self.assertIn("--pico-muted-color: light-dark(#646b79, #8b94a5)", self.css)
+        self.assertIn("--pico-primary-hover-background: #006d46", self.css)
 
     def test_the_root_check_sees_media_queries_and_selector_lists(self):
         css = "@media (min-width: 1px) {\n  :root { --pico-color: red; }\n}\nbody, :root { --pico-primary: red; }\n:root:root { --x: 1; }"
         self.assertEqual(plain_root_blocks(css), [" --pico-color: red; ", " --pico-primary: red; "])
-        self.assertIn("--pico-primary-hover-background: #006d46", self.css)
 
 
 def contrast(one, two):
@@ -164,6 +164,19 @@ class ReviewScriptTest(unittest.TestCase):
         self.assertIn('indexOf("approve-") === 0', guard)
         self.assertIn("event.preventDefault()", guard)
 
+    def test_j_and_k_only_move_and_leave_fields_and_shortcuts_alone(self):
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        keys = script.split("// A long queue: j and k", 1)[1]
+        self.assertIn('target.closest("input, textarea, select, [contenteditable]")', keys)
+        self.assertIn("target.isContentEditable", keys)
+        for modifier in ("event.altKey", "event.ctrlKey", "event.metaKey", "event.shiftKey", "event.isComposing"):
+            self.assertIn(modifier, keys)
+        for acting in (".submit(", ".click(", "requestSubmit", "dispatchEvent"):
+            self.assertNotIn(acting, keys)
+        # A quick second press counts from where the first is going.
+        self.assertIn("going + 1", keys)
+        self.assertIn('addEventListener("scrollend"', keys)
+
     def test_readable_takes_only_iso_times_as_python_does(self):
         script = (ASSETS / "review.js").read_text(encoding="utf-8")
         self.assertIn("if (!ISO.test(value)) return value;", script)
@@ -181,6 +194,32 @@ class FocusRingTest(unittest.TestCase):
         # And a hidden radio never takes a click meant for its neighbour's label.
         radios = re.search(r"\.seg input\[type=radio\],\s*\.seg input\[type=radio\]:disabled \{([^}]*)\}", css).group(1)
         self.assertIn("pointer-events: none", radios)
+
+    def test_the_ring_j_and_k_put_on_a_bundle_passes_three_to_one(self):
+        # Pico's --pico-primary-focus on the canvas is 1.72:1 light and 1.95:1 dark.
+        css = re.sub(r"/\*.*?\*/", "", (ASSETS / "review.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+        ring = re.search(r"(?m)^article\.bundle:focus-visible \{([^}]*)\}", css).group(1)
+        self.assertIn("var(--pico-primary)", ring)
+        self.assertNotIn("--pico-primary-focus", ring)
+
+
+class PhoneTest(unittest.TestCase):
+    def setUp(self):
+        css = re.sub(r"/\*.*?\*/", "", (ASSETS / "review.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+        self.phone = css.split("@media (max-width: 700px) {", 1)[1]
+        self.css = css
+
+    def test_an_index_row_is_three_lines_on_a_phone(self):
+        # Grid auto-placement never goes back to row 1: without a place, the time took a fourth line of its own.
+        time = re.search(r"nav\.index time \{([^}]*)\}", self.phone).group(1)
+        self.assertIn("grid-row: 1", time)
+        self.assertIn("grid-column: 2", time)
+
+    def test_the_badge_tooltip_keeps_its_left_edge_when_hovered(self):
+        # Pico's hover animation ends on translate(-50%, ...): with a mouse, below 700px, it undid the left edge.
+        block = self.css.split("@media (max-width: 700px) and (hover: hover) and (pointer: fine) {", 1)[1]
+        rule = re.search(r"\.bundle > header \.badge\[data-tooltip\]:is\(:hover, :focus\)::before \{([^}]*)\}", block).group(1)
+        self.assertIn("--pico-tooltip-slide-to: translate(0, 0.25rem)", rule)
 
 
 class FooterTest(unittest.TestCase):

@@ -6,6 +6,7 @@ which renders each bundle's card. Zero HTTP server or socket dependencies.
 
 import html
 import re
+import shlex
 from urllib.parse import quote
 
 import agent_memory_assets
@@ -104,6 +105,10 @@ def render_chips(status):
         chips.append(chip("bad", "No server", sentence(status["error"]) + ". Approve and Reject need a server."))
     elif status["connected"]:
         chips.append(chip("ok", server_chip_label(names.get(url, ""), url), "Home. " + connected_text(url, status["who"])))
+    elif view.refused(status, url):
+        chips.append(
+            chip("bad", server_chip_label(names.get(url, ""), url, "refused"), offline_text(url, status["error"], True))
+        )
     else:
         chips.append(
             chip("warn", server_chip_label(names.get(url, ""), url, "offline"), offline_text(url, status["error"]))
@@ -117,8 +122,13 @@ def render_chips(status):
             chips.append(chip("ok", server_chip_label(names.get(other, ""), other), connected_text(other, who, also=True)))
         else:
             said = (status.get("errors") or {}).get(other) or "no answer"
+            no = view.refused(status, other)
             chips.append(
-                chip("warn", server_chip_label(names.get(other, ""), other, "offline"), offline_text(other, said))
+                chip(
+                    "bad" if no else "warn",
+                    server_chip_label(names.get(other, ""), other, "refused" if no else "offline"),
+                    offline_text(other, said, no),
+                )
             )
     waiting = status["outbox"]
     if waiting["queued"]:
@@ -141,18 +151,34 @@ def sentence(text):
     return text[:1].upper() + text[1:]
 
 
-def offline_text(url, error):
-    """"Offline: the server at <url> did not answer: …". server_client's message names the URL already: say it once."""
-    error = error.rstrip(".")
+def ended(text):
+    """text with one full stop, or the ? or ! it ends with."""
+    text = text.rstrip(".")
+    return text if text.endswith(("?", "!")) else text + "."
+
+
+def offline_text(url, error, refused=False):
+    """"Offline: the server at <url> did not answer: …", or "Refused by <url>: …" for a 4xx.
+    server_client's message names the URL already: say it once."""
+    if refused:
+        return f"Refused by {url}: {ended(error)}"
     if url and url in error:
-        return f"Offline: {error}."
-    return f"Offline: {url} didn't answer ({error})."
+        return f"Offline: {ended(error)}"
+    return f"Offline: {url} didn't answer ({error.rstrip('.')})."
 
 
-def offline_line(url, error):
-    """offline_text as HTML, with the URL as code."""
-    shown, text = html.escape(url), html.escape(offline_text(url, error))
-    return text.replace(shown, f"<code>{shown}</code>", 1) if shown else text
+def offline_line(url, error, refused=False):
+    """offline_text as HTML, with the URL as code, and its path with it when the message names one."""
+    text = html.escape(offline_text(url, error, refused))
+    shown = html.escape(url)
+    if not shown:
+        return text
+    return re.sub(re.escape(shown) + r"(?:/[^\s()<>,;]*[^\s()<>,;.:])?", lambda found: f"<code>{found.group(0)}</code>", text, count=1)
+
+
+# After the line saying what's wrong: what that means for Approve and Reject.
+QUEUES = " Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them."
+REFUSES = " Approve and Reject get the same answer until that's fixed, and nothing is queued."
 
 
 def render_notices(status):
@@ -163,19 +189,17 @@ def render_notices(status):
     if not status["configured"]:
         parts.append(notice("bad", html.escape(sentence(status["error"])) + ". Approve and Reject need a server."))
     elif not status["connected"]:
-        parts.append(
-            notice(
-                "warn",
-                offline_line(status.get("url") or "", status["error"])
-                + " Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
-            )
-        )
+        url = status.get("url") or ""
+        no = view.refused(status, url)
+        parts.append(notice("bad" if no else "warn", offline_line(url, status["error"], no) + (REFUSES if no else QUEUES)))
     homes = status.get("homes") or set()
     for other, who in (status.get("whos") or {}).items():
         if other == status.get("url") or other not in homes or who is not None:
             continue
         said = (status.get("errors") or {}).get(other) or "no answer"
-        parts.append(notice("warn", offline_line(other, said) + " Approve and Reject for its repos wait in the outbox."))
+        no = view.refused(status, other)
+        then = REFUSES if no else " Approve and Reject for its repos wait in the outbox."
+        parts.append(notice("bad" if no else "warn", offline_line(other, said, no) + then))
     if status["failed"]:
         parts.append(render_failed(status["failed"]))
     return "\n".join(parts)
@@ -254,7 +278,7 @@ def render_failed(failed):
         if item is None:
             rows.append(
                 f'<li><p class="what"><code>{name}</code> is not readable.</p>'
-                + commands([(f"agent-memory sync --resolve {path.stem} drop", "Deletes it.")])
+                + commands([(f"agent-memory sync --resolve {shlex.quote(path.stem)} drop", "Deletes it.")])
                 + "</li>"
             )
             continue
@@ -275,16 +299,16 @@ def render_failed(failed):
             )
             todo = commands(
                 [
-                    (f"agent-memory sync --resolve {path.stem} supersede",
+                    (f"agent-memory sync --resolve {shlex.quote(path.stem)} supersede",
                      f"Sends the queued text as a new memory that supersedes <code>{stored_id}</code>."),
-                    (f"agent-memory sync --resolve {path.stem} drop", f"Keeps <code>{stored_id}</code> as it is."),
+                    (f"agent-memory sync --resolve {shlex.quote(path.stem)} drop", f"Keeps <code>{stored_id}</code> as it is."),
                 ]
             )
         else:
             todo = commands(
                 [
                     ("agent-memory sync --retry-failed", "Sends it again, with the others that failed, once you fix the cause."),
-                    (f"agent-memory sync --resolve {path.stem} drop", "Drops it."),
+                    (f"agent-memory sync --resolve {shlex.quote(path.stem)} drop", "Drops it."),
                 ]
             )
         rows.append(

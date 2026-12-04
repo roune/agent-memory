@@ -520,6 +520,48 @@ class StatesTest(Page):
         # Connected, the footer says where the note goes.
         self.assertIn("Sends to default", self.footer(self.render([self.git_bundle()], status=status_for(url))))
 
+    def test_a_server_that_refused_this_cli_never_says_the_note_queues(self):
+        # A 4xx from whoami: Approve gets the same answer, and deliver() raises Refused and queues nothing.
+        url = "http://127.0.0.1:9"
+        self.routes(url)
+        error = self.module.server_client.explain(self.module.server_client.ServerError(401, "invalid token"))
+        status = status_for(url, connected=False, error=error, who=None, whos={url: None}, refused={url})
+        page = self.render([self.git_bundle()], status=status)
+        footer = self.footer(page)
+        self.assertIn("refused this CLI, so Approve won't go through", footer)
+        self.assertNotIn("Queues", footer)
+        self.assertIn(f'<p class="notice bad">Refused by <code>{url}</code>: invalid token. Run agent-memory connect again', page)
+        self.assertIn("nothing is queued", page)
+        self.assertNotIn("wait in the outbox", page)
+        self.assertIn('<span class="chip bad"', page)
+        self.assertIn("refused</span>", page)
+
+    def test_page_status_tells_a_refusal_from_no_answer(self):
+        view = self.module.review_view
+        client = self.module.server_client
+        config = {"url": "http://127.0.0.1:9", "token": "t"}
+        for raised, refused in (
+            (client.ServerError(401, "invalid token"), True),
+            (client.ServerError(403, "no write scope"), True),
+            (client.ServerError(503, "unavailable"), False),
+            (client.ServerUnreachable("the server at http://127.0.0.1:9 did not answer"), False),
+        ):
+            with self.subTest(raised=raised):
+                with mock.patch.object(view.server_client, "read_config", return_value=config), mock.patch.object(
+                    view.server_client.Client, "whoami", side_effect=raised
+                ):
+                    status = view.page_status()
+                self.assertFalse(status["connected"])
+                self.assertEqual(view.refused(status, config["url"]), refused)
+
+    def test_an_offline_line_ends_once_and_codes_the_whole_url(self):
+        render = self.module.review_render
+        url = "http://127.0.0.1:8765"
+        said = f"the server at {url}/v1/whoami answered HTML: is that the agent-memory server?"
+        self.assertEqual(render.offline_text(url, said), f"Offline: {said}")
+        self.assertIn(f"<code>{url}/v1/whoami</code> answered", render.offline_line(url, said))
+        self.assertEqual(render.offline_text(url, "timed out."), f"Offline: {url} didn't answer (timed out).")
+
     def test_a_failed_item_shows_its_error_and_its_own_commands(self):
         item = {
             "op": "memory",

@@ -812,7 +812,6 @@ label.dest {
 }
 
 .dest.bad {
-  display: block;
   color: var(--drop);
 }
 
@@ -1065,7 +1064,7 @@ article.bundle:focus {
 }
 
 article.bundle:focus-visible {
-  outline: 2px solid var(--pico-primary-focus);
+  outline: 2px solid var(--pico-primary);
   outline-offset: 2px;
 }
 
@@ -1164,6 +1163,12 @@ article.bundle:focus-visible {
     grid-column: 1;
   }
 
+  /* Auto-placement never goes back to row 1, so the time sat alone on a fourth line. */
+  nav.index time {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
   /* The hidden badge's reason hangs from the header's left edge, like a chip's from the row of chips. */
   .bundle > header {
     position: relative;
@@ -1180,5 +1185,14 @@ article.bundle:focus-visible {
 
   .bundle > header .badge[data-tooltip]::after {
     display: none;
+  }
+}
+
+/* And with a mouse: Pico's hover animation ends on --pico-tooltip-slide-to, translate(-50%, …), at (0,3,1).
+   As the chip's rule does, this ties it and comes later. */
+@media (max-width: 700px) and (hover: hover) and (pointer: fine) {
+  .bundle > header .badge[data-tooltip]:is(:hover, :focus)::before {
+    --pico-tooltip-slide-to: translate(0, 0.25rem);
+    transform: translate(0, -0.75rem);
   }
 }

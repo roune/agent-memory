@@ -382,7 +382,10 @@ def footer_dest(status, remote):
         )
     name, url = home
     where = f'{html.escape(name)} <span class="mono">{html.escape(view.host_of(url))}</span>'
-    # render_filed_under asked home's whoami already: None means it didn't answer.
+    # render_filed_under asked home's whoami already. A 4xx refused this CLI, and Approve gets the same answer.
+    if view.refused(status, url):
+        return f'<span class="dest bad">{where} refused this CLI, so Approve won\'t go through</span>'
+    # None otherwise means it didn't answer, or answered 5xx: Approve queues.
     if (status.get("whos") or {}).get(url, {}) is None:
         return f'<span class="dest warn">Queues for {where}, which didn\'t answer</span>'
     return f'<span class="dest">Sends to {where}</span>'

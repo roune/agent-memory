@@ -80,7 +80,12 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar, and the done line when there is one |
   | `code` is `inline-block`, at (0,0,1) | A long "Files as" id vanished whole behind an ellipsis | `.note .files code { display: inline }` |
   | `fieldset` has `margin-bottom: var(--pico-spacing)` | Kind's reason sat twice as far below it as Domain sat below Kind | `.seg { margin: 0 }`, at (0,1,0); the side column's gap spaces the controls |
-  | `--pico-primary-focus` is jade at half opacity | A focused segment's ring was 1.68:1 on the light track, under WCAG 1.4.11's 3:1 | The segments' ring uses `--pico-primary` |
+  | `--pico-primary-focus` is jade at half opacity | A focused segment's ring was 1.68:1 on the light track, and a bundle `j` focused 1.72:1 on the canvas, under WCAG 1.4.11's 3:1 | Both rings use `--pico-primary` |
+  | `nav` is a flex row of inline-block, padded `li`, with negative margins on its first and last list and a zero-width space in `li::before`, at up to (0,1,2) | The long queue's index laid its rows out side by side | `nav.index` and its `ol`, `li` and `li::before` tie those and come later: block, no margins, no `content` |
+  | `li` has a bottom margin, at (0,0,1) | Each failed item kept Pico's gap under its own padding and rule | `.failed .items > li` sets margin 0 and spaces them with padding and a rule |
+  | `h2` is 1.75rem with a top margin after a `p`, at (0,0,1) | The empty, failed and index headings were 1.75rem, a page heading's size | `:is(.empty, .failed, .index) h2` sets the type scale's size and its own margins |
+  | `code` is a padded `inline-block`, at (0,0,1) | A command in a notice or the failed panel sat in a padded box that couldn't wrap | `:is(.notice, .failed, .empty, .problem, .dest) code` is a light inline chip that wraps anywhere |
+  | A tooltip is one centred line (the badge's too), and Pico's hover animation ends on `translate(-50%, …)` | The hidden badge's reason ran off the window; below 700px, with a mouse, the animation pulled it back off the left edge | `.bundle > header .badge[data-tooltip]::before` wraps it; below 700px it hangs from the header's left edge, and a `(hover: hover) and (pointer: fine)` rule sets `--pico-tooltip-slide-to`, as the chip's does |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 
@@ -241,7 +246,7 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - **Not configured:** there is no home server, so no home chip. A red chip says no server is set up and names the command that sets one, and each footer says Approve and Reject need a server, as the banner does today (`render.py:192`).
   - **Failed:** a bordered panel, each item with its error and each command in its own block.
   - **Long note:** an amber line under the note, which keeps `aria-live`.
-- **A long queue.** Over five bundles, an index sits above them: one row per bundle, with repo, kind dot and time, linking to it. `j` and `k` move between bundles, and no key approves or rejects. They do nothing while focus is in an input, a textarea, a select or anything editable, or while a modifier key is held, so typing "j" in the note never jumps away (WCAG 2.1.4).
+- **A long queue.** Over five bundles, an index sits above them: one row per bundle, with repo, kind dot and time, linking to it. `j` and `k` move between bundles, and no key approves or rejects. They do nothing while focus is in an input, a textarea, a select or anything editable, or while a modifier key is held, so typing "j" in the note never jumps away. They only move, so a stray press does no harm. WCAG 2.1.4 asks more of single-key shortcuts, a way to turn them off or remap them, or keys that work only while a component has focus; this page doesn't claim it.
 - **Error pages** (the 400 and 409 answers) link the same stylesheets and keep their Back link.
 - **Accessibility.** Real `<label>`s, visible focus on every control including the segmented ones, AA contrast in both themes as measured above, and `prefers-reduced-motion` respected.
 
@@ -327,6 +332,7 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 ## Risks to watch
 
 - **Fighting Pico.** The critique's revision needed 95 rules, about a quarter of Pico's. If `review.css` reaches about half, plain CSS was the better choice, and that PR's review should say so. A rule that needs a long selector to beat Pico is the early sign. A new collision goes in the table in [How Pico is used](#how-pico-is-used).
+  After R4, `review.css` has 174 rule blocks to Pico's 384, about 45%: R3 had 120. R4's review says so. Most of R4's rules style what Pico has no part in (the index grid, the failed panel, commands, `kbd`), and its five collisions are in the table. Pico still does the reset, forms, dark mode, the busy state and tooltips.
 - **`light-dark()` needs a 2024 browser:** Chrome 123, Safari 17.5 or Firefox 120. In an older one every declaration that uses a token is dropped: cards and banners lose their borders and backgrounds, and muted text takes the body colour, because the `:root:root` override still replaces Pico's. Plainer, still usable.
 - **Pico's element selectors.** Pico styles bare elements, so the `pre` blocks in the Failed panel and the `code` in commands may change. The R1 and R4 screenshots cover the Failed panel.
 - **A stale summary.** Without JS, Filed under's summary keeps its load-time values after an edit. The inputs are what posts, and they are right.
