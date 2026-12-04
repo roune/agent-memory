@@ -762,13 +762,20 @@ blockquote.said {
   background: var(--surface);
 }
 
+/* A sentence, so the host and "which didn't answer" flow with its words: as flex items, each piece
+   was a column of its own once the footer got narrow. */
 .dest {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+  display: block;
   margin: 0 auto 0 0;
   font-size: var(--t-xs);
   color: var(--pico-muted-color);
+}
+
+/* Send to and its menu, side by side. */
+label.dest {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .dest select {
@@ -798,6 +805,278 @@ blockquote.said {
   --pico-color: var(--drop);
   --pico-border-color: color-mix(in srgb, var(--drop) 45%, transparent);
   --pico-background-color: var(--surface);
+}
+
+.dest.warn {
+  color: var(--warn);
+}
+
+.dest.bad {
+  display: block;
+  color: var(--drop);
+}
+
+/* ---------- States ---------- */
+
+/* Inline code in what needs a person: a light chip, not Pico's padded inline-block at (0,0,1). */
+:is(.notice, .failed, .empty, .problem, .dest) code {
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: var(--track);
+  color: var(--pico-color);
+  overflow-wrap: anywhere;
+}
+
+/* Commands, each in its own block, with what it does beside it. */
+.cmds {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(12rem, 1fr);
+  align-items: baseline;
+  gap: 0.375rem 0.875rem;
+  margin: 0.625rem 0 0;
+}
+
+.cmds dt code {
+  display: block;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--sunken);
+  color: var(--pico-h1-color);
+  white-space: pre-wrap;
+}
+
+.cmds dd {
+  margin: 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* Empty: what fills the inbox. Pico's h2 is 1.75rem with a top margin after a p, at (0,0,1). */
+.empty,
+.problem {
+  max-width: 44rem;
+  margin: 2.5rem auto;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+:is(.empty, .failed, .index) h2,
+.problem h1 {
+  margin: 0 0 0.375rem;
+  font-size: var(--t-lg);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+:is(.empty, .problem) p {
+  margin-bottom: 0.5rem;
+  font-size: var(--t-sm);
+}
+
+.problem pre {
+  max-height: 16rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--sunken);
+}
+
+/* Failed: a bordered panel, each item with its error and its own commands. */
+.failed {
+  margin: 0 0 1rem;
+  padding: 0.875rem 1rem 0.25rem;
+  border: 1px solid color-mix(in srgb, var(--drop) 45%, var(--line));
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.failed h2 {
+  color: var(--drop);
+}
+
+.failed h2 .n {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.failed > p {
+  margin: 0 0 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+}
+
+/* Pico's list items have a bottom margin at (0,0,1). */
+.failed .items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.failed .items > li {
+  margin: 0;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.failed .what {
+  margin: 0;
+  font-size: var(--t-sm);
+  font-weight: 600;
+}
+
+.failed .error {
+  margin: 0.125rem 0 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--drop);
+}
+
+.failed pre {
+  max-height: 12rem;
+  margin: 0 0 0.25rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--sunken);
+  color: var(--pico-color);
+}
+
+.failed .meta {
+  margin: 0.5rem 0 0;
+  font-size: var(--t-xs);
+}
+
+/* ---------- A long queue ---------- */
+
+/* Pico lays a nav out as a flex row of padded inline items, with negative margins on its first and last
+   list, at up to (0,1,2): nav.index ties those and comes later. */
+nav.index {
+  display: block;
+  margin: 0 0 1rem;
+  padding: 0.75rem 0.5rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+nav.index h2,
+nav.index .keys {
+  padding-inline: 0.5rem;
+}
+
+nav.index h2 {
+  display: inline;
+  margin-right: 0.75rem;
+  font-size: var(--t-md);
+}
+
+nav.index .keys {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+nav.index .keys[hidden] {
+  display: none;
+}
+
+nav.index kbd {
+  padding: 0 0.35rem;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--pico-h1-color);
+  font-size: var(--t-xs);
+}
+
+nav.index ol {
+  display: block;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+nav.index li {
+  display: block;
+  margin: 0;
+  padding: 0;
+}
+
+nav.index li::before {
+  content: none;
+}
+
+nav.index li a {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 12rem) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0.3rem 0.5rem;
+  border-radius: 5px;
+  font-size: var(--t-sm);
+  color: var(--pico-h2-color);
+  text-decoration: none;
+}
+
+nav.index li a:hover {
+  background: var(--track);
+}
+
+nav.index .kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.kind .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--k);
+}
+
+nav.index .repo {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+nav.index .line {
+  overflow: hidden;
+  color: var(--pico-muted-color);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+nav.index time {
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* j and k focus the bundle they move to. */
+article.bundle:focus {
+  outline: none;
+}
+
+article.bundle:focus-visible {
+  outline: 2px solid var(--pico-primary-focus);
+  outline-offset: 2px;
+}
+
+/* The hidden badge's reason is a sentence: Pico draws a tooltip on one line, at (0,2,1). */
+.bundle > header .badge[data-tooltip]::before {
+  width: max-content;
+  max-width: min(24rem, calc(100vw - 2rem));
+  font-size: var(--t-xs);
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
 }
 
 @media (max-width: 700px) {
@@ -847,6 +1126,59 @@ blockquote.said {
   }
 
   .status .chip[data-tooltip]::after {
+    display: none;
+  }
+
+  /* The footer: where the note goes on its own line, the buttons under it at the right. */
+  .bundle > footer {
+    flex-wrap: wrap;
+  }
+
+  .bundle > footer .dest {
+    flex: 1 0 100%;
+  }
+
+  .bundle > footer button[form^="reject-"] {
+    margin-left: auto;
+  }
+
+  .cmds {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cmds dd {
+    margin-bottom: 0.25rem;
+  }
+
+  nav.index li a {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.125rem 0.75rem;
+  }
+
+  nav.index .line {
+    grid-column: 1 / -1;
+  }
+
+  nav.index .repo {
+    grid-row: 2;
+    grid-column: 1;
+  }
+
+  /* The hidden badge's reason hangs from the header's left edge, like a chip's from the row of chips. */
+  .bundle > header {
+    position: relative;
+  }
+
+  .bundle > header .badge[data-tooltip] {
+    position: static;
+  }
+
+  .bundle > header .badge[data-tooltip]::before {
+    left: 1rem;
+    transform: translate(0, 0.25rem);
+  }
+
+  .bundle > header .badge[data-tooltip]::after {
     display: none;
   }
 }

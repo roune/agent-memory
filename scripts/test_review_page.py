@@ -447,6 +447,133 @@ class ReadableTimeTest(Page):
         self.assertEqual(self.module.readable_time("0001-01-01T00:00:00+05:00"), "0001-01-01T00:00:00+05:00")
 
 
+
+def status_for(url="http://127.0.0.1:8765", **extra):
+    """A page status as page_status returns it, for a home server at url."""
+    status = {
+        "configured": True,
+        "url": url,
+        "connected": True,
+        "error": "",
+        "who": {"auth": "off"},
+        "config": {"url": url, "token": None},
+        "outbox": {"queued": 0, "oldest": None},
+        "failed": [],
+        "whos": {url: {"auth": "off"}},
+        "homes": {url},
+    }
+    status.update(extra)
+    return status
+
+
+class StatesTest(Page):
+    """Each state renders from its status: no bundles, no server, a server that didn't answer, a failed item, a long note."""
+
+    def routes(self, url="http://127.0.0.1:8765"):
+        path = self.root / "home" / ".config" / "agent-memory" / "servers.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"[servers.default]\nurl = '{url}'\n[[routes]]\nrepo = '*'\nhome = 'default'\n", encoding="utf-8")
+
+    def footer(self, page):
+        return re.search(r"<footer>(.*?)</footer>", page, re.S).group(1)
+
+    def test_an_empty_inbox_says_what_fills_it(self):
+        page = self.render([], counts={"queue": 0, "all": 0})
+        self.assertIn('<h2 id="empty-h">The inbox is empty</h2>', page)
+        self.assertIn("<code>agent-memory land &lt;repo&gt; --since 72</code>", page)
+        self.assertIn("<code>agent-memory install --git-repo &lt;repo&gt;</code>", page)
+        self.assertNotIn('href="/?all=1">All inbox</a> has', page)
+
+    def test_an_empty_queue_leads_to_what_all_inbox_holds(self):
+        page = self.render([], counts={"queue": 0, "all": 3})
+        self.assertIn('<h2 id="empty-h">Nothing in the queue</h2>', page)
+        self.assertIn('<a href="/?all=1">All inbox</a> has 3 sessions', page)
+        self.assertIn("<code>agent-memory keep &lt;session-id&gt;</code>", page)
+        # All inbox itself, empty, is the empty inbox.
+        self.assertIn("The inbox is empty", self.render([], True, counts={"queue": 0, "all": 0}))
+
+    def test_no_server_says_so_in_a_chip_a_line_and_each_footer(self):
+        status = status_for(configured=False, url=None, connected=False, error=self.module.NO_SERVER, config=None, whos={}, homes=set())
+        page = self.render([self.git_bundle()], status=status)
+        self.assertIn('<p class="notice bad">No agent-memory server is configured', page)
+        self.assertIn(">No server</span>", page)
+        self.assertIn("Approve and Reject need a server.", self.footer(page))
+
+    def test_no_route_names_the_command_in_the_footer(self):
+        path = self.root / "home" / ".config" / "agent-memory" / "servers.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[servers.acme]\nurl = 'http://127.0.0.1:8765'\n[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n", encoding="utf-8")
+        footer = self.footer(self.render([self.git_bundle()], status=status_for()))
+        self.assertIn("No route sends this repo to a server", footer)
+        self.assertIn("<code>agent-memory route set github.com/example/proj &lt;server&gt;</code>", footer)
+
+    def test_a_server_that_did_not_answer_is_named_once_and_each_footer_says_the_note_queues(self):
+        url = "http://127.0.0.1:9"
+        self.routes(url)
+        error = f"the server at {url} did not answer: connection refused"
+        status = status_for(url, connected=False, error=error, who=None, whos={url: None})
+        page = self.render([self.git_bundle()], status=status)
+        self.assertIn(f'<p class="notice warn">Offline: the server at <code>{url}</code> did not answer: connection refused.', page)
+        self.assertEqual(page.count(f"<code>{url}</code>"), 1)
+        self.assertIn("Queues for default", self.footer(page))
+        self.assertIn("didn't answer", self.footer(page))
+        # Connected, the footer says where the note goes.
+        self.assertIn("Sends to default", self.footer(self.render([self.git_bundle()], status=status_for(url))))
+
+    def test_a_failed_item_shows_its_error_and_its_own_commands(self):
+        item = {
+            "op": "memory",
+            "status": 400,
+            "error": "occurred_at needs a time zone",
+            "created_at": "2026-11-06T10:00:00+00:00",
+            "body": {"repo": "github.com/example/proj", "text": "bad <b>one</b>"},
+        }
+        status = status_for(failed=[(Path("1700000000-abc.json"), item), (Path("broken.json"), None)])
+        page = self.render([], status=status, counts={"queue": 0, "all": 0})
+        panel = re.search(r'<section class="failed".*?</section>', page, re.S).group(0)
+        self.assertIn('<h2 id="failed-h">Failed <span class="n">2</span></h2>', panel)
+        self.assertIn('<p class="error">400 occurred_at needs a time zone</p>', panel)
+        self.assertIn("bad &lt;b&gt;one&lt;/b&gt;", panel)
+        # Each command in its own block, naming this item.
+        self.assertIn("<dt><code>agent-memory sync --retry-failed</code></dt>", panel)
+        self.assertIn("<dt><code>agent-memory sync --resolve 1700000000-abc drop</code></dt>", panel)
+        self.assertIn("<dt><code>agent-memory sync --resolve broken drop</code></dt>", panel)
+        self.assertIn("is not readable", panel)
+
+    def test_a_long_note_shows_its_line(self):
+        long = self.render([self.git_bundle(draft={"kind": "change", "domain": "code", "text": "x" * (self.module.LONG_TEXT_CHARS + 1), "commit": B})])
+        self.assertRegex(long, r'<p class="long" data-long-note aria-live="polite">')
+        short = self.render([self.git_bundle()])
+        self.assertRegex(short, r'<p class="long" data-long-note aria-live="polite" hidden>')
+
+
+class IndexTest(Page):
+    """Over five bundles, an index sits above them, one row per bundle, in page order."""
+
+    def bundles(self, count):
+        return [self.git_bundle(session_id=f"land-{number}") for number in range(count)]
+
+    def test_six_bundles_get_an_index_and_five_do_not(self):
+        self.assertNotIn('<nav class="index"', self.render(self.bundles(5)))
+        items = self.bundles(6)
+        page = self.render(items)
+        index = re.search(r'<nav class="index".*?</nav>', page, re.S).group(0)
+        self.assertIn('<h2 id="index-h">6 bundles</h2>', index)
+        self.assertEqual(re.findall(r'<a href="#([^"]+)">', index), [self.anchor(item) for item in items])
+        # Kind as a dot and a word, the repo, the note's first line and the time.
+        self.assertIn('<span class="kind k-change"><span class="dot" aria-hidden="true"></span>Change</span>', index)
+        self.assertIn('<span class="repo">example/proj</span>', index)
+        self.assertIn('<span class="line">why</span>', index)
+        self.assertIn('<time datetime="2026-11-06T10:00:00+00:00">', index)
+        # The index comes before the first bundle, and the j and k hint waits for the script.
+        self.assertLess(page.index('<nav class="index"'), page.index('<article class="bundle"'))
+        self.assertIn('<p class="keys" data-keys hidden>', index)
+
+    def test_a_long_first_line_is_cut(self):
+        self.assertEqual(self.module.review_render.first_line("\n\n  " + "w" * 200 + "\nsecond"), "w" * 139 + "…")
+        self.assertEqual(self.module.review_render.first_line(""), "")
+
+
 if __name__ == "__main__":
     unittest.main()
 

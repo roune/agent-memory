@@ -186,7 +186,8 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   `pyproject.toml`'s `package-data` names all four (it lists files by name, `pyproject.toml:76`), and CI's wheel and sdist checks list them too (`.github/workflows/test.yml:42-44`), since Homebrew builds from the sdist.
 - **Served from the review server.** `ReviewHandler.do_GET` answers `/assets/<name>` for those four names only, read with `importlib.resources`. Any other name is a 404, and no part of the URL becomes a filesystem path.
   - **Headers.** The answers get the same Host check, a `text/css` or `text/javascript` type, and `Cache-Control: max-age=31536000, immutable`. `_send` sets no caching header today, so without one the browser would fetch Pico's 83 KB on every load.
-  - **Cache busting.** The page links each file with `?v=` and the first 12 characters of the file's own SHA-256, not the CLI version. An edit to `review.css` in a clone then reaches the browser at once, though the version doesn't change.
+  - **Cache busting.** The page links each file with `?v=` and the first 12 characters of the file's own SHA-256, not the CLI version. An edit to `review.css` in a clone then reaches the browser at once, though the version doesn't change. A request with another `?v=`, or none, gets the file with `Cache-Control: no-store`: a page an older or newer CLI served would otherwise keep this file for a year under its own version.
+  - **`HEAD` gets http.server's 501.** The page never sends one, and nothing else asks this server.
   - The page stays small, and everything is local, so it still opens offline.
 - **`render_page` splits** into small functions: the bar, the bundle header, the source, the note, the side column, and the footer. Still f-strings and `html.escape`; no template engine. The page's functions stay in `review_ui/render.py`, and the bundle card's go in a new `review_ui/bundle.py`, so neither passes the 800 lines `test_architecture.py` allows a module.
 - **The bar:**
@@ -310,7 +311,9 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 - **Tests:**
   - Each state renders from its status: no bundles, no server configured, an unreachable server, a failed item, a long note.
   - The index appears at six bundles and not at five.
-  - An error page links the stylesheets.
+  - An error page links the stylesheets, names what didn't go through, and keeps Back.
+  - All inbox runs the same git as Queue, and the plain `:root` check reads rules inside `@media` and in selector lists.
+- **Each footer says where its note goes:** home, home that didn't answer (it queues), no server, or no route, with the `route set` command.
 - **Docs:** the review page in the README, and a screenshot in `docs/images/` if Miguel wants one there.
 
 ## Out of this plan

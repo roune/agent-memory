@@ -65,6 +65,15 @@ class AssetLookupTest(unittest.TestCase):
                 self.assertEqual(agent_memory_assets.asset_version(name), hashlib.sha256(data).hexdigest()[:12])
 
 
+def plain_root_blocks(css):
+    """The body of every innermost rule, inside @media too, whose selector list has a plain :root."""
+    return [
+        body
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if ":root" in [selector.strip() for selector in selectors.split(",")]
+    ]
+
+
 class ReviewCssTest(unittest.TestCase):
     def setUp(self):
         # The rules, without the comments that explain them.
@@ -89,11 +98,15 @@ class ReviewCssTest(unittest.TestCase):
             "--pico-font-size", "--pico-line-height", "--pico-border-radius", "--pico-spacing",
             "--pico-form-element-spacing-vertical", "--pico-form-element-spacing-horizontal",
         }
-        blocks = re.findall(r"(?:^|\})\s*:root\s*\{([^}]*)\}", self.css)
+        blocks = plain_root_blocks(self.css)
         self.assertTrue(blocks)
         for block in blocks:
             self.assertLessEqual(set(re.findall(r"(--pico-[a-z-]+)\s*:", block)), sizes)
         self.assertIn("--pico-muted-color: light-dark(#646b79, #8b94a5)", self.css)
+
+    def test_the_root_check_sees_media_queries_and_selector_lists(self):
+        css = "@media (min-width: 1px) {\n  :root { --pico-color: red; }\n}\nbody, :root { --pico-primary: red; }\n:root:root { --x: 1; }"
+        self.assertEqual(plain_root_blocks(css), [" --pico-color: red; ", " --pico-primary: red; "])
         self.assertIn("--pico-primary-hover-background: #006d46", self.css)
 
 
@@ -168,6 +181,14 @@ class FocusRingTest(unittest.TestCase):
         # And a hidden radio never takes a click meant for its neighbour's label.
         radios = re.search(r"\.seg input\[type=radio\],\s*\.seg input\[type=radio\]:disabled \{([^}]*)\}", css).group(1)
         self.assertIn("pointer-events: none", radios)
+
+
+class FooterTest(unittest.TestCase):
+    def test_where_the_note_goes_flows_as_a_sentence(self):
+        # As flex items, the words, the host and "which didn't answer" were three columns on a phone.
+        css = re.sub(r"/\*.*?\*/", "", (ASSETS / "review.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+        self.assertIn("display: block", re.search(r"(?m)^\.dest \{([^}]*)\}", css).group(1))
+        self.assertIn("display: flex", re.search(r"(?m)^label\.dest \{([^}]*)\}", css).group(1))
 
 
 class PageLinksTest(unittest.TestCase):

@@ -8,6 +8,7 @@ import hashlib
 import html
 import os
 import re
+import shlex
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -366,17 +367,30 @@ def render_linked():
     )
 
 
+def footer_dest(status, remote):
+    """Where Approve sends the note: home, home that didn't answer, or why there is nowhere to send it."""
+    if status is None:
+        return '<span class="dest"></span>'
+    if not status.get("configured"):
+        return '<span class="dest bad">Approve and Reject need a server.</span>'
+    home = view.bundle_home(status, remote)
+    if not home:
+        target = shlex.quote(remote) if remote else "'*'"
+        return (
+            '<span class="dest bad">No route sends this repo to a server: '
+            f"<code>agent-memory route set {html.escape(target)} &lt;server&gt;</code></span>"
+        )
+    name, url = home
+    where = f'{html.escape(name)} <span class="mono">{html.escape(view.host_of(url))}</span>'
+    # render_filed_under asked home's whoami already: None means it didn't answer.
+    if (status.get("whos") or {}).get(url, {}) is None:
+        return f'<span class="dest warn">Queues for {where}, which didn\'t answer</span>'
+    return f'<span class="dest">Sends to {where}</span>'
+
+
 def render_footer(status, anchor, remote, choices):
     """Where the note goes, then Reject and Approve. It sticks to the window's bottom while its bundle is in view."""
-    if choices:
-        dest = send_to_select(f"approve-{anchor}", choices)
-    else:
-        home = view.bundle_home(status, remote)
-        dest = (
-            f'<span class="dest">Sends to {html.escape(home[0])} <span class="mono">{html.escape(view.host_of(home[1]))}</span></span>'
-            if home
-            else '<span class="dest"></span>'
-        )
+    dest = send_to_select(f"approve-{anchor}", choices) if choices else footer_dest(status, remote)
     return (
         f"<footer>{dest}"
         f'<button type="submit" form="reject-{anchor}" class="outline reject">Reject</button>'
@@ -413,7 +427,7 @@ def form_action(path, include_all, next_anchor):
     return path + ("?" + "&amp;".join(query) if query else "")
 
 
-def render_bundle(item, status, include_all=False, next_anchor=""):
+def render_bundle(item, status, include_all=False, next_anchor="", index=None):
     sid = html.escape(item["session_id"])
     tool = html.escape(item.get("tool") or "")
     anchor = bundle_anchor(item)
@@ -444,8 +458,13 @@ def render_bundle(item, status, include_all=False, next_anchor=""):
     files_as = memory_rules.document_id(
         "‹person›" if person.get("token") or not person["person"] else person["person"], kind, item["session_id"]
     )
-    # The Approve form's first button is its default, which Enter in a field or on a Kind or Domain clicks.
-    # Disabled, it clicks nothing: only the footer's Approve approves, as a stray approve is hard to undo.
+    if index is not None:
+        # The long queue's index row, from what this bundle already worked out: no more git.
+        index.append({"anchor": anchor, "repo": repo_heading(remote, item.get("repo")), "kind": kind,
+                      "text": draft.get("text") or "", "when": item.get("ended_at") or ""})
+    # The Approve form's first button is its default, which Enter in a text field clicks. Disabled, it
+    # clicks nothing: only the footer's Approve approves, as a stray approve is hard to undo. For a Kind or
+    # Domain segment Chrome passes over a disabled button, so review.js stops Enter there.
     return f"""<article class="bundle" id="{anchor}" aria-labelledby="{anchor}-h">
 {render_header(item, anchor, remote)}
 <form id="approve-{anchor}" method="post" action="{form_action("/approve", include_all, next_anchor)}">

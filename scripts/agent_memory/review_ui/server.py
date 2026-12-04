@@ -32,7 +32,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_asset(self, name):
+    def _send_asset(self, name, query=""):
         """One of the packaged review files, by exact name. The name never becomes a path."""
         if name not in agent_memory_assets.REVIEW_ASSETS:
             self._send(404, "not found", "text/plain; charset=utf-8")
@@ -41,8 +41,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", agent_memory_assets.REVIEW_ASSETS[name])
         self.send_header("Content-Length", str(len(data)))
-        # The page links each file with ?v=<content hash>, so a cached copy is never stale.
-        self.send_header("Cache-Control", "max-age=31536000, immutable")
+        # The page links each file with ?v=<content hash>, so a cached copy is never stale. Another ?v=, from
+        # a page an older or newer CLI served, would keep this file under that version's URL: no-store then.
+        current = parse_qs(query).get("v", [""])[0] == agent_memory_assets.asset_version(name)
+        self.send_header("Cache-Control", "max-age=31536000, immutable" if current else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
@@ -73,7 +75,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         url = urlparse(self.path)
         if url.path.startswith("/assets/"):
-            self._send_asset(url.path[len("/assets/") :])
+            self._send_asset(url.path[len("/assets/") :], url.query)
             return
         if url.path != "/":
             # /favicon.ico and the like: without this, each built the whole page, whoami included.
@@ -101,6 +103,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         # The tab the form came from, kept through the redirect and every Back link.
         include_all = query.get("all", [""])[0] == "1"
         back = f"<p><a href='{'/?all=1' if include_all else '/'}'>Back</a></p>"
+        failed = {"/approve": "Approve didn't go through", "/reject": "Reject didn't go through"}.get(url.path, "Not done")
         # The bundle to open at afterwards. http.server doesn't check header values, so only an id goes in Location.
         next_anchor = query.get("next", [""])[0]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", next_anchor):
@@ -138,7 +141,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send(404, "not found")
                 return
         except approval.AlreadySettled as error:
-            self._send(409, f"<p>{html.escape(str(error))}</p>{back}")
+            self._send(409, render.error_page(failed, f"<p>{html.escape(str(error))}</p>", back))
             return
         except delivery.Refused as error:
             stored = ""
@@ -150,11 +153,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 )
             self._send(
                 error.error.status if 400 <= error.error.status < 500 else 400,
-                f"<p>{html.escape(str(error))}</p>{stored}<p>The bundle is kept.</p>{back}",
+                render.error_page(failed, f"<p>{html.escape(str(error))}</p>{stored}<p>The bundle is kept.</p>", back),
             )
             return
         except (SystemExit, ValueError, OSError, server_client.ConfigError) as error:
-            self._send(400, f"<p>{html.escape(str(error))}</p>{back}")
+            self._send(400, render.error_page(failed, f"<p>{html.escape(str(error))}</p>", back))
             return
         self.send_response(303)
         location = f"/?all=1&done={done}" if include_all else f"/?done={done}"

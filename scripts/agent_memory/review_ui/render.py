@@ -35,6 +35,34 @@ __SCRIPT__
 </html>
 """
 
+
+# A 400 or 409 answer to Approve or Reject: the page's look, what went wrong, and the way back.
+ERROR_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>__TITLE__ – agent-memory</title>
+__STYLES__
+</head>
+<body>
+<main class="container">
+<section class="problem" aria-labelledby="problem-h">
+<h1 id="problem-h">__TITLE__</h1>
+__BODY__
+</section>
+</main>
+</body>
+</html>
+"""
+
+
+def error_page(title, body, back):
+    parts = {"TITLE": html.escape(title), "STYLES": stylesheet_links(), "BODY": body + back}
+    return re.sub(r"__(TITLE|STYLES|BODY)__", lambda match: parts[match.group(1)], ERROR_PAGE)
+
+
 DONE = {
     "sent": ("ok", "Approved and sent to the server."),
     "queued": ("warn", "Approved and queued: the server didn't answer. agent-memory sync sends it."),
@@ -73,12 +101,12 @@ def render_chips(status):
     url = status.get("url") or ""
     chips = []
     if not status["configured"]:
-        chips.append(chip("bad", "No server", status["error"] + ". Approve and Reject need a server."))
+        chips.append(chip("bad", "No server", sentence(status["error"]) + ". Approve and Reject need a server."))
     elif status["connected"]:
         chips.append(chip("ok", server_chip_label(names.get(url, ""), url), "Home. " + connected_text(url, status["who"])))
     else:
         chips.append(
-            chip("warn", server_chip_label(names.get(url, ""), url, "offline"), f"Offline: {url} didn't answer ({status['error']}).")
+            chip("warn", server_chip_label(names.get(url, ""), url, "offline"), offline_text(url, status["error"]))
         )
     # Each other server a bundle on this page goes to: render_page asked it already, through server_view.
     homes = status.get("homes") or set()
@@ -90,7 +118,7 @@ def render_chips(status):
         else:
             said = (status.get("errors") or {}).get(other) or "no answer"
             chips.append(
-                chip("warn", server_chip_label(names.get(other, ""), other, "offline"), f"Offline: {other} didn't answer ({said}).")
+                chip("warn", server_chip_label(names.get(other, ""), other, "offline"), offline_text(other, said))
             )
     waiting = status["outbox"]
     if waiting["queued"]:
@@ -109,34 +137,45 @@ def notice(kind, text):
     return f'<p class="notice {kind}">{text}</p>'
 
 
+def sentence(text):
+    return text[:1].upper() + text[1:]
+
+
+def offline_text(url, error):
+    """"Offline: the server at <url> did not answer: …". server_client's message names the URL already: say it once."""
+    error = error.rstrip(".")
+    if url and url in error:
+        return f"Offline: {error}."
+    return f"Offline: {url} didn't answer ({error})."
+
+
+def offline_line(url, error):
+    """offline_text as HTML, with the URL as code."""
+    shown, text = html.escape(url), html.escape(offline_text(url, error))
+    return text.replace(shown, f"<code>{shown}</code>", 1) if shown else text
+
+
 def render_notices(status):
     """What needs a person: no server, a server that didn't answer, and what failed for good. Chips hold the rest."""
     if status is None:
         return ""
     parts = []
-    url = html.escape(status.get("url") or "")
     if not status["configured"]:
-        parts.append(notice("bad", html.escape(status["error"]) + ". Approve and Reject need a server."))
+        parts.append(notice("bad", html.escape(sentence(status["error"])) + ". Approve and Reject need a server."))
     elif not status["connected"]:
         parts.append(
             notice(
                 "warn",
-                f"Offline: <code>{url}</code> didn't answer ({html.escape(status['error'])}). "
-                "Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
+                offline_line(status.get("url") or "", status["error"])
+                + " Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
             )
         )
     homes = status.get("homes") or set()
     for other, who in (status.get("whos") or {}).items():
         if other == status.get("url") or other not in homes or who is not None:
             continue
-        said = html.escape((status.get("errors") or {}).get(other) or "no answer")
-        parts.append(
-            notice(
-                "warn",
-                f"Offline: <code>{html.escape(other)}</code> didn't answer ({said}). "
-                "Approve and Reject for its repos wait in the outbox.",
-            )
-        )
+        said = (status.get("errors") or {}).get(other) or "no answer"
+        parts.append(notice("warn", offline_line(other, said) + " Approve and Reject for its repos wait in the outbox."))
     if status["failed"]:
         parts.append(render_failed(status["failed"]))
     return "\n".join(parts)
@@ -200,16 +239,29 @@ def render_bar(status, include_all, counts, done, sent_to):
     )
 
 
+def commands(rows):
+    """Commands, each in its own block, with what it does beside it."""
+    return '<dl class="cmds">' + "".join(
+        f"<dt><code>{html.escape(command)}</code></dt><dd>{what}</dd>" for command, what in rows
+    ) + "</dl>"
+
+
 def render_failed(failed):
-    """Items the server refused for good, each with its error, and the stored text for a 409."""
+    """Items the server refused for good: each with its error, the stored text for a 409, and its own commands."""
     rows = []
     for path, item in failed:
+        name = html.escape(path.name)
         if item is None:
-            rows.append(f"<li><code>{html.escape(path.name)}</code>: not readable.</li>")
+            rows.append(
+                f'<li><p class="what"><code>{name}</code> is not readable.</p>'
+                + commands([(f"agent-memory sync --resolve {path.stem} drop", "Deletes it.")])
+                + "</li>"
+            )
             continue
         body = item.get("body") if isinstance(item.get("body"), dict) else {}
         what = {"memory": "Memory", "rejection": "Rejection"}.get(item.get("op"), "Item")
-        error = f"{item.get('status') or ''} {item.get('error') or ''}".strip()
+        error = f"{item.get('status') or ''} {item.get('error') or ''}".strip() or "No error was kept."
+        queued = item.get("created_at") or ""
         detail = ""
         if item.get("op") == "memory":
             detail = f"<pre>{html.escape(str(body.get('text') or '')[:2000])}</pre>"
@@ -218,24 +270,94 @@ def render_failed(failed):
         if outbox.is_conflict(item):
             stored_id = html.escape(item["stored_id"])
             detail += (
-                f'<p class="meta">The server already keeps {stored_id} with this text:</p>'
+                f'<p class="meta">The server already keeps <code>{stored_id}</code> with this text:</p>'
                 f"<pre>{html.escape(str(item.get('stored') or ''))}</pre>"
-                '<p class="meta">Choose one: <code>agent-memory sync --resolve '
-                f"{html.escape(path.stem)} supersede</code> sends the queued text as a new memory "
-                f"that supersedes {stored_id}, and <code>agent-memory sync --resolve "
-                f"{html.escape(path.stem)} drop</code> keeps {stored_id} as it is.</p>"
+            )
+            todo = commands(
+                [
+                    (f"agent-memory sync --resolve {path.stem} supersede",
+                     f"Sends the queued text as a new memory that supersedes <code>{stored_id}</code>."),
+                    (f"agent-memory sync --resolve {path.stem} drop", f"Keeps <code>{stored_id}</code> as it is."),
+                ]
+            )
+        else:
+            todo = commands(
+                [
+                    ("agent-memory sync --retry-failed", "Sends it again, with the others that failed, once you fix the cause."),
+                    (f"agent-memory sync --resolve {path.stem} drop", "Drops it."),
+                ]
             )
         rows.append(
-            f"<li>{what} for <code>{html.escape(body.get('repo') or '')}</code>, queued "
-            f"{html.escape(item.get('created_at') or '')}: {html.escape(error)}"
-            f"{detail}<p class=\"meta\">File: <code>{html.escape(path.name)}</code></p></li>"
+            f'<li><p class="what">{what} for <code>{html.escape(body.get("repo") or "")}</code>'
+            + (f", queued {html.escape(bundle.readable_time(queued))}" if queued else "")
+            + f'</p><p class="error">{html.escape(error)}</p>{detail}{todo}'
+            f'<p class="meta">File: <code>{name}</code></p></li>'
+        )
+    count = len(failed)
+    return (
+        '<section class="failed" aria-labelledby="failed-h">'
+        f'<h2 id="failed-h">Failed <span class="n">{count}</span></h2>'
+        f"<p>The server refused {'this' if count == 1 else 'these'}. "
+        f"{'It waits' if count == 1 else 'They wait'} in <code>outbox/failed/</code> until you choose.</p>"
+        f'<ol class="items">{"".join(rows)}</ol></section>'
+    )
+
+
+def render_empty(include_all, counts):
+    """No bundles: what fills the inbox, with the commands. On Queue, a link to what All inbox holds."""
+    hidden = (counts.get("all") or 0) - (counts.get("queue") or 0)
+    if not include_all and hidden > 0:
+        many = "sessions" if hidden != 1 else "session"
+        return (
+            '<section class="empty" aria-labelledby="empty-h">'
+            '<h2 id="empty-h">Nothing in the queue</h2>'
+            "<p>The queue holds sessions whose work is on the default branch, and anything you pinned. "
+            f'<a href="/?all=1">All inbox</a> has {hidden} {many} whose work isn\'t there yet.</p>'
+            + commands([("agent-memory keep <session-id>", "Pins one into the queue.")])
+            + "</section>"
         )
     return (
-        '<div class="banner bad"><strong>Failed</strong>: the server refused these. For a 409, choose '
-        "with <code>agent-memory sync --resolve &lt;item&gt; supersede|drop</code>. For another error, "
-        "fix the cause, then run <code>agent-memory sync --retry-failed</code>, or drop it with "
-        "<code>agent-memory sync --resolve &lt;item&gt; drop</code>."
-        f'<ul>{"".join(rows)}</ul></div>'
+        '<section class="empty" aria-labelledby="empty-h">'
+        '<h2 id="empty-h">The inbox is empty</h2>'
+        "<p>An editor hook files each session when it ends, and the git hooks file each commit on the "
+        "default branch. Sessions from before the install aren't filed.</p>"
+        + commands(
+            [
+                ("agent-memory install --git-repo <repo>", "Adds the editor hooks, and git hooks for that repo."),
+                ("agent-memory land <repo> --since 72", "Files the default branch's commits of the last 72 hours."),
+                ("agent-memory note --session-id <id> --kind learning --domain code --text \"…\"",
+                 "Files a note of your own."),
+            ]
+        )
+        + "</section>"
+    )
+
+
+# Over this many bundles, an index sits above them.
+INDEX_OVER = 5
+
+
+def first_line(text, limit=140):
+    line = next((part.strip() for part in str(text).splitlines() if part.strip()), "")
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def render_index(rows):
+    """One row per bundle: kind, repo, the note's first line and when, each linking to its bundle."""
+    links = "".join(
+        f'<li><a href="#{row["anchor"]}">'
+        f'<span class="kind k-{row["kind"]}"><span class="dot" aria-hidden="true"></span>{bundle.KIND_NAMES[row["kind"]]}</span>'
+        f'<span class="repo">{html.escape(row["repo"])}</span>'
+        f'<span class="line">{html.escape(first_line(row["text"]))}</span>'
+        + (f'<time datetime="{html.escape(row["when"])}">{html.escape(bundle.readable_time(row["when"]))}</time>' if row["when"] else "<span></span>")
+        + "</a></li>"
+        for row in rows
+    )
+    return (
+        '<nav class="index" aria-labelledby="index-h">'
+        f'<h2 id="index-h">{len(rows)} bundles</h2>'
+        '<p class="keys" data-keys hidden><kbd>j</kbd> and <kbd>k</kbd> move to the next and the previous one.</p>'
+        f"<ol>{links}</ol></nav>"
     )
 
 
@@ -246,14 +368,17 @@ def render_page(items, include_all, status=None, done="", sent_to="", counts=Non
     else:
         counts.setdefault("all", len(items))
     if not items:
-        body = "<p>Nothing to review.</p>"
+        body = render_empty(include_all, counts)
     else:
         # Each form names the bundle after it, so the page opens there after an Approve or Reject
         # without another offered(), which would run git for every unpinned bundle.
         anchors = [bundle.bundle_anchor(item) for item in items] + [""]
+        rows = []
         body = "\n".join(
-            bundle.render_bundle(item, status, include_all, anchors[index + 1]) for index, item in enumerate(items)
+            bundle.render_bundle(item, status, include_all, anchors[number + 1], rows) for number, item in enumerate(items)
         )
+        if len(items) > INDEX_OVER:
+            body = render_index(rows) + "\n" + body
     # After the bundles: rendering them asks each server they go to, and the chips show those.
     parts = {
         "TITLE": page_title(done, sent_to),
