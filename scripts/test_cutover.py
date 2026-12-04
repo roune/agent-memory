@@ -669,7 +669,7 @@ class ReviewPageTest(ReviewPageCase):
         self.bundle()
         page = self.get()
         self.assertIn("Connected to", page)
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
 
     def test_offline_says_so_and_approve_queues(self):
         self.connect(dead_url())
@@ -896,7 +896,7 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.connect(self.server.url, "am_left_over")
         self.bundle()
         page = self.get()
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
         self.assertNotIn("set by your token", page)
 
     def test_per_repo_mode_shows_each_bundle_the_identity_of_its_own_server(self):

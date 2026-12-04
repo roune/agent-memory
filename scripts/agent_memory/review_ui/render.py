@@ -20,7 +20,7 @@ PAGE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Review – agent-memory</title>
+<title>__TITLE__</title>
 __STYLES__
 </head>
 <body>
@@ -142,16 +142,33 @@ def render_notices(status):
     return "\n".join(parts)
 
 
-def render_done(done, sent_to):
-    """The done message: one line in the bar, so it stays in view."""
+def done_text(done, sent_to):
+    """(kind, text) of what the last Approve or Reject did, or None."""
     if done not in DONE:
-        return ""
+        return None
     kind, text = DONE[done]
     if sent_to and done == "sent":
         text = f"Approved and sent to {sent_to}."
     elif sent_to and done == "queued":
         text = f"Approved and queued for {sent_to}: it didn't answer. agent-memory sync sends it."
+    return kind, text
+
+
+def render_done(done, sent_to):
+    """The done message: one line in the bar, so it stays in view."""
+    found = done_text(done, sent_to)
+    if not found:
+        return ""
+    kind, text = found
     return f'<p class="done {kind}" role="status">{bundle.icon("check", 16)}{html.escape(text)}</p>'
+
+
+def page_title(done, sent_to):
+    """"Approved and queued for team – Review – agent-memory". A page load doesn't announce the done line's
+    role="status", and the page opens at the next bundle, past the bar: a screen reader reads the title."""
+    found = done_text(done, sent_to)
+    lead = re.split(r"[:.]", found[1], maxsplit=1)[0] + " – " if found else ""
+    return html.escape(lead + "Review – agent-memory")
 
 
 QUEUE_TITLE = "Sessions whose work is on the default branch, plus anything you pinned"
@@ -239,6 +256,7 @@ def render_page(items, include_all, status=None, done="", sent_to="", counts=Non
         )
     # After the bundles: rendering them asks each server they go to, and the chips show those.
     parts = {
+        "TITLE": page_title(done, sent_to),
         "STYLES": stylesheet_links(),
         "SCRIPT": script_tag(),
         "BAR": render_bar(status, include_all, counts, done, sent_to),
@@ -247,7 +265,7 @@ def render_page(items, include_all, status=None, done="", sent_to="", counts=Non
         "ICONS": bundle.ICONS,
     }
     # One pass over the template: text that a part brings in is never read as a placeholder.
-    return re.sub(r"__(STYLES|SCRIPT|ICONS|BAR|NOTICES|ITEMS)__", lambda match: parts[match.group(1)], PAGE)
+    return re.sub(r"__(TITLE|STYLES|SCRIPT|ICONS|BAR|NOTICES|ITEMS)__", lambda match: parts[match.group(1)], PAGE)
 
 
 def asset_url(name):

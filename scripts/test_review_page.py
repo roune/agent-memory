@@ -230,7 +230,8 @@ class ApproveFormTest(Page):
         item = self.git_bundle()
         anchor = self.anchor(item)
         controls = form_controls(self.render([item]))
-        buttons = {text: form for form, text, _ in controls.buttons}
+        # Not the Approve form's disabled default button, which only stops Enter from approving.
+        buttons = {text: form for form, text, attrs in controls.buttons if "disabled" not in attrs}
         self.assertEqual(buttons, {"Approve": f"approve-{anchor}", "Reject": f"reject-{anchor}"})
         # A Reject never sends what the Approve form holds.
         self.assertEqual(submitted(self.render([item]), f"reject-{anchor}"), {"session_id": "land-x", "tool": "git"})
@@ -448,3 +449,34 @@ class ReadableTimeTest(Page):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixesTest(Page):
+    """What PR 56's review asked for: the outcome in the title, no approve on Enter, and what Approve falls back to."""
+
+    def test_the_title_says_what_the_last_approve_or_reject_did(self):
+        # A page load doesn't announce role="status", and the page opens past the bar: a screen reader reads the title.
+        self.assertIn("<title>Review – agent-memory</title>", self.render([]))
+        self.assertIn("<title>Approved and queued for team – Review – agent-memory</title>", self.render([], done="queued", sent_to="team"))
+        self.assertIn("<title>Rejected – Review – agent-memory</title>", self.render([], done="rejected"))
+        self.assertIn("<title>Review – agent-memory</title>", self.render([], done="<b>"))
+
+    def test_enter_in_the_approve_form_never_approves(self):
+        # Implicit submission clicks the form's default button, its first submit button: a disabled one does nothing.
+        page = self.render([self.session_bundle(), self.git_bundle()])
+        for item in (self.session_bundle(), self.git_bundle()):
+            anchor = self.anchor(item)
+            form = page.split(f'<form id="approve-{anchor}"', 1)[1].split("</form>", 1)[0]
+            self.assertRegex(form, r'^[^>]*>\s*<button type="submit" disabled hidden></button>')
+            self.assertEqual(form.count("<button"), 1)
+
+    def test_with_auth_off_each_identity_field_carries_what_approve_falls_back_to(self):
+        page = self.render([self.session_bundle()])
+        for name, value in (("org", "roune"), ("team", "core"), ("person", "dev")):
+            with self.subTest(name):
+                self.assertRegex(page, rf'<input name="{name}" type="text" value="{value}" data-fallback="{value}"')
+
+    def test_kind_and_domain_names_cover_the_kinds_and_domains_approve_takes(self):
+        bundle = self.module.review_bundle
+        self.assertEqual(tuple(bundle.KIND_NAMES), self.module.KINDS)
+        self.assertEqual(tuple(bundle.DOMAIN_NAMES), self.module.DOMAINS)

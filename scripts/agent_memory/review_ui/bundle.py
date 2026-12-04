@@ -129,10 +129,10 @@ def identity_fields(status, iden, remote="", url=None, token=None):
     person_d = html.escape(iden.get("person") or "")
     return (
         '<div class="pair">\n'
-        f'<label>Organization <input name="org" type="text" value="{org_d}" autocomplete="organization"></label>\n'
-        f'<label>Team <input name="team" type="text" value="{team_d}" autocomplete="organization-title"></label>\n'
+        f'<label>Organization <input name="org" type="text" value="{org_d}" data-fallback="{org_d}" autocomplete="organization"></label>\n'
+        f'<label>Team <input name="team" type="text" value="{team_d}" data-fallback="{team_d}" autocomplete="organization-title"></label>\n'
         "</div>\n"
-        f'<label>Person (id prefix) <input name="person" type="text" value="{person_d}"></label>'
+        f'<label>Person (id prefix) <input name="person" type="text" value="{person_d}" data-fallback="{person_d}"></label>'
     )
 
 
@@ -444,9 +444,12 @@ def render_bundle(item, status, include_all=False, next_anchor=""):
     files_as = memory_rules.document_id(
         "‹person›" if person.get("token") or not person["person"] else person["person"], kind, item["session_id"]
     )
+    # The Approve form's first button is its default, which Enter in a field or on a Kind or Domain clicks.
+    # Disabled, it clicks nothing: only the footer's Approve approves, as a stray approve is hard to undo.
     return f"""<article class="bundle" id="{anchor}" aria-labelledby="{anchor}-h">
 {render_header(item, anchor, remote)}
 <form id="approve-{anchor}" method="post" action="{form_action("/approve", include_all, next_anchor)}">
+<button type="submit" disabled hidden></button>
 <input type="hidden" name="session_id" value="{sid}">
 <input type="hidden" name="tool" value="{tool}">
 <div class="sheet">

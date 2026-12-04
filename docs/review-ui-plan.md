@@ -77,9 +77,10 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | `details summary::after` floats the chevron right, after the summary's content | Filed under's chevron sat under its list | `.side details summary::after` is absolute, top right |
   | `article > header` and `article > footer` bleed with negative margins and a tinted background | The bundle's header and footer stuck out of the card | `.bundle > header` and `.bundle > footer`, at (0,1,1), set margin 0 and their own background |
   | `button[type=submit]` is full width, at (0,1,1) | Approve and Reject filled the footer | `.bundle > footer button` sets `width: auto` |
-  | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar with its done line |
+  | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar, and the done line when there is one |
   | `code` is `inline-block`, at (0,0,1) | A long "Files as" id vanished whole behind an ellipsis | `.note .files code { display: inline }` |
   | `fieldset` has `margin-bottom: var(--pico-spacing)` | Kind's reason sat twice as far below it as Domain sat below Kind | `.seg { margin: 0 }`, at (0,1,0); the side column's gap spaces the controls |
+  | `--pico-primary-focus` is jade at half opacity | A focused segment's ring was 1.68:1 on the light track, under WCAG 1.4.11's 3:1 | The segments' ring uses `--pico-primary` |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 
@@ -131,7 +132,7 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   | warn | `#a35600` | `#f2c46b` | Queued, offline, long note, a value not set |
   | ok | `#12915f` | `#2fcf8f` | Connected dot, done icon |
 
-  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1 on our surfaces and 5.28:1 on Pico's dark input background, where Pico uses it for placeholders. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1. Light warn is at least 4.73:1, the track included; the concepts' `#b25e00` was 4.44:1 on the sunken column, where "Not set" shows. Drop is at least 5.76:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas, 5.76:1 on the light track. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
+  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1 on our surfaces and 5.28:1 on Pico's dark input background, where Pico uses it for placeholders. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1. Light warn is at least 4.73:1, the track included; the concepts' `#b25e00` was 4.44:1 on the sunken column, where "Not set" shows. Drop is at least 5.76:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas, 5.76:1 on the light track. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.3:1 on the light track and 3.1:1 on the dark, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
 - **Surfaces.** Cards have a 1px border, a 10px radius and no shadow. Controls have a 6px radius.
 - **Icons.** Five inline SVG symbols in the page, for a commit, a pull request, an agent session, a note and a check. No icon font.
 - **Layout.**
@@ -152,7 +153,7 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   └──────────────────────────────────────────────────────────────────────────────────────────────────┘
   ```
 
-  Below 860px the side column drops under the note. Below 700px the top bar stops being sticky, because it would take an eighth of a phone screen.
+  Below 860px the side column drops under the note. Below 700px only the done line sticks: the whole bar would take an eighth of a phone screen.
 - **Restraint.** No gradients and no motion beyond what Pico does for focus and `details`. The one strong element is the note.
 
 ## What the concepts showed
@@ -224,12 +225,14 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - Where there is a choice, it shows the Send to select instead, joined to the Approve form with `form="approve-…"`. That works without JS.
   - Reject is a neutral outline button that turns red on hover, and Approve is Pico's primary button.
   - The Reject form stays separate and empty but for its hidden fields, and its button uses `form="reject-…"`, so a Reject never sends the Approve fields.
+- **Enter never approves.** Each Approve form's first submit button is a disabled, hidden one: Enter in a text field clicks the form's default button, and a disabled one does nothing. For a radio Chrome passes over a disabled button and clicks Approve in the footer, so the page script stops Enter on a Kind or Domain segment.
 - **Submitting shows it.** On submit the page script sets `aria-busy="true"` on the button, which Pico draws as a spinner, and disables both buttons, so a double click can't approve twice.
 - **After Approve or Reject, the page opens at the next bundle,** through a fragment on the 303's `Location`, instead of at the top:
   - **The page names the next bundle.** Each form's action carries `next=<anchor>`, the id of the bundle after it, written when the page renders. Working it out on the server would mean another `offered()` per POST, and so git for every unpinned bundle, the cost PR #51 removed.
   - **The handler checks it.** `next` must match `[A-Za-z0-9_-]+` before it goes into `Location`, because http.server doesn't check header values. Anything else is dropped, and the page opens at the top.
-  - **The anchor clears the bar.** Each bundle has `scroll-margin-top` for the sticky bar.
-  - **The done message stays in view.** It sits in the sticky bar, not above the first bundle, so a jump to the next bundle can't scroll "queued: the server didn't answer" away. A page load doesn't announce `role="status"`, so R3's review checks what a screen reader says after the redirect.
+  - **The anchor clears the bar.** Each bundle's `scroll-margin-top` is the sticky bar's height, and the done line's with it when there is one. Below 700px only the done line sticks, so the margin is that line's.
+  - **The done message stays in view.** It sits in the sticky bar, not above the first bundle, so a jump to the next bundle can't scroll "queued: the server didn't answer" away.
+  - **And a screen reader hears it.** A page load doesn't announce `role="status"`, and the page opens past the bar, so the title leads with it: "Approved and queued for team – Review – agent-memory".
 - **And it stays on the tab it came from.** Today the redirect is `/?done=…` (`server.py:124`) and every error page's Back link is `/`, so an Approve from All inbox lands on Queue. On All inbox, the forms post to `/approve?all=1&next=…` and `/reject?all=1&next=…`. The handler already routes on the path alone, so the posted fields don't change. The redirect and the Back links keep `all=1`.
 - **States:**
   - **Empty:** what fills the inbox, with the commands. A hook files sessions, and `agent-memory land <repo>` files default-branch commits.
@@ -298,6 +301,7 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
   - The redirect names the next bundle from the form's `next`, and a `next` that isn't `[A-Za-z0-9_-]+` is dropped.
   - No POST runs `offered()`.
   - An Approve, a Reject and an error page from All inbox all lead back to `/?all=1`, and from Queue to `/`.
+  - The title leads with what the last Approve or Reject did, and Enter in the Approve form never approves.
 
 ### PR R4: States and long queues
 

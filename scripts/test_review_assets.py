@@ -132,6 +132,43 @@ class ReviewScriptTest(unittest.TestCase):
         self.assertNotIn("fetch(", script)
         self.assertNotIn("XMLHttpRequest", script)
 
+    def test_a_page_the_browser_fills_back_in_is_worked_out_again(self):
+        # Without the back-forward cache the browser restores the fields after the script ran: every pageshow,
+        # not only a persisted one, sets Send to's blocks, the summary and Files as again, and re-enables the buttons.
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        handler = script.split('window.addEventListener("pageshow"', 1)[1]
+        self.assertNotIn("persisted", handler)
+        self.assertIn("form.reviewShow()", handler)
+        self.assertIn("form.reviewRefresh()", handler)
+        self.assertIn("button.disabled = false", handler)
+
+    def test_enter_on_a_segment_is_stopped_before_chrome_clicks_approve(self):
+        # The disabled default button stops Enter in a text field. For a radio Chrome clicks the first enabled submit button.
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        guard = script.split('document.addEventListener("keydown"', 1)[1].split("});", 1)[0]
+        self.assertIn('event.key === "Enter"', guard)
+        self.assertIn('target.type === "radio"', guard)
+        self.assertIn('indexOf("approve-") === 0', guard)
+        self.assertIn("event.preventDefault()", guard)
+
+    def test_readable_takes_only_iso_times_as_python_does(self):
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        self.assertIn("if (!ISO.test(value)) return value;", script)
+        # new Date(y, m, d) reads a year below 100 as 19xx.
+        self.assertNotIn("new Date(when.getFullYear()", script)
+
+
+class FocusRingTest(unittest.TestCase):
+    def test_the_segmented_focus_ring_passes_three_to_one(self):
+        # Pico's --pico-primary-focus is half-transparent jade, 1.68:1 on the light track (WCAG 1.4.11).
+        css = re.sub(r"/\*.*?\*/", "", (ASSETS / "review.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+        ring = re.search(r"\.seg \[type=radio\]:focus-visible \+ label \{([^}]*)\}", css).group(1)
+        self.assertIn("var(--pico-primary)", ring)
+        self.assertNotIn("--pico-primary-focus", ring)
+        # And a hidden radio never takes a click meant for its neighbour's label.
+        radios = re.search(r"\.seg input\[type=radio\],\s*\.seg input\[type=radio\]:disabled \{([^}]*)\}", css).group(1)
+        self.assertIn("pointer-events: none", radios)
+
 
 class PageLinksTest(unittest.TestCase):
     def setUp(self):
