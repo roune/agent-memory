@@ -1,0 +1,176 @@
+/* The review page's own stylesheet, over Pico CSS 2.1.1 jade (docs/review-ui-plan.md).
+   Pico is never edited and this file has no !important: a Pico rule is beaten by
+   scope. "How Pico is used" in the plan lists each collision and its fix. */
+
+/* ---------- Tokens ---------- */
+
+/* Pico's own variables. Pico grows its root size to 131.25% on wide screens from
+   :host,:root inside media queries; this rule comes later, so 14px holds at every width. */
+:root {
+  --pico-font-size: 87.5%;
+  --pico-line-height: 1.5;
+  --pico-border-radius: 6px;
+  --pico-spacing: 0.875rem;
+  --pico-form-element-spacing-vertical: 0.375rem;
+  --pico-form-element-spacing-horizontal: 0.625rem;
+
+  /* Ours. light-dark() follows the color-scheme Pico sets, for
+     prefers-color-scheme and data-theme alike. */
+  --canvas: light-dark(#f5f6f8, #0f1219);
+  --surface: light-dark(#ffffff, #181c25);
+  --sunken: light-dark(#f8f9fb, #1b2029);
+  --line: light-dark(#e3e6eb, #272d3a);
+  --track: light-dark(#eef0f3, #11151d);
+  --faint: light-dark(#9aa1ad, #5d6574);   /* disabled options only: 2.6:1 */
+
+  --change: light-dark(#3b5bdb, #8ea6ff);
+  --learning: light-dark(#0f766e, #2db3a6);
+  --decision: light-dark(#7c3aed, #c4a1ff);
+  --drop: light-dark(#b42318, #f0786c);
+  --warn: light-dark(#b25e00, #f2c46b);
+  --ok: light-dark(#12915f, #2fcf8f);
+
+  /* The type scale: four sizes, nothing between them. */
+  --t-xs: 0.857rem;   /* 12px: labels, meta, ids */
+  --t-sm: 0.929rem;   /* 13px: secondary text, controls */
+  --t-md: 1rem;       /* 14px: body, inputs */
+  --t-lg: 1.071rem;   /* 15px: the note, titles */
+}
+
+/* Pico sets its colours inside theme blocks at (0,2,0) (:root:not([data-theme])),
+   which beat a :root override. A Pico colour we change is set here, at (0,2,0), after Pico. */
+:root:root {
+  /* Pico's dark muted, #7b8495, is 4.34:1 on the sunken column; this is at least 5.35:1. */
+  --pico-muted-color: light-dark(#646b79, #8b94a5);
+  /* White on Pico's dark hover, #00895a, is 4.44:1. Its light hover is 6.41:1, so both themes use it. */
+  --pico-primary-hover-background: #006d46;
+  --pico-primary-hover-border: #006d46;
+}
+
+/* ---------- Base ---------- */
+
+body {
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Pico's .container steps through fixed widths, with no side padding from 576px: one width, padded at every size. */
+main.container {
+  max-width: calc(1120px + 2.5rem);
+  padding-block: 1rem 4rem;
+  padding-inline: 1.25rem;
+}
+
+/* Pico gives a textarea no height, so the note showed two lines. */
+textarea {
+  min-height: 7rem;
+}
+
+h1 {
+  margin: 0 0 0.25rem;
+  font-size: var(--t-lg);
+  font-weight: 600;
+}
+
+code,
+pre {
+  font-size: var(--t-xs);
+}
+
+pre {
+  padding: 0.625rem 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+time {
+  font-variant-numeric: tabular-nums;
+}
+
+.meta {
+  margin-bottom: 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+}
+
+/* ---------- A bundle ---------- */
+
+/* Pico's article has a seven-layer shadow, set in its theme block: a hairline instead. */
+article.bundle {
+  margin-bottom: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+.bundle fieldset {
+  margin-bottom: var(--pico-spacing);
+}
+
+ul.commits {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--pico-border-radius);
+}
+
+ul.commits li {
+  list-style: none;
+  margin: 0;
+  padding: 0.375rem 0.75rem;
+  font-size: var(--t-sm);
+}
+
+ul.commits li + li {
+  border-top: 1px solid var(--line);
+}
+
+ul.commits code {
+  padding: 0;
+  background: none;
+  color: var(--pico-muted-color);
+}
+
+/* Reject: neutral, red when it's about to act. Pico's .outline hover rule is (0,4,0);
+   the second rule ties it and comes later, and names :active and :focus as Pico does. */
+:is(button, [type=submit]).outline.reject {
+  --pico-color: var(--pico-h2-color);
+  --pico-border-color: var(--line);
+  --pico-background-color: var(--surface);
+}
+
+:is(button, [type=submit]).outline.reject:is([aria-current], :hover, :active, :focus) {
+  --pico-color: var(--drop);
+  --pico-border-color: color-mix(in srgb, var(--drop) 45%, transparent);
+  --pico-background-color: var(--surface);
+}
+
+/* ---------- Banners ---------- */
+
+.banner {
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--pico-border-radius);
+  background: var(--surface);
+  font-size: var(--t-sm);
+}
+
+.banner.ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+}
+
+.banner.warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+
+.banner.bad {
+  border-color: color-mix(in srgb, var(--drop) 45%, var(--line));
+  background: color-mix(in srgb, var(--drop) 6%, var(--surface));
+}
+
+.banner ul {
+  margin: 0.5rem 0 0;
+}

@@ -8,11 +8,14 @@ The tag must be v<version>, with the version from pyproject.toml, and
 compose.yaml and compose.team.yaml must default to
 ghcr.io/roune/agent-memory-server:<version>. The copy of compose.yaml that the
 wheel carries, scripts/agent_memory_assets/compose.yaml, must pin the same
-version and be byte-for-byte the root file. The release workflow runs it before
+version and be byte-for-byte the root file. The review page's Pico CSS,
+scripts/agent_memory_assets/pico.jade.min.css, must be the file its pin names:
+an edit to Pico goes in review.css instead. The release workflow runs it before
 it builds anything, and CI runs it on every PR with the current version, so a
 version bump that misses a compose file fails there first.
 """
 
+import hashlib
 import sys
 import tomllib
 from pathlib import Path
@@ -20,10 +23,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # The pin's pattern is shared with `agent-memory setup`, which reads it from the installed package.
-from agent_memory_assets import IMAGE, pins  # noqa: E402
+from agent_memory_assets import IMAGE, PICO, PICO_SHA256, pins  # noqa: E402
 
 COMPOSE_FILES = ("compose.yaml", "compose.team.yaml", "scripts/agent_memory_assets/compose.yaml")
 PACKAGED = "scripts/agent_memory_assets/compose.yaml"
+VENDORED_PICO = f"scripts/agent_memory_assets/{PICO}"
 
 
 def version(root=ROOT):
@@ -47,6 +51,13 @@ def problems(tag, root=ROOT):
             found.append(f"{name} pins {IMAGE} at {shown}; it should pin {expected}")
     if (root / PACKAGED).is_file() and (root / "compose.yaml").is_file() and (root / PACKAGED).read_bytes() != (root / "compose.yaml").read_bytes():
         found.append(f"{PACKAGED} differs from compose.yaml; copy it: cp compose.yaml {PACKAGED}")
+    if not (root / VENDORED_PICO).is_file():
+        found.append(f"{VENDORED_PICO} is missing")
+    elif hashlib.sha256((root / VENDORED_PICO).read_bytes()).hexdigest() != PICO_SHA256:
+        found.append(
+            f"{VENDORED_PICO} is not the Pico CSS its pin names (PICO_SHA256 in agent_memory_assets): "
+            "restore it, and put the change in review.css"
+        )
     return found
 
 

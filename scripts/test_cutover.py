@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -32,6 +33,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import agent_memory
+import agent_memory_assets
 import outbox
 import server_client
 from stub_server import SilentServer, StubServer
@@ -732,6 +734,72 @@ class AuthOnReviewPageTest(ReviewPageTest):
         page = self.get()
         self.assertIn('placeholder="set by your token" readonly', page)
         self.assertNotIn('value="tester"', page, "the identity file is only a hint with auth on")
+
+
+class ReviewAssetsTest(ReviewPageCase):
+    """/assets/<name>: the page's stylesheets and script, from an allow-list, cached until they change."""
+
+    def fetch(self, path, headers=None):
+        request = Request(self.base + path, headers=headers or {})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, response.headers, response.read()
+        except HTTPError as error:
+            with contextlib.closing(error):
+                return error.code, error.headers, error.read()
+
+    def test_every_file_the_page_links_is_served_with_its_type_and_a_long_cache(self):
+        page = self.get("/")
+        links = re.findall(r'(?:href|src)="(/assets/[^"]+)"', page)
+        names = [link.split("/assets/", 1)[1].split("?", 1)[0] for link in links]
+        self.assertEqual(names, ["pico.jade.min.css", "review.css", "review.js"])
+        for link, name in zip(links, names):
+            with self.subTest(name):
+                # ?v= is the file's content hash, so an edit reaches the browser and a cached copy is never stale.
+                self.assertTrue(link.endswith("?v=" + agent_memory_assets.asset_version(name)), link)
+                status, headers, body = self.fetch(link)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, agent_memory_assets.asset_bytes(name))
+                self.assertEqual(headers["Content-Type"], agent_memory_assets.REVIEW_ASSETS[name])
+                self.assertEqual(headers["Cache-Control"], "max-age=31536000, immutable")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    def test_the_licence_is_served_too(self):
+        status, _, body = self.fetch("/assets/pico.LICENSE.md")
+        self.assertEqual(status, 200)
+        self.assertIn(b"MIT License", body)
+
+    def test_a_name_off_the_list_is_not_found_and_never_becomes_a_path(self):
+        for path in (
+            "/assets/__init__.py",
+            "/assets/compose.yaml",
+            "/assets/",
+            "/assets/review.css/",
+            "/assets/../agent_memory.py",
+            "/assets/%2e%2e/agent_memory.py",
+            "/assets/..%2fagent_memory.py",
+            "/assets/REVIEW.CSS",
+        ):
+            with self.subTest(path):
+                status, _, body = self.fetch(path)
+                self.assertEqual(status, 404)
+                self.assertEqual(body, b"not found")
+
+    def test_another_path_is_not_found_without_building_the_page(self):
+        # /favicon.ico used to build the whole page, whoami and the queue included.
+        # Patched where the handler looks them up: the page asks view for the status and inbox for the bundles.
+        built = AssertionError("built the page")
+        with mock.patch.object(agent_memory.review_ui.view, "page_status", side_effect=built), mock.patch.object(
+            agent_memory.inbox, "offered", side_effect=built
+        ):
+            # Not //: http.server itself turns it into / (gh-87389), so it is the page.
+            for path in ("/favicon.ico", "/approve", "/index.html", "/assets", "/review"):
+                with self.subTest(path):
+                    self.assertEqual(self.fetch(path)[0], 404)
+
+    def test_the_host_check_covers_the_assets(self):
+        status, _, _ = self.fetch("/assets/review.css", headers={"Host": "127.0.0.1.example.test"})
+        self.assertEqual(status, 403)
 
 
 class TokenWithAuthOffTest(ReviewPageCase):

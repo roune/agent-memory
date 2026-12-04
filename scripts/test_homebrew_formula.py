@@ -159,7 +159,7 @@ class TemplateTest(unittest.TestCase):
         text = TEMPLATE.read_text()
         self.assertEqual(len(re.findall(r'^  url "', text, re.MULTILINE)), 1)
         self.assertEqual(len(re.findall(r'^  sha256 "', text, re.MULTILINE)), 1)
-        self.assertIn('license "PolyForm-Noncommercial-1.0.0"', text)
+        self.assertIn('license all_of: ["PolyForm-Noncommercial-1.0.0", "MIT"]', text)
         self.assertIn("include Language::Python::Virtualenv", text)
         self.assertIn("virtualenv_install_with_resources", text)
         self.assertRegex(text, r'depends_on "python@3\.\d+"')

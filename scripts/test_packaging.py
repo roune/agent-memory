@@ -241,7 +241,10 @@ class MoveTest(Temp):
 
 
 def make_clone(base):
-    """A throwaway clone: bin/agent-memory and the CLI's modules, without the tests."""
+    """A throwaway clone: bin/agent-memory and the CLI's modules, without the tests.
+
+    agent_memory_assets too: the CLI imports it for the review page's files.
+    """
     clone = Path(base) / "clone"
     (clone / "bin").mkdir(parents=True)
     shutil.copy2(ROOT / "bin" / "agent-memory", clone / "bin" / "agent-memory")
@@ -252,6 +255,11 @@ def make_clone(base):
     shutil.copytree(
         SCRIPTS / "agent_memory",
         clone / "scripts" / "agent_memory",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copytree(
+        SCRIPTS / "agent_memory_assets",
+        clone / "scripts" / "agent_memory_assets",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     return clone
@@ -553,7 +561,11 @@ class ReleaseCheckTest(Temp):
         (self.copy / "scripts").mkdir(parents=True)
         (self.copy / "scripts" / "agent_memory_assets").mkdir()
         # __init__.py too: release-check reads the pin's pattern from it.
-        assets = ("scripts/agent_memory_assets/__init__.py", "scripts/agent_memory_assets/compose.yaml")
+        assets = (
+            "scripts/agent_memory_assets/__init__.py",
+            "scripts/agent_memory_assets/compose.yaml",
+            "scripts/agent_memory_assets/pico.jade.min.css",
+        )
         for name in ("pyproject.toml", "compose.yaml", "compose.team.yaml", *assets):
             shutil.copy2(ROOT / name, self.copy / name)
         shutil.copy2(ROOT / "scripts" / "release-check", self.copy / "scripts" / "release-check")
@@ -610,6 +622,20 @@ class ReleaseCheckTest(Temp):
         self.assertEqual(result.returncode, 1)
         self.assertIn("scripts/agent_memory_assets/compose.yaml pins ghcr.io/roune/agent-memory-server at 0.0.9", result.stderr)
         self.assertIn("differs from compose.yaml", result.stderr)
+
+    def test_an_edited_pico_is_refused(self):
+        path = self.copy / "scripts" / "agent_memory_assets" / "pico.jade.min.css"
+        path.write_bytes(path.read_bytes() + b"main{color:red}")
+        result = self.check(f"v{self.version()}")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pico.jade.min.css is not the Pico CSS its pin names", result.stderr)
+        self.assertIn("put the change in review.css", result.stderr)
+
+    def test_a_missing_pico_is_refused(self):
+        (self.copy / "scripts" / "agent_memory_assets" / "pico.jade.min.css").unlink()
+        result = self.check(f"v{self.version()}")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("scripts/agent_memory_assets/pico.jade.min.css is missing", result.stderr)
 
 
 class PackagedComposeTest(unittest.TestCase):

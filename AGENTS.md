@@ -29,7 +29,7 @@ One PR per piece, each small enough to review on its own.
 
 - Swap the vector engine. It is Qdrant server.
 - Change the default embedding model or its pinned revision, or implement a hosted adapter (OpenAI, Bedrock), without a plan PR first. A deployment runs one embedder. Each collection records its provider, model, revision, and dimension, and the server refuses to start on a mismatch. Switching means `agent-memory-server reindex`, which embeds every row of `memories.sqlite` that is missing from that model's collection.
-- Add a dependency for capture or review until section 1 of [docs/research.md](docs/research.md) is answered. One exception: the review page's stylesheet, Pico CSS 2.1.1, vendored unedited as one file in `scripts/agent_memory_assets/` and pinned by its SHA-256 (see [docs/review-ui-plan.md](docs/review-ui-plan.md)). No other CSS or JS library, no Python package, and no build step.
+- Add a dependency for capture or review until section 1 of [docs/research.md](docs/research.md) is answered. One exception: the review page's stylesheet, Pico CSS 2.1.1, vendored unedited as one file in `scripts/agent_memory_assets/`, with its MIT licence next to it, and pinned by its SHA-256 (see [docs/review-ui-plan.md](docs/review-ui-plan.md)). Overrides go in `review.css`. An upgrade is a PR of its own that edits this line too. No other CSS or JS library, no Python package, and no build step.
 - Install hooks into `~/.cursor`, `~/.claude`, `~/.codex`, or Pi.
 - Commit transcripts, inbox dumps, or anything under `data/`.
 - Reopen the decisions in [docs/context.md](docs/context.md). Those are locked.
