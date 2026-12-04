@@ -18,16 +18,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "agent_memory.py"
+SCRIPT = ROOT / "scripts" / "agent_memory"
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def load_module(name):
-    spec = importlib.util.spec_from_file_location(name, SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import agent_memory
+
+    return agent_memory
 
 
 def write_jsonl(path, entries):
@@ -168,8 +167,9 @@ class CaptureDatesTest(Base):
         self.assertEqual(bundle["ended_at"], "2026-08-01T10:20:00+00:00")
 
     def test_a_large_transcript_is_read_at_its_head_and_tail(self):
+        from unittest import mock
+
         module = load_module("agent_memory_times_test")
-        module.TRANSCRIPT_TIME_WINDOW = 256
         path = self.root / "big.jsonl"
         pad = [{"type": "progress", "pad": "x" * 40} for _ in range(20)]
         # A time in the middle, outside both windows, would change the answer if it were read.
@@ -181,15 +181,17 @@ class CaptureDatesTest(Base):
             + pad
             + [{"type": "assistant", "timestamp": "2026-07-01T05:00:00Z"}],
         )
-        self.assertGreater(path.stat().st_size, 2 * module.TRANSCRIPT_TIME_WINDOW)
-        self.assertEqual(
-            module.transcript_times(path),
-            ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
-        )
+        with mock.patch.object(module.session_capture, "TRANSCRIPT_TIME_WINDOW", 256):
+            self.assertGreater(path.stat().st_size, 2 * module.session_capture.TRANSCRIPT_TIME_WINDOW)
+            self.assertEqual(
+                module.transcript_times(path),
+                ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
+            )
 
     def test_a_huge_last_line_widens_the_tail_window(self):
+        from unittest import mock
+
         module = load_module("agent_memory_huge_line_test")
-        module.TRANSCRIPT_TIME_WINDOW = 256
         path = self.root / "huge.jsonl"
         pad = [{"type": "progress", "pad": "x" * 40} for _ in range(10)]
         write_jsonl(
@@ -198,11 +200,12 @@ class CaptureDatesTest(Base):
             + pad
             + [{"type": "assistant", "timestamp": "2026-07-01T05:00:00Z", "result": "y" * 900}],
         )
-        self.assertGreater(path.stat().st_size, 2 * module.TRANSCRIPT_TIME_WINDOW)
-        self.assertEqual(
-            module.transcript_times(path),
-            ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
-        )
+        with mock.patch.object(module.session_capture, "TRANSCRIPT_TIME_WINDOW", 256):
+            self.assertGreater(path.stat().st_size, 2 * module.session_capture.TRANSCRIPT_TIME_WINDOW)
+            self.assertEqual(
+                module.transcript_times(path),
+                ("2026-07-01T00:00:00+00:00", "2026-07-01T05:00:00+00:00"),
+            )
 
     def test_auto_approve_keeps_to_the_first_capture_not_the_transcript_start(self):
         """A resumed transcript can start long before this session id was first seen."""
@@ -253,11 +256,14 @@ class CaptureDatesTest(Base):
 
 class ReviewPageTest(Base):
     def page(self, item):
+        from unittest import mock
+
         module = load_module("agent_memory_page_test")
-        module.HOME = self.home
         os.environ["AGENT_MEMORY_DIR"] = str(self.store)
-        page = module.render_page([item], True)
-        return module, page, page.split('action="/approve"', 1)[1].split("</form>", 1)[0]
+        with mock.patch.object(module.runtime, "HOME", self.home):
+            page = module.render_page([item], True)
+        # The Approve form: on All inbox it posts to /approve?all=1.
+        return module, page, page.split('<form id="approve-', 1)[1].split("</form>", 1)[0]
 
     def item(self, **extra):
         item = {
@@ -300,8 +306,11 @@ class ReviewPageTest(Base):
         self.assertIn("This text is long", form)
         self.assertIn('data-long-note aria-live="polite" hidden>', form)
         self.assertIn(f'data-long-chars="{module.LONG_TEXT_CHARS}"', form)
-        self.assertIn('querySelectorAll("textarea[data-long-chars]")', page)
-        self.assertIn('addEventListener("input"', page)
+        # The script that follows the textarea is review.js, which the page links.
+        self.assertIn('<script src="/assets/review.js?v=', page)
+        script = (ROOT / "scripts" / "agent_memory_assets" / "review.js").read_text(encoding="utf-8")
+        self.assertIn('querySelectorAll("textarea[data-long-chars]")', script)
+        self.assertIn('addEventListener("input"', script)
 
     def test_a_long_draft_shows_the_note_without_js(self):
         module = load_module("agent_memory_long_test")
@@ -365,16 +374,18 @@ class ReviewQueueGitCallsTest(Base):
         (folder / "bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
 
     def offered(self, include_all=False):
+        from unittest import mock
+
         module = load_module("agent_memory_queue_git_calls_test")
         calls = []
-        real = module.git
+        real = module.runtime.git
 
         def counting(command, cwd):
             calls.append(command[1] if command[0] == "git" else command[0])
             return real(command, cwd)
 
-        module.git = counting
-        items = module.offered(include_all)
+        with mock.patch.object(module.runtime, "git", counting):
+            items = module.offered(include_all)
         return sorted(item["session_id"] for item in items), calls
 
     def test_pinned_bundles_need_no_git(self):
@@ -397,6 +408,55 @@ class ReviewQueueGitCallsTest(Base):
         # default_branch, once for the repo: symbolic-ref (no origin/HEAD here), then show-ref.
         self.assertEqual(len(calls) - calls.count("log"), 2)
         self.assertEqual(sorted(self.offered(include_all=True)[0]), sorted(shown + ["later"]))
+
+    def test_all_inbox_runs_the_same_git_as_the_queue(self):
+        # All inbox shows the bundles the queue hides, with why: the reason comes from the same log, not more git.
+        for index in range(self.BUNDLES):
+            self.file(f"s{index:02}", pinned=False)
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        _, queue = self.offered()
+        shown, everything = self.offered(include_all=True)
+        self.assertEqual(len(shown), self.BUNDLES + 1)
+        self.assertEqual(sorted(everything), sorted(queue))
+
+    def test_all_inbox_says_why_the_queue_hides_a_bundle_and_counts_both_tabs(self):
+        self.file("pinned", pinned=True)
+        self.file("landed", pinned=False)
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        module = load_module("agent_memory_hidden_reason_test")
+        counts = {}
+        items = {item["session_id"]: item for item in module.offered(True, counts)}
+        self.assertEqual(counts, {"queue": 2, "all": 3})
+        self.assertNotIn("hidden", items["pinned"])
+        self.assertNotIn("hidden", items["landed"])
+        hidden = items["later"]["hidden"]
+        self.assertEqual(hidden["label"], "Not on main yet")
+        self.assertEqual(hidden["keep"], "agent-memory keep later --tool claude-code")
+        # The queue page counts the same, and shows no hidden bundle.
+        counts = {}
+        self.assertEqual(sorted(item["session_id"] for item in module.offered(False, counts)), ["landed", "pinned"])
+        self.assertEqual(counts, {"queue": 2, "all": 3})
+
+    def test_the_badge_names_the_branch_without_origin(self):
+        # default_branch() names origin/HEAD's target, origin/main.
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        module = load_module("agent_memory_hidden_branch_test")
+        [item] = module.offered(True)
+        self.assertEqual(module.default_branch(str(self.repo)), "origin/main")
+        self.assertEqual(item["hidden"]["label"], "Not on main yet")
+
+    def test_a_bundle_whose_repo_is_gone_says_so(self):
+        self.file("gone", pinned=False)
+        path = self.store / "inbox" / "claude-code" / "gone" / "bundle.json"
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+        bundle["repo"] = str(self.root / "deleted")
+        path.write_text(json.dumps(bundle), encoding="utf-8")
+        module = load_module("agent_memory_hidden_gone_test")
+        [item] = module.offered(True)
+        self.assertEqual(item["hidden"]["label"], "Repo folder missing")
+        self.assertIn(str(self.root / "deleted"), item["hidden"]["why"])
 
     def test_a_commit_only_on_another_branch_does_not_land(self):
         # Started after main's last commit and before the feature commit.

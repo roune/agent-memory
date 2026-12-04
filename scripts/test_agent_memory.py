@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENT_MEMORY = ["python3", str(ROOT / "scripts" / "agent_memory.py")]
+AGENT_MEMORY = ["python3", str(ROOT / "scripts" / "agent_memory")]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -595,12 +595,7 @@ class AgentMemoryTest(unittest.TestCase):
         return env
 
     def test_clean_message_drops_a_squash_rule_and_its_trailers(self):
-        spec = importlib.util.spec_from_file_location(
-            "agent_memory_rule_test",
-            ROOT / "scripts" / "agent_memory.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import agent_memory as module
         message = (
             "Fix the note (#9)\n\n* Fix the note\n\n* Address review\n\n---------\n\n"
             "Co-authored-by: Other <o@example.com>\nSigned-off-by: Me <m@example.com>\n"
@@ -640,12 +635,7 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertNotIn("hint", bundle["land"])
 
     def test_review_form_submits_commit(self):
-        spec = importlib.util.spec_from_file_location(
-            "agent_memory_under_test",
-            ROOT / "scripts" / "agent_memory.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import agent_memory as module
         sha = "a" * 40
         page = module.render_page(
             [
@@ -669,12 +659,7 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertIn(f'value="{sha}"', approve)
 
     def test_review_page_shows_the_pointer_of_a_land_bundle(self):
-        spec = importlib.util.spec_from_file_location(
-            "agent_memory_pointer_test",
-            ROOT / "scripts" / "agent_memory.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import agent_memory as module
         first, second = "1" * 40, "2" * 40
         item = {
             "session_id": "land-x",
@@ -696,7 +681,8 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertIn("gh pr view 5 -R github.com/example/proj", approve)
         self.assertIn(f"git show --stat {first[:12]} {second[:12]}", approve)
         self.assertNotIn("Unusual", approve)
-        self.assertNotIn('type="radio"', approve)
+        # No commit to pick: Kind and Domain are radios, the commit is not.
+        self.assertNotIn('type="radio" name="commit"', approve)
         self.assertEqual(approve.count('name="commit"'), 1)
         self.assertIn(f'<input type="hidden" name="commit" value="{second}">', approve)
         # The note is on every form, hidden while the text is short; the page script follows the textarea.
@@ -706,12 +692,7 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertIn('data-long-note aria-live="polite">This text is long', module.render_page([item], False))
 
     def test_review_form_checks_one_commit_without_a_draft_commit(self):
-        spec = importlib.util.spec_from_file_location(
-            "agent_memory_radio_test",
-            ROOT / "scripts" / "agent_memory.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import agent_memory as module
         first, second = "a" * 40, "b" * 40
         page = module.render_page(
             [

@@ -39,7 +39,7 @@ if [ -L "$dest" ]; then
   case $resolved in
     */bin/agent-memory)
       clone=$(dirname "$(dirname "$resolved")")
-      if [ -f "$clone/scripts/agent_memory.py" ]; then
+      if [ -f "$clone/scripts/agent_memory.py" ] || [ -f "$clone/scripts/agent_memory/__init__.py" ]; then
         rm "$dest"
         echo "Removed the old link $dest -> $target"
       fi

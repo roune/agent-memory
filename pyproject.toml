@@ -22,10 +22,12 @@ classifiers = [
     # `license` expression below.
 ]
 requires-python = ">=3.11"
-license = "PolyForm-Noncommercial-1.0.0"
-license-files = ["LICENSE", "NOTICE"]
+# The review page's stylesheet, Pico CSS, is MIT: it ships unedited with its licence.
+license = "PolyForm-Noncommercial-1.0.0 AND MIT"
+license-files = ["LICENSE", "NOTICE", "scripts/agent_memory_assets/pico.LICENSE.md"]
 # The CLI is standard library only. AGENTS.md keeps capture and review free of
-# new dependencies.
+# new dependencies. Its one exception, the review page's vendored Pico CSS
+# (docs/review-ui-plan.md), ships as package data, so this list stays empty.
 dependencies = []
 
 [project.urls]
@@ -51,7 +53,6 @@ agent-memory-server = "agent_memory_server:main"
 # Modules stay in scripts/, so the test command does not change.
 package-dir = { "" = "scripts" }
 py-modules = [
-    "agent_memory",
     "editors",
     "embed",
     "embedder",
@@ -68,8 +69,17 @@ py-modules = [
 ]
 # The server. Its HTTP parts import Starlette from the server extra; the rest
 # is standard library, so the plain-python3 suite tests it too.
-packages = ["agent_memory_server", "agent_memory_assets"]
+packages = [
+    "agent_memory",
+    "agent_memory.commands",
+    "agent_memory.hooks",
+    "agent_memory.review_ui",
+    "agent_memory_server",
+    "agent_memory_assets",
+]
 
 [tool.setuptools.package-data]
-# The compose file the CLI writes for `agent-memory setup`.
-agent_memory_assets = ["compose.yaml"]
+# The compose file the CLI writes for `agent-memory setup`, and the review
+# page's files (agent_memory_assets.REVIEW_ASSETS): Pico CSS with its licence,
+# review.css and review.js.
+agent_memory_assets = ["compose.yaml", "pico.jade.min.css", "pico.LICENSE.md", "review.css", "review.js"]

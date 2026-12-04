@@ -145,9 +145,9 @@ class ApproveUsesTheRulesTest(unittest.TestCase):
         (config / "server").write_text(f"url = {self.server.url}\n", encoding="utf-8")
         os.environ["HOME"] = str(home)
         os.environ["AGENT_MEMORY_DIR"] = str(Path(self.tmp.name) / "store")
-        spec = importlib.util.spec_from_file_location("agent_memory_rules_under_test", SCRIPTS / "agent_memory.py")
-        self.cli = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.cli)
+        import agent_memory
+
+        self.cli = agent_memory
 
     def tearDown(self):
         for name, value in self.saved.items():

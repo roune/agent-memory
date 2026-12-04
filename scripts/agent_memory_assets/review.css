@@ -1,0 +1,1198 @@
+/* The review page's own stylesheet, over Pico CSS 2.1.1 jade (docs/review-ui-plan.md).
+   Pico is never edited and this file has no !important: a Pico rule is beaten by
+   scope. "How Pico is used" in the plan lists each collision and its fix. */
+
+/* ---------- Tokens ---------- */
+
+/* Pico's own variables. Pico grows its root size to 131.25% on wide screens from
+   :host,:root inside media queries; this rule comes later, so 14px holds at every width. */
+:root {
+  --pico-font-size: 87.5%;
+  --pico-line-height: 1.5;
+  --pico-border-radius: 6px;
+  --pico-spacing: 0.875rem;
+  --pico-form-element-spacing-vertical: 0.375rem;
+  --pico-form-element-spacing-horizontal: 0.625rem;
+
+  /* Ours. light-dark() follows the color-scheme Pico sets, for
+     prefers-color-scheme and data-theme alike. */
+  --canvas: light-dark(#f5f6f8, #0f1219);
+  --surface: light-dark(#ffffff, #181c25);
+  --sunken: light-dark(#f8f9fb, #1b2029);
+  --line: light-dark(#e3e6eb, #272d3a);
+  --track: light-dark(#eef0f3, #11151d);
+  --faint: light-dark(#9aa1ad, #5d6574);   /* disabled options only: 2.3:1 on the light track, 3.1:1 on the dark */
+
+  --change: light-dark(#3b5bdb, #8ea6ff);
+  --learning: light-dark(#0f766e, #2db3a6);
+  --decision: light-dark(#7c3aed, #c4a1ff);
+  --drop: light-dark(#b42318, #f0786c);
+  --warn: light-dark(#a35600, #f2c46b);  /* light: at least 4.73:1, the track included */
+  --ok: light-dark(#12915f, #2fcf8f);
+
+  /* The type scale: four sizes, nothing between them. */
+  --t-xs: 0.857rem;   /* 12px: labels, meta, ids */
+  --t-sm: 0.929rem;   /* 13px: secondary text, controls */
+  --t-md: 1rem;       /* 14px: body, inputs */
+  --t-lg: 1.071rem;   /* 15px: the note, titles */
+}
+
+/* Pico sets its colours inside theme blocks at (0,2,0) (:root:not([data-theme])),
+   which beat a :root override. A Pico colour we change is set here, at (0,2,0), after Pico. */
+:root:root {
+  /* Pico's dark muted, #7b8495, is 4.34:1 on the sunken column; this is at least 5.35:1. */
+  --pico-muted-color: light-dark(#646b79, #8b94a5);
+  /* White on Pico's dark hover, #00895a, is 4.44:1. Its light hover is 6.41:1, so both themes use it. */
+  --pico-primary-hover-background: #006d46;
+  --pico-primary-hover-border: #006d46;
+}
+
+/* ---------- Base ---------- */
+
+/* On html, not body: Pico paints the root, at (0,0,0), and a short page showed it below the body. */
+html {
+  background-color: var(--canvas);
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Pico's .container steps through fixed widths, with no side padding from 576px: one width, padded at every size. */
+main.container,
+.bar .container {
+  max-width: calc(1120px + 2.5rem);
+  padding-inline: 1.25rem;
+}
+
+main.container {
+  padding-block: 1rem 4rem;
+}
+
+/* Pico gives a textarea no height, so the note showed two lines. */
+textarea {
+  min-height: 7rem;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--pico-font-family-monospace);
+  font-size: var(--t-xs);
+}
+
+pre {
+  padding: 0.625rem 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+time {
+  font-variant-numeric: tabular-nums;
+}
+
+.meta {
+  margin-bottom: 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+}
+
+.icons {
+  position: absolute;
+}
+
+/* ---------- The bar ---------- */
+
+/* Pico pads body > header at (0,0,2); the bar's containers pad themselves. */
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding-block: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+}
+
+.bar .container {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  padding-block: 0.625rem;
+}
+
+.bar .container + .container {
+  padding-block: 0 0.625rem;
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: var(--t-lg);
+  font-weight: 600;
+  color: var(--pico-h1-color);
+}
+
+.brand .mono {
+  font-weight: 400;
+  color: var(--pico-muted-color);
+}
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--track);
+}
+
+.tabs a {
+  padding: 0.2rem 0.65rem;
+  border-radius: 6px;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+  text-decoration: none;
+}
+
+/* Not --pico-color: on a link Pico sets it to jade. */
+.tabs a:hover {
+  color: var(--pico-h1-color);
+}
+
+.tabs a[aria-current] {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.05);
+  font-weight: 600;
+  color: var(--pico-h1-color);
+}
+
+.tabs .n {
+  margin-left: 0.1rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--pico-muted-color);
+}
+
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+/* A chip. Pico's [data-tooltip] draws a dotted bottom border at (0,2,0); .status .chip ties it and comes later. */
+.status .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: var(--t-xs);
+  color: var(--pico-color);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.chip .mono {
+  color: var(--pico-muted-color);
+}
+
+.chip .dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+
+.status .chip.warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+}
+
+.chip.warn .dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent);
+}
+
+.status .chip.bad {
+  border-color: color-mix(in srgb, var(--drop) 45%, var(--line));
+  color: var(--drop);
+}
+
+.chip.bad .dot {
+  background: var(--drop);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--drop) 18%, transparent);
+}
+
+/* A chip's detail can be long, and the chips sit at the right edge. Pico centres a tooltip on one line,
+   at (0,2,1), and (0,3,1) on hover: these wrap it and hang it from the chip's right edge. */
+.status .chip[data-tooltip]::before {
+  right: 0;
+  left: auto;
+  width: max-content;
+  max-width: min(26rem, calc(100vw - 2rem));
+  transform: translate(0, 0.25rem);
+  font-size: var(--t-xs);
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .status .chip[data-tooltip]:is(:hover, :focus)::before {
+    --pico-tooltip-slide-to: translate(0, 0.25rem);
+    transform: translate(0, -0.75rem);
+  }
+}
+
+.done {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: var(--t-sm);
+}
+
+.done svg {
+  flex: none;
+  color: var(--ok);
+}
+
+.done.warn svg {
+  color: var(--warn);
+}
+
+/* ---------- What needs a person ---------- */
+
+.notice,
+.banner {
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--pico-border-radius);
+  background: var(--surface);
+  font-size: var(--t-sm);
+}
+
+:is(.notice, .banner).warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+
+:is(.notice, .banner).bad {
+  border-color: color-mix(in srgb, var(--drop) 45%, var(--line));
+  background: color-mix(in srgb, var(--drop) 6%, var(--surface));
+}
+
+.banner ul {
+  margin: 0.5rem 0 0;
+}
+
+/* ---------- A bundle ---------- */
+
+/* Pico's article has padding and a seven-layer shadow, set in its theme block: a hairline instead. */
+article.bundle {
+  margin-bottom: 1rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: none;
+  /* Clears the sticky bar, 48px, when the page opens at a bundle. */
+  scroll-margin-top: 4.25rem;
+}
+
+/* And the done line under it, 76px in all. */
+body:has(.bar .done) article.bundle {
+  scroll-margin-top: 6.5rem;
+}
+
+/* Pico's article > header bleeds with negative margins and a tinted background, at (0,0,2). */
+.bundle > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.625rem;
+  margin: 0;
+  padding: 0.625rem 1rem;
+  border-bottom: 1px solid var(--line);
+  border-radius: 10px 10px 0 0;
+  background: none;
+}
+
+.bundle > header h2 {
+  margin: 0;
+  font-size: var(--t-lg);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--pico-h2-color);
+}
+
+.bundle > header .path {
+  padding: 0;
+  background: none;
+  color: var(--pico-muted-color);
+}
+
+/* Badges and the time carry tooltips: (0,2,1) beats Pico's dotted underline at (0,2,0). */
+.bundle > header .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  height: 1.4rem;
+  padding: 0 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.bundle > header a.badge:hover {
+  border-color: var(--pico-muted-color);
+  color: var(--pico-h1-color);
+}
+
+.bundle > header .badge.warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  color: var(--warn);
+}
+
+.bundle > header time[data-tooltip] {
+  margin-left: auto;
+  border-bottom: 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.sheet {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 20rem;
+}
+
+.source {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  min-width: 0;
+  padding: 1rem;
+}
+
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  padding: 1rem;
+  border-left: 1px solid var(--line);
+  background: var(--sunken);
+}
+
+@media (max-width: 860px) {
+  .sheet {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .side {
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+}
+
+.label,
+.pick legend,
+.seg legend {
+  display: block;
+  margin: 0 0 0.375rem;
+  font-size: var(--t-xs);
+  font-weight: 500;
+  color: var(--pico-muted-color);
+}
+
+.label .n {
+  margin-left: 0.05rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Kind and Domain: radios on a neutral track, the chosen one raised on the surface.
+   Each Kind carries its hue as a dot, and nowhere else. */
+/* Pico's fieldset adds a bottom margin at (0,0,1); the side column's gap spaces it. */
+.seg {
+  margin: 0;
+}
+
+.seg > div {
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--track);
+}
+
+/* The radio stays in the page for the keyboard and screen readers; its label is the control.
+   Pico's [type=radio] sizes and draws it at (0,1,0), and its disabled opacity is (0,2,1). */
+.seg input[type=radio],
+.seg input[type=radio]:disabled {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Out of the flow, all three would sit in the track's first corner: each goes to its label's cell,
+   where a magnifier following focus looks. */
+.seg input[type=radio]:nth-of-type(2) {
+  grid-column: 2;
+}
+
+.seg input[type=radio]:nth-of-type(3) {
+  grid-column: 3;
+}
+
+/* Pico's [type=radio] ~ label, at (0,1,1), and its :not(:last-of-type) margin, at (0,2,1). */
+.seg [type=radio] ~ label,
+.seg [type=radio] ~ label:not(:last-of-type) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.25rem 0.375rem;
+  border-radius: 6px;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+  white-space: nowrap;
+}
+
+.seg [type=radio] ~ label:hover {
+  color: var(--pico-color);
+}
+
+.seg [type=radio]:checked + label {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.06);
+  color: var(--pico-h1-color);
+  font-weight: 600;
+}
+
+.seg [type=radio]:focus-visible + label {
+  outline: 2px solid var(--pico-primary);
+  outline-offset: 0;
+}
+
+.seg [type=radio]:disabled + label {
+  color: var(--faint);
+  cursor: not-allowed;
+}
+
+.seg .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--k);
+}
+
+.seg [type=radio]:disabled + label .dot {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--faint);
+}
+
+.k-change { --k: var(--change); }
+.k-learning { --k: var(--learning); }
+.k-decision { --k: var(--decision); }
+
+.hint {
+  margin: -0.5rem 0 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* The source: commits are a quiet list, where the subject is the content and the SHA an id. */
+ul.commits {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--pico-border-radius);
+}
+
+ul.commits li {
+  list-style: none;
+  margin: 0;
+  padding: 0.375rem 0.75rem;
+  font-size: var(--t-sm);
+}
+
+ul.commits li + li {
+  border-top: 1px solid var(--line);
+}
+
+ul.commits code {
+  margin-right: 0.5rem;
+  padding: 0;
+  background: none;
+  color: var(--pico-muted-color);
+}
+
+ul.commits label {
+  margin: 0;
+  cursor: pointer;
+}
+
+.pick {
+  margin: 0;
+}
+
+.how {
+  margin: 0.375rem 0 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.how code {
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: var(--track);
+  color: var(--pico-color);
+  overflow-wrap: anywhere;
+}
+
+blockquote.said {
+  margin: 0;
+  padding: 0.125rem 0 0.125rem 0.75rem;
+  border-left: 2px solid var(--line);
+  border-inline-start: 2px solid var(--line);
+  font-size: var(--t-sm);
+  font-style: normal;
+  color: var(--pico-muted-color);
+  white-space: pre-wrap;
+}
+
+/* The note: the one strong element. Same family as the page, one size up. */
+.note {
+  border: 1px solid var(--pico-form-element-border-color);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.note:focus-within {
+  border-color: var(--pico-primary-border);
+  box-shadow: 0 0 0 3px var(--pico-primary-focus);
+}
+
+/* "Files as" moves under the label when both don't fit, and its id ends in an ellipsis only then. */
+.note > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.125rem 1rem;
+  padding: 0.375rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.note > header label {
+  margin: 0;
+  white-space: nowrap;
+  font-size: var(--t-xs);
+  font-weight: 600;
+  color: var(--pico-color);
+}
+
+.note .files {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline, not Pico's inline-block, so a long id ends in an ellipsis instead of vanishing whole. */
+.note .files code {
+  display: inline;
+  padding: 0;
+  background: none;
+  color: var(--pico-color);
+}
+
+/* Pico's textarea rule is (0,1,1), and its :focus rule draws a ring the .note draws instead. */
+.note textarea,
+.note textarea:focus {
+  min-height: 7.5rem;
+  margin: 0;
+  padding: 0.75rem;
+  border: 0;
+  border-radius: 0 0 8px 8px;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--t-lg);
+  line-height: 1.6;
+  color: var(--pico-h1-color);
+  resize: vertical;
+  field-sizing: content;
+}
+
+.long {
+  margin: -0.375rem 0 0;
+  font-size: var(--t-xs);
+  color: var(--warn);
+}
+
+/* The side column: Filed under and Linked record fold. Pico's details has a bottom margin and its summary a chevron. */
+.side details {
+  margin: 0;
+  padding-top: 0.875rem;
+  border-top: 1px solid var(--line);
+}
+
+.side details summary {
+  position: relative;
+  font-size: var(--t-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--pico-muted-color);
+}
+
+/* Pico floats the chevron right, after the summary's content: under Filed under's list. */
+.side details summary::after {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+
+.side details[open] > summary {
+  margin-bottom: 0.75rem;
+}
+
+.filed .kv {
+  display: grid;
+  grid-template-columns: 3.75rem minmax(0, 1fr);
+  row-gap: 0.25rem;
+  margin-top: 0.5rem;
+  font-size: var(--t-sm);
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.filed .kv > span:nth-child(odd) {
+  padding-top: 1px;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.filed .kv > span:nth-child(even) {
+  overflow: hidden;
+  color: var(--pico-color);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filed .missing {
+  color: var(--warn);
+}
+
+.filed[open] .kv {
+  display: none;
+}
+
+.fields label {
+  margin-bottom: 0.625rem;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.fields :is(input, select) {
+  margin-top: 0.25rem;
+  margin-bottom: 0;
+  font-size: var(--t-sm);
+  color: var(--pico-color);
+}
+
+/* Pico gives [readonly] no look of its own: with a token, Person looked editable. */
+.fields input[readonly] {
+  border-style: dashed;
+  background-color: var(--track);
+  color: var(--pico-muted-color);
+}
+
+.fields .meta {
+  font-size: var(--t-xs);
+}
+
+.fields fieldset legend {
+  font-size: var(--t-xs);
+  font-weight: 600;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 0.5rem;
+}
+
+.linked .pair > :first-child {
+  grid-column: 1 / -1;
+}
+
+/* The footer: it sticks to the window's bottom while its bundle is in view. Pico's article > footer
+   bleeds like the header; its button[type=submit] is full width, at (0,1,1). */
+.bundle > footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0.625rem 1rem;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 10px 10px;
+  background: var(--surface);
+}
+
+/* A sentence, so the host and "which didn't answer" flow with its words: as flex items, each piece
+   was a column of its own once the footer got narrow. */
+.dest {
+  display: block;
+  margin: 0 auto 0 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* Send to and its menu, side by side. */
+label.dest {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.dest select {
+  width: auto;
+  margin: 0;
+  padding-block: 0.2rem;
+  font-size: var(--t-xs);
+}
+
+.bundle > footer button {
+  width: auto;
+  margin: 0;
+  padding: 0.35rem 0.9rem;
+  font-size: var(--t-sm);
+  font-weight: 600;
+}
+
+/* Reject: neutral, red when it's about to act. Pico's .outline hover rule is (0,4,0);
+   the second rule ties it and comes later, and names :active and :focus as Pico does. */
+:is(button, [type=submit]).outline.reject {
+  --pico-color: var(--pico-h2-color);
+  --pico-border-color: var(--line);
+  --pico-background-color: var(--surface);
+}
+
+:is(button, [type=submit]).outline.reject:is([aria-current], :hover, :active, :focus) {
+  --pico-color: var(--drop);
+  --pico-border-color: color-mix(in srgb, var(--drop) 45%, transparent);
+  --pico-background-color: var(--surface);
+}
+
+.dest.warn {
+  color: var(--warn);
+}
+
+.dest.bad {
+  color: var(--drop);
+}
+
+/* ---------- States ---------- */
+
+/* Inline code in what needs a person: a light chip, not Pico's padded inline-block at (0,0,1). */
+:is(.notice, .failed, .empty, .problem, .dest) code {
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: var(--track);
+  color: var(--pico-color);
+  overflow-wrap: anywhere;
+}
+
+/* Commands, each in its own block, with what it does beside it. */
+.cmds {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(12rem, 1fr);
+  align-items: baseline;
+  gap: 0.375rem 0.875rem;
+  margin: 0.625rem 0 0;
+}
+
+.cmds dt code {
+  display: block;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--sunken);
+  color: var(--pico-h1-color);
+  white-space: pre-wrap;
+}
+
+.cmds dd {
+  margin: 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* Empty: what fills the inbox. Pico's h2 is 1.75rem with a top margin after a p, at (0,0,1). */
+.empty,
+.problem {
+  max-width: 44rem;
+  margin: 2.5rem auto;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+:is(.empty, .failed, .index) h2,
+.problem h1 {
+  margin: 0 0 0.375rem;
+  font-size: var(--t-lg);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+:is(.empty, .problem) p {
+  margin-bottom: 0.5rem;
+  font-size: var(--t-sm);
+}
+
+.problem pre {
+  max-height: 16rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--sunken);
+}
+
+/* Failed: a bordered panel, each item with its error and its own commands. */
+.failed {
+  margin: 0 0 1rem;
+  padding: 0.875rem 1rem 0.25rem;
+  border: 1px solid color-mix(in srgb, var(--drop) 45%, var(--line));
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.failed h2 {
+  color: var(--drop);
+}
+
+.failed h2 .n {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.failed > p {
+  margin: 0 0 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+}
+
+/* Pico's list items have a bottom margin at (0,0,1). */
+.failed .items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.failed .items > li {
+  margin: 0;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.failed .what {
+  margin: 0;
+  font-size: var(--t-sm);
+  font-weight: 600;
+}
+
+.failed .error {
+  margin: 0.125rem 0 0.5rem;
+  font-size: var(--t-sm);
+  color: var(--drop);
+}
+
+.failed pre {
+  max-height: 12rem;
+  margin: 0 0 0.25rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--sunken);
+  color: var(--pico-color);
+}
+
+.failed .meta {
+  margin: 0.5rem 0 0;
+  font-size: var(--t-xs);
+}
+
+/* ---------- A long queue ---------- */
+
+/* Pico lays a nav out as a flex row of padded inline items, with negative margins on its first and last
+   list, at up to (0,1,2): nav.index ties those and comes later. */
+nav.index {
+  display: block;
+  margin: 0 0 1rem;
+  padding: 0.75rem 0.5rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+nav.index h2,
+nav.index .keys {
+  padding-inline: 0.5rem;
+}
+
+nav.index h2 {
+  display: inline;
+  margin-right: 0.75rem;
+  font-size: var(--t-md);
+}
+
+nav.index .keys {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+nav.index .keys[hidden] {
+  display: none;
+}
+
+nav.index kbd {
+  padding: 0 0.35rem;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--pico-h1-color);
+  font-size: var(--t-xs);
+}
+
+nav.index ol {
+  display: block;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+nav.index li {
+  display: block;
+  margin: 0;
+  padding: 0;
+}
+
+nav.index li::before {
+  content: none;
+}
+
+nav.index li a {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 12rem) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0.3rem 0.5rem;
+  border-radius: 5px;
+  font-size: var(--t-sm);
+  color: var(--pico-h2-color);
+  text-decoration: none;
+}
+
+nav.index li a:hover {
+  background: var(--track);
+}
+
+nav.index .kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+.kind .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--k);
+}
+
+nav.index .repo {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+nav.index .line {
+  overflow: hidden;
+  color: var(--pico-muted-color);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+nav.index time {
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
+}
+
+/* j and k focus the bundle they move to. */
+article.bundle:focus {
+  outline: none;
+}
+
+article.bundle:focus-visible {
+  outline: 2px solid var(--pico-primary);
+  outline-offset: 2px;
+}
+
+/* The hidden badge's reason is a sentence: Pico draws a tooltip on one line, at (0,2,1). */
+.bundle > header .badge[data-tooltip]::before {
+  width: max-content;
+  max-width: min(24rem, calc(100vw - 2rem));
+  font-size: var(--t-xs);
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+
+@media (max-width: 700px) {
+  /* A sticky bar would take an eighth of a phone screen. The done line stays, though: the bar's own
+     box goes, so its rows are the body's, and the done row sticks to the window by itself. */
+  .bar {
+    display: contents;
+  }
+
+  .bar > .container:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .bar .container + .container {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    padding-block: 0.5rem;
+    background: var(--canvas);
+  }
+
+  article.bundle {
+    scroll-margin-top: 1rem;
+  }
+
+  body:has(.bar .done) article.bundle {
+    scroll-margin-top: 5rem;
+  }
+
+  .status {
+    margin-left: 0;
+  }
+
+  /* The chips sit at the left now, and wrap: each detail hangs under the row of chips, from its left
+     edge, so none runs off a phone's screen. The caret would point at the row, so it goes. */
+  .status {
+    position: relative;
+  }
+
+  .status .chip[data-tooltip] {
+    position: static;
+  }
+
+  .status .chip[data-tooltip]::before {
+    right: auto;
+    left: 0;
+  }
+
+  .status .chip[data-tooltip]::after {
+    display: none;
+  }
+
+  /* The footer: where the note goes on its own line, the buttons under it at the right. */
+  .bundle > footer {
+    flex-wrap: wrap;
+  }
+
+  .bundle > footer .dest {
+    flex: 1 0 100%;
+  }
+
+  .bundle > footer button[form^="reject-"] {
+    margin-left: auto;
+  }
+
+  .cmds {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cmds dd {
+    margin-bottom: 0.25rem;
+  }
+
+  nav.index li a {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.125rem 0.75rem;
+  }
+
+  nav.index .line {
+    grid-column: 1 / -1;
+  }
+
+  nav.index .repo {
+    grid-row: 2;
+    grid-column: 1;
+  }
+
+  /* Auto-placement never goes back to row 1, so the time sat alone on a fourth line. */
+  nav.index time {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  /* The hidden badge's reason hangs from the header's left edge, like a chip's from the row of chips. */
+  .bundle > header {
+    position: relative;
+  }
+
+  .bundle > header .badge[data-tooltip] {
+    position: static;
+  }
+
+  .bundle > header .badge[data-tooltip]::before {
+    left: 1rem;
+    transform: translate(0, 0.25rem);
+  }
+
+  .bundle > header .badge[data-tooltip]::after {
+    display: none;
+  }
+}
+
+/* And with a mouse: Pico's hover animation ends on --pico-tooltip-slide-to, translate(-50%, …), at (0,3,1).
+   As the chip's rule does, this ties it and comes later. */
+@media (max-width: 700px) and (hover: hover) and (pointer: fine) {
+  .bundle > header .badge[data-tooltip]:is(:hover, :focus)::before {
+    --pico-tooltip-slide-to: translate(0, 0.25rem);
+    transform: translate(0, -0.75rem);
+  }
+}

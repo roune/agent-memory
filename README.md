@@ -140,7 +140,7 @@ Work in Cursor, Claude Code, Codex, or Pi. When a session ends, the hook files t
 agent-memory review
 ```
 
-The page lists sessions whose work is on the default branch, plus anything you pinned. A link on the page shows the rest of the inbox. If the server is already running, the command only opens its URL.
+The page has two tabs. **Queue** lists sessions whose work is on the default branch, plus anything you pinned. **All inbox** adds the rest, and says why the queue hides each one and how to pin it. The bar shows the home server, each other server a bundle on the page goes to, and the outbox. After an Approve or Reject the page opens at the next bundle, with what happened at the top. Over five bundles, an index lists them, and `j` and `k` move between them. No key approves or rejects, Enter included: only the buttons do. Items the server refused are listed with their error and the `sync` commands that settle them. Everything works without JavaScript. If the server is already running, the command only opens its URL.
 
 Approve sends the note to the server and removes the inbox folder. It needs a remote repo id from `origin` or from `repo` in `.agent-memory.toml`, and a change also needs the commit it explains. With auth off (the local setup), org, team, and person come from the form or from `~/.config/agent-memory/identity`. With auth on, your token sets person, and the page offers the orgs and teams the token allows (from `/v1/whoami`). A note goes to its repo's home server. When the repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them, with each server's own identity fields. A memory that stores a commit, and every git bundle, goes to the home server, where `land` and the git hooks look for kept commits.
 
@@ -215,6 +215,8 @@ Noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](LICEN
 
 Required Notice: Copyright (c) 2026 Miguel Porcar (https://github.com/roune/agent-memory)
 
+The review page's stylesheet, [Pico CSS](https://picocss.com) 2.1.1, is vendored unedited under the [MIT License](scripts/agent_memory_assets/pico.LICENSE.md).
+
 ## Where to read next
 
 - [docs/context.md](docs/context.md) — decisions already made.
@@ -226,5 +228,5 @@ Required Notice: Copyright (c) 2026 Miguel Porcar (https://github.com/roune/agen
 - [docs/server-plan.md](docs/server-plan.md) — the approved plan for moving to one server in Docker, in ordered PRs.
 - [docs/distribution-plan.md](docs/distribution-plan.md) — the plan for installing without a clone: `agent-memory setup`, PyPI, and a Homebrew tap.
 - [docs/multi-server-plan.md](docs/multi-server-plan.md) — the plan for several servers on one machine, and repos that read more than one server.
-- [docs/sso-plan.md](docs/sso-plan.md) — the draft plan for signing in with Google, Okta or any OIDC provider, for an admin panel on the team server, and for MCP authorization on `/mcp`.
+- [docs/sso-plan.md](docs/sso-plan.md) — the plan for signing in with Google, Okta or any OIDC provider, for an admin panel on the team server, and for MCP authorization on `/mcp`.
 - [docs/server.md](docs/server.md) — the server: routes, auth, browser rules, the outbox, and `reindex`.

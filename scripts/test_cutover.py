@@ -8,9 +8,12 @@ so nothing touches the real ~/.config, data/ or Qdrant.
 
 import argparse
 import contextlib
+import html
+import http.client
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -32,13 +35,30 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import agent_memory
+import agent_memory_assets
 import outbox
 import server_client
 from stub_server import SilentServer, StubServer
+from test_review_page import APPROVE_FIELDS, submitted
 
-CLI = [sys.executable, str(SCRIPTS / "agent_memory.py")]
+CLI = [sys.executable, str(SCRIPTS / "agent_memory")]
 REPO = "github.com/example/proj"
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+
+
+def chips(page):
+    """[(kind, detail)] for each status chip in the page's bar, its detail unescaped from data-tooltip."""
+    return [
+        (kind, html.unescape(detail))
+        for kind, detail in re.findall(r'<span class="chip (ok|warn|bad)" tabindex="0" data-tooltip="([^"]*)"', page)
+    ]
+
+
+def chip_with(page, text):
+    """The (kind, detail) of the one chip whose detail holds text."""
+    found = [chip for chip in chips(page) if text in chip[1]]
+    assert len(found) == 1, (text, chips(page))
+    return found[0]
 
 
 def mode_bits(path):
@@ -61,10 +81,8 @@ class Case(unittest.TestCase):
         (self.config / "identity").write_text("org = Org\nteam = Team\nperson = tester\n", encoding="utf-8")
         patches = [
             mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_MEMORY_DIR": str(self.state)}),
-            # agent_memory reads HOME once, when it is imported.
-            mock.patch.object(agent_memory, "HOME", self.home),
             # The page and the hooks start a detached sync; in-process tests run it by hand.
-            mock.patch.object(agent_memory, "spawn_sync", lambda: None),
+            mock.patch.object(agent_memory.delivery, "spawn_sync", lambda: None),
         ]
         for patcher in patches:
             patcher.start()
@@ -401,7 +419,7 @@ class SyncTest(Case):
     def test_the_legacy_database_file_gets_one_warning(self):
         (self.config / "database").write_text("mode = shared\n", encoding="utf-8")
         err = io.StringIO()
-        with mock.patch.object(agent_memory, "_warned_legacy", False), contextlib.redirect_stderr(err):
+        with mock.patch.object(agent_memory.delivery, "_warned_legacy", False), contextlib.redirect_stderr(err):
             agent_memory.warn_legacy()
             agent_memory.warn_legacy()
         self.assertEqual(err.getvalue().count("no longer read"), 1)
@@ -651,7 +669,7 @@ class ReviewPageTest(ReviewPageCase):
         self.bundle()
         page = self.get()
         self.assertIn("Connected to", page)
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
 
     def test_offline_says_so_and_approve_queues(self):
         self.connect(dead_url())
@@ -713,6 +731,81 @@ class ReviewPageTest(ReviewPageCase):
         self.assertEqual(self.server.posts("/v1/rejections"), [{"repo": REPO, "shas": [A]}])
 
 
+class ReviewRedirectTest(ReviewPageCase):
+    """After Approve or Reject the page opens at the bundle the form named, on the tab it came from."""
+
+    def post_raw(self, path, **form):
+        """(status, Location, body) of the answer itself, without following the redirect."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.page.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        headers = {"Origin": self.base, "Content-Type": "application/x-www-form-urlencoded"}
+        connection.request("POST", path, body=urlencode(form), headers=headers)
+        response = connection.getresponse()
+        return response.status, response.getheader("Location"), response.read().decode()
+
+    def test_approve_from_all_inbox_opens_at_the_next_bundle_on_all_inbox(self):
+        self.bundle()
+        status, location, _ = self.post_raw(
+            "/approve?all=1&next=b-git-s2", session_id="s1", tool="git", kind="change", domain="code", text="why", commit=A
+        )
+        self.assertEqual(status, 303)
+        self.assertRegex(location, r"\A/\?all=1&done=\w+#b-git-s2\Z")
+
+    def test_reject_from_the_queue_opens_at_the_next_bundle_on_the_queue(self):
+        self.bundle()
+        self.assertEqual(self.post_raw("/reject?next=b-git-s2", session_id="s1", tool="git")[:2], (303, "/?done=rejected#b-git-s2"))
+        self.bundle()
+        self.assertEqual(self.post_raw("/reject?all=1", session_id="s1", tool="git")[:2], (303, "/?all=1&done=rejected"))
+
+    def test_a_next_that_isnt_an_id_is_dropped(self):
+        # http.server doesn't check header values, so only an id may reach Location.
+        for bad in ("b x", "b-1\r\nSet-Cookie: x=1", "../b", "b#c", "b" * 101, ""):
+            with self.subTest(next=bad):
+                self.bundle()
+                status, location, _ = self.post_raw("/reject?" + urlencode({"next": bad}), session_id="s1", tool="git")
+                self.assertEqual((status, location), (303, "/?done=rejected"))
+
+    def test_an_error_page_leads_back_to_the_tab(self):
+        form = {"session_id": "nope", "tool": "git", "kind": "change", "domain": "code", "text": "why", "commit": A}
+        status, _, page = self.post_raw("/approve?all=1&next=b-git-s2", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<a href='/?all=1'>Back</a>", page)
+        status, _, page = self.post_raw("/approve?next=b-git-s2", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<a href='/'>Back</a>", page)
+        # A 409 too: the bundle stays, so Back leads to it.
+        agent_memory.approve(self.bundle(tool="cursor"), "change", "code", "the stored text", commit=A)
+        self.bundle(tool="cursor")
+        status, _, page = self.post_raw("/approve?all=1", session_id="s1", tool="cursor", kind="change", domain="code", text="new", commit=A)
+        self.assertEqual(status, 409)
+        self.assertIn("<a href='/?all=1'>Back</a>", page)
+
+    def test_an_error_page_is_styled_and_says_what_didnt_go_through(self):
+        form = {"session_id": "nope", "tool": "git", "kind": "change", "domain": "code", "text": "why <b>", "commit": A}
+        status, _, page = self.post_raw("/approve", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<title>Approve didn&#x27;t go through – agent-memory</title>", page)
+        self.assertIn('<h1 id="problem-h">Approve didn&#x27;t go through</h1>', page)
+        self.assertIn('<link rel="stylesheet" href="/assets/pico.jade.min.css?v=', page)
+        self.assertIn('<link rel="stylesheet" href="/assets/review.css?v=', page)
+        self.assertIn('<meta name="viewport"', page)
+        self.assertNotIn("<script", page)
+        status, _, page = self.post_raw("/reject", session_id="nope", tool="git")
+        self.assertEqual(status, 400)
+        self.assertIn('<h1 id="problem-h">Reject didn&#x27;t go through</h1>', page)
+        self.assertIn("<a href='/'>Back</a>", page)
+
+    def test_no_post_runs_offered(self):
+        # offered() runs git for every unpinned bundle: a POST takes the next bundle from the form instead.
+        with mock.patch.object(agent_memory.inbox, "offered", side_effect=AssertionError("a POST ran offered()")) as offered:
+            self.bundle()
+            approved = self.post_raw("/approve?all=1&next=b-git-s2", session_id="s1", tool="git", kind="change", domain="code", text="why", commit=A)
+            self.bundle(session_id="s2", shas=(B,))
+            rejected = self.post_raw("/reject?next=b-git-s3", session_id="s2", tool="git")
+        self.assertEqual((approved[0], rejected[0]), (303, 303))
+        offered.assert_not_called()
+
+
 class AuthOnReviewPageTest(ReviewPageTest):
     token = "am_laptop"
 
@@ -736,6 +829,81 @@ class AuthOnReviewPageTest(ReviewPageTest):
         self.assertNotIn('value="tester"', page, "the identity file is only a hint with auth on")
 
 
+class ReviewAssetsTest(ReviewPageCase):
+    """/assets/<name>: the page's stylesheets and script, from an allow-list, cached until they change."""
+
+    def fetch(self, path, headers=None):
+        request = Request(self.base + path, headers=headers or {})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, response.headers, response.read()
+        except HTTPError as error:
+            with contextlib.closing(error):
+                return error.code, error.headers, error.read()
+
+    def test_every_file_the_page_links_is_served_with_its_type_and_a_long_cache(self):
+        page = self.get("/")
+        links = re.findall(r'(?:href|src)="(/assets/[^"]+)"', page)
+        names = [link.split("/assets/", 1)[1].split("?", 1)[0] for link in links]
+        self.assertEqual(names, ["pico.jade.min.css", "review.css", "review.js"])
+        for link, name in zip(links, names):
+            with self.subTest(name):
+                # ?v= is the file's content hash, so an edit reaches the browser and a cached copy is never stale.
+                self.assertTrue(link.endswith("?v=" + agent_memory_assets.asset_version(name)), link)
+                status, headers, body = self.fetch(link)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, agent_memory_assets.asset_bytes(name))
+                self.assertEqual(headers["Content-Type"], agent_memory_assets.REVIEW_ASSETS[name])
+                self.assertEqual(headers["Cache-Control"], "max-age=31536000, immutable")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    def test_a_file_asked_for_with_another_version_is_never_kept(self):
+        # A page an older or newer CLI served links another ?v=: caching this file under it would last a year.
+        for query in ("?v=000000000000", "", "?v="):
+            with self.subTest(query=query):
+                status, headers, body = self.fetch("/assets/review.css" + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, agent_memory_assets.asset_bytes("review.css"))
+                self.assertEqual(headers["Cache-Control"], "no-store")
+
+    def test_the_licence_is_served_too(self):
+        status, _, body = self.fetch("/assets/pico.LICENSE.md")
+        self.assertEqual(status, 200)
+        self.assertIn(b"MIT License", body)
+
+    def test_a_name_off_the_list_is_not_found_and_never_becomes_a_path(self):
+        for path in (
+            "/assets/__init__.py",
+            "/assets/compose.yaml",
+            "/assets/",
+            "/assets/review.css/",
+            "/assets/../agent_memory.py",
+            "/assets/%2e%2e/agent_memory.py",
+            "/assets/..%2fagent_memory.py",
+            "/assets/REVIEW.CSS",
+        ):
+            with self.subTest(path):
+                status, _, body = self.fetch(path)
+                self.assertEqual(status, 404)
+                self.assertEqual(body, b"not found")
+
+    def test_another_path_is_not_found_without_building_the_page(self):
+        # /favicon.ico used to build the whole page, whoami and the queue included.
+        # Patched where the handler looks them up: the page asks view for the status and inbox for the bundles.
+        built = AssertionError("built the page")
+        with mock.patch.object(agent_memory.review_ui.view, "page_status", side_effect=built), mock.patch.object(
+            agent_memory.inbox, "offered", side_effect=built
+        ):
+            # Not //: http.server itself turns it into / (gh-87389), so it is the page.
+            for path in ("/favicon.ico", "/approve", "/index.html", "/assets", "/review"):
+                with self.subTest(path):
+                    self.assertEqual(self.fetch(path)[0], 404)
+
+    def test_the_host_check_covers_the_assets(self):
+        status, _, _ = self.fetch("/assets/review.css", headers={"Host": "127.0.0.1.example.test"})
+        self.assertEqual(status, 403)
+
+
 class TokenWithAuthOffTest(ReviewPageCase):
     """A token in the server file doesn't mean auth is on: whoami decides."""
 
@@ -752,7 +920,7 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.connect(self.server.url, "am_left_over")
         self.bundle()
         page = self.get()
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
         self.assertNotIn("set by your token", page)
 
     def test_per_repo_mode_shows_each_bundle_the_identity_of_its_own_server(self):
@@ -765,17 +933,22 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.assertIn('name="person" type="text" value="miguel" readonly>', page)
         self.assertEqual([request["path"] for request in team.requests], ["/v1/whoami"])
 
-    def test_the_banner_has_a_line_for_each_server_the_bundles_use(self):
+    def test_the_bar_has_a_chip_for_each_server_the_bundles_use(self):
         team = self.stub(token="am_team", person="miguel", org="Acme", team="Platform")
         server_client.write_config(self.server.url, None, "per-repo")
         server_client.map_repo(REPO, team.url, "am_team")
         self.bundle()
         page = self.get()
-        self.assertIn(f"Connected to <code>{self.server.url}</code>", page)
-        self.assertIn(f"Also connected to <code>{team.url}</code> as miguel in Acme/Platform", page)
+        self.assertEqual(chip_with(page, f"Connected to {self.server.url}")[0], "ok")
+        self.assertEqual(chip_with(page, f"Also connected to {team.url} as miguel in Acme/Platform")[0], "ok")
         team.close()
         page = self.get()
-        self.assertIn(f"Offline: <code>{team.url}</code> didn't answer (the server at {team.url} did not answer", page)
+        # server_client's message names the URL already, so the line says it once.
+        offline = f"Offline: the server at {team.url} did not answer"
+        self.assertEqual(chip_with(page, offline)[0], "warn")
+        # A server that didn't answer is also a line above the bundles, where nobody has to hover to see it.
+        self.assertIn(f"<p class=\"notice warn\">Offline: the server at <code>{team.url}</code> did not answer", page)
+        self.assertEqual(page.count(f"<code>{team.url}</code>"), 1)
 
     def test_a_reject_with_no_route_says_which_command_adds_one(self):
         (self.config / "servers.toml").write_text(f"[servers.acme]\nurl = '{self.server.url}'\n[[routes]]\nrepo = 'github.com/acme/*'\nhome = 'acme'\n")
@@ -806,14 +979,23 @@ class SendToTest(ReviewPageCase):
     def test_a_session_bundle_offers_the_routes_servers_home_first(self):
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertIn('<select name="server" data-send-to disabled>', page)
+        # In the footer, joined to the Approve form; off until the page script turns it on.
+        self.assertRegex(page, r'<select form="approve-b-claude-code-s1" name="server" data-send-to disabled[ >]')
         self.assertLess(page.index('<option value="acme" selected>'), page.index('<option value="studio">'))
         self.assertIn('<fieldset data-identity="acme"><legend>As on acme</legend>', page)
         self.assertIn('<fieldset data-identity="studio" disabled hidden><legend>As on studio</legend>', page)
 
+    def test_without_js_the_approve_form_sends_home_and_homes_identity_once(self):
+        self.bundle(tool="claude-code")
+        sent = submitted(self.get(), "approve-b-claude-code-s1")
+        # The footer's Send to is off without JS, and studio's identity block is disabled: home's hidden field goes.
+        self.assertEqual(set(sent), APPROVE_FIELDS | {"server"})
+        self.assertEqual(sent["server"], "acme")
+        self.assertEqual(sent["person"], "tester")
+
     def test_a_git_bundle_offers_no_choice(self):
         self.bundle()
-        self.assertNotIn('<select name="server"', self.get())
+        self.assertNotIn('data-send-to', self.get())
 
     def test_send_to_another_server_stores_it_there_and_says_so(self):
         self.bundle(tool="claude-code")
@@ -869,7 +1051,7 @@ class SendToTest(ReviewPageCase):
         self.bundle(tool="claude-code")
         page = self.get()
         self.assertIn('<input type="hidden" name="server" value="acme" data-home>', page)
-        self.assertNotIn('<select name="server"', page, "acme's route reads nothing else")
+        self.assertNotIn('data-send-to', page, "acme's route reads nothing else")
         status, page, _ = self.approve(server="acme", remote_repo="github.com/other/x")
         self.assertEqual(status, 400)
         self.assertIn("acme isn&#x27;t one of github.com/other/x&#x27;s servers", page)
@@ -884,17 +1066,17 @@ class SendToTest(ReviewPageCase):
         )
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertIn('<select name="server"', page)
-        self.assertIn(f"Connected to <code>{team.url}</code>", page)
-        self.assertIn(f"Also connected to <code>{self.server.url}</code>", page)
-        self.assertNotIn(f"<code>{self.studio.url}</code>", page, "a read server isn't on the banner")
+        self.assertIn('name="server" data-send-to', page)
+        self.assertEqual(chip_with(page, f"Connected to {team.url}")[0], "ok")
+        self.assertEqual(chip_with(page, f"Also connected to {self.server.url}")[0], "ok")
+        self.assertFalse([chip for chip in chips(page) if self.studio.url in chip[1]], "a read server has no chip")
 
     def test_read_servers_stay_off_the_banner(self):
         self.studio.close()
         self.bundle(tool="claude-code")
         page = self.get()
         self.assertNotIn("Offline", page, "nothing goes to studio, so the banner doesn't name it")
-        self.assertNotIn('<select name="server"', page, "a read server that doesn't answer isn't offered")
+        self.assertNotIn('data-send-to', page, "a read server that doesn't answer isn't offered")
 
     def test_a_server_the_token_can_only_read_isnt_offered(self):
         reader = self.stub(token="am_read", scopes=["read"])
@@ -905,7 +1087,7 @@ class SendToTest(ReviewPageCase):
         (self.config / "tokens").write_text(f"{reader.url} = am_read\n")
         self.bundle(tool="claude-code")
         page = self.get()
-        self.assertNotIn('<select name="server"', page)
+        self.assertNotIn('data-send-to', page)
         self.assertNotIn("Also connected", page)
 
 

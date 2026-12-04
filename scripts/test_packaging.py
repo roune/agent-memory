@@ -73,13 +73,23 @@ class Temp(unittest.TestCase):
 
 class ModulesTest(unittest.TestCase):
     def test_every_module_the_cli_runs_is_packaged(self):
-        # A module left out of py-modules works from a clone and fails in every install.
+        # A module or subpackage left out of pyproject works from a clone and fails in every install.
         with open(ROOT / "pyproject.toml", "rb") as handle:
-            packaged = set(tomllib.load(handle)["tool"]["setuptools"]["py-modules"])
+            setuptools_cfg = tomllib.load(handle)["tool"]["setuptools"]
+        packaged = set(setuptools_cfg["py-modules"])
         here = {path.stem for path in SCRIPTS.glob("*.py")}
         not_shipped = {"stub_server", "server_doubles"} | {name for name in here if name.startswith("test_")}
         self.assertEqual(sorted(here - not_shipped - packaged), [])
         self.assertEqual(sorted(packaged - here), [])
+
+        packaged_pkgs = set(setuptools_cfg["packages"])
+        found_pkgs = {
+            ".".join(path.parent.relative_to(SCRIPTS).parts)
+            for path in SCRIPTS.rglob("__init__.py")
+            if "__pycache__" not in path.parts
+        }
+        self.assertEqual(sorted(found_pkgs - packaged_pkgs), [])
+        self.assertEqual(sorted(packaged_pkgs - found_pkgs), [])
 
 
 class RootTest(Temp):
@@ -231,7 +241,10 @@ class MoveTest(Temp):
 
 
 def make_clone(base):
-    """A throwaway clone: bin/agent-memory and the CLI's modules, without the tests."""
+    """A throwaway clone: bin/agent-memory and the CLI's modules, without the tests.
+
+    agent_memory_assets too: the CLI imports it for the review page's files.
+    """
     clone = Path(base) / "clone"
     (clone / "bin").mkdir(parents=True)
     shutil.copy2(ROOT / "bin" / "agent-memory", clone / "bin" / "agent-memory")
@@ -239,6 +252,16 @@ def make_clone(base):
     for path in SCRIPTS.glob("*.py"):
         if not path.name.startswith("test_"):
             shutil.copy2(path, clone / "scripts" / path.name)
+    shutil.copytree(
+        SCRIPTS / "agent_memory",
+        clone / "scripts" / "agent_memory",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copytree(
+        SCRIPTS / "agent_memory_assets",
+        clone / "scripts" / "agent_memory_assets",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     return clone
 
 
@@ -538,7 +561,11 @@ class ReleaseCheckTest(Temp):
         (self.copy / "scripts").mkdir(parents=True)
         (self.copy / "scripts" / "agent_memory_assets").mkdir()
         # __init__.py too: release-check reads the pin's pattern from it.
-        assets = ("scripts/agent_memory_assets/__init__.py", "scripts/agent_memory_assets/compose.yaml")
+        assets = (
+            "scripts/agent_memory_assets/__init__.py",
+            "scripts/agent_memory_assets/compose.yaml",
+            "scripts/agent_memory_assets/pico.jade.min.css",
+        )
         for name in ("pyproject.toml", "compose.yaml", "compose.team.yaml", *assets):
             shutil.copy2(ROOT / name, self.copy / name)
         shutil.copy2(ROOT / "scripts" / "release-check", self.copy / "scripts" / "release-check")
@@ -596,6 +623,20 @@ class ReleaseCheckTest(Temp):
         self.assertIn("scripts/agent_memory_assets/compose.yaml pins ghcr.io/roune/agent-memory-server at 0.0.9", result.stderr)
         self.assertIn("differs from compose.yaml", result.stderr)
 
+    def test_an_edited_pico_is_refused(self):
+        path = self.copy / "scripts" / "agent_memory_assets" / "pico.jade.min.css"
+        path.write_bytes(path.read_bytes() + b"main{color:red}")
+        result = self.check(f"v{self.version()}")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pico.jade.min.css is not the Pico CSS its pin names", result.stderr)
+        self.assertIn("put the change in review.css", result.stderr)
+
+    def test_a_missing_pico_is_refused(self):
+        (self.copy / "scripts" / "agent_memory_assets" / "pico.jade.min.css").unlink()
+        result = self.check(f"v{self.version()}")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("scripts/agent_memory_assets/pico.jade.min.css is missing", result.stderr)
+
 
 class PackagedComposeTest(unittest.TestCase):
     def test_the_packaged_copy_is_the_root_file(self):
@@ -613,7 +654,8 @@ class PackagedComposeTest(unittest.TestCase):
             packages = tomllib.load(handle)["tool"]["setuptools"]["packages"]
         lines = (ROOT / ".dockerignore").read_text().splitlines()
         for package in packages:
-            self.assertIn(f"!scripts/{package}/", lines)
+            top = package.split(".")[0]
+            self.assertIn(f"!scripts/{top}/", lines)
 
 
 class ComposeFilesTest(unittest.TestCase):

@@ -348,7 +348,7 @@ class ApproveRecheckTest(test_cutover.Case):
         self.assertTrue(self.bundle_exists())
 
     def test_the_recheck_uses_the_page_timeout(self):
-        with unittest.mock.patch.object(agent_memory, "server_settled", return_value=set()) as settled:
+        with unittest.mock.patch.object(agent_memory.delivery, "server_settled", return_value=set()) as settled:
             agent_memory.approve(self.bundle(shas=(A,)), "change", "code", "why", commit=A)
         self.assertEqual(settled.call_args.kwargs["timeout"], agent_memory.PAGE_TIMEOUT)
 
@@ -408,7 +408,7 @@ class GhMergedPrsTest(unittest.TestCase):
                 return json.dumps({"title": "T", "body": "B"})
             return ""
 
-        with unittest.mock.patch.object(agent_memory, "run", fake_run):
+        with unittest.mock.patch.object(agent_memory.runtime, "run", fake_run):
             prs = agent_memory.GhMergedPrs("/r", "2026-11-20T00:00:00+00:00")
             self.assertEqual(prs.describe("/r", 4), ("T", "B"))
             self.assertIsNone(prs.pr_for_sha(A))
@@ -424,8 +424,8 @@ class GhMergedPrsTest(unittest.TestCase):
                 return json.dumps(rows)
             return ""
 
-        with unittest.mock.patch.object(agent_memory, "run", fake_run), \
-                unittest.mock.patch.object(agent_memory, "GH_PR_LIMIT", 3):
+        with unittest.mock.patch.object(agent_memory.runtime, "run", fake_run), \
+                unittest.mock.patch.object(agent_memory.git_history, "GH_PR_LIMIT", 3):
             prs = agent_memory.GhMergedPrs("/r", "2026-11-20T00:00:00+00:00")
             self.assertEqual(prs.pr_for_sha(f"{2:040x}"), 2)
             self.assertEqual(len(calls), 1)
@@ -448,7 +448,7 @@ class CommitRecordsTest(HookCase):
 
     def test_many_commits_are_read_in_batches(self):
         shas = [self.commit_as(f"f{i}", f"commit {i}", hooks=False) for i in range(3)]
-        with unittest.mock.patch.object(agent_memory, "run", wraps=agent_memory.run) as run:
+        with unittest.mock.patch.object(agent_memory.runtime, "run", wraps=agent_memory.runtime.run) as run:
             records = agent_memory.commit_records(str(self.repo), shas * 400)
         self.assertEqual(run.call_count, 3, "1200 shas in batches of 500")
         self.assertEqual({record["sha"] for record in records}, set(shas))

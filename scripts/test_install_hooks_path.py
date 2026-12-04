@@ -73,8 +73,8 @@ class Case(unittest.TestCase):
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "CURSOR_LOG": str(self.log),
             }),
-            mock.patch.object(agent_memory, "HOME", self.home),
-            mock.patch.object(agent_memory, "present_tools", lambda: list(self.tools)),
+            mock.patch.object(agent_memory.runtime, "HOME", self.home),
+            mock.patch.object(agent_memory.hooks.editors, "present_tools", lambda: list(self.tools)),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -90,7 +90,7 @@ class Case(unittest.TestCase):
         return path
 
     def use(self, command):
-        patcher = mock.patch.object(agent_memory, "hook_bin", lambda: command)
+        patcher = mock.patch.object(agent_memory.runtime, "hook_bin", lambda: command)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -178,7 +178,7 @@ class CursorFolderTest(Case):
         repo = self.repo()
         folder = self.cursor_folder(repo)
         # What install wrote before this fix: plain files in Cursor's folder.
-        with mock.patch.object(agent_memory, "git_hook_layout", lambda r: (folder, None)), \
+        with mock.patch.object(agent_memory.hooks.git, "git_hook_layout", lambda r: (folder, None)), \
                 contextlib.redirect_stdout(io.StringIO()):
             agent_memory.write_git_hooks(str(repo), self.tool)
         self.assertFalse((folder / "post-commit").is_symlink())
@@ -262,9 +262,9 @@ class CursorFolderTest(Case):
 
     def older_install(self, repo, folder, command=None):
         """What install wrote before this fix: plain files in Cursor's folder, with no record."""
-        with mock.patch.object(agent_memory, "git_hook_layout", lambda r: (folder, None)), \
-                mock.patch.object(agent_memory, "read_git_hooks_record", lambda: {}), \
-                mock.patch.object(agent_memory, "write_git_hooks_record", lambda record: None), \
+        with mock.patch.object(agent_memory.hooks.git, "git_hook_layout", lambda r: (folder, None)), \
+                mock.patch.object(agent_memory.hooks.git, "read_git_hooks_record", lambda: {}), \
+                mock.patch.object(agent_memory.hooks.git, "write_git_hooks_record", lambda record: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             agent_memory.write_git_hooks(str(repo), command or self.tool)
 
@@ -409,8 +409,8 @@ class RepointTest(Case):
         self.tools = ["claude-code", "codex", "cursor", "pi"]
         if git_repo:
             # As an older `config <clone> --git-hooks true` run from the clone wrote them.
-            with mock.patch.object(agent_memory, "read_git_hooks_record", lambda: {}), \
-                    mock.patch.object(agent_memory, "write_git_hooks_record", lambda record: None), \
+            with mock.patch.object(agent_memory.hooks.git, "read_git_hooks_record", lambda: {}), \
+                    mock.patch.object(agent_memory.hooks.git, "write_git_hooks_record", lambda record: None), \
                     contextlib.redirect_stdout(io.StringIO()):
                 agent_memory.write_git_hooks(str(clone), old_bin)
         return clone, old_bin

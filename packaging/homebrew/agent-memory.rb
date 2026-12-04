@@ -8,7 +8,8 @@ class AgentMemory < Formula
   # the file name.
   url "https://files.pythonhosted.org/packages/00/00/0000/roune_agent_memory-0.0.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-  license "PolyForm-Noncommercial-1.0.0"
+  # The review page's stylesheet, Pico CSS, is MIT.
+  license all_of: ["PolyForm-Noncommercial-1.0.0", "MIT"]
 
   depends_on "python@3.15"
 
