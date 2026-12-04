@@ -64,7 +64,7 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico rule | What it broke | What `review.css` does |
   |---|---|---|
   | `[data-tooltip]::before` and `::after` draw the tooltip | A status dot drawn with `.chip::before` sat at opacity 0, and its hover drew a green blob | Dots are child `<span>`s. Nothing with `data-tooltip` uses its own `::before` or `::after` |
-  | `[data-tooltip]` gets a dotted underline | Chips, times and ids looked like links | `.bar .chip[data-tooltip]`, at (0,3,0), drops it on chips, and `.bundle > header [data-tooltip]` on times and ids |
+  | `[data-tooltip]:not(a,button,input,[role=button])`, at (0,2,0), gets a dotted underline | Chips, times and ids looked like links | `.status .chip`, at (0,2,0), ties it and comes later, on chips, and `.bundle > header [data-tooltip]` on times and ids |
   | `[type=radio]~label:not(:last-of-type)` adds `margin-inline-end: 1em` | Segmented options were off-centre: 74px wide in an 89px cell | `.seg [type=radio] ~ label:not(:last-of-type) { margin: 0 }` |
   | `input:not([type=submit],[type=button],[type=reset])[disabled]`, at (0,2,1), sets opacity through `--pico-form-element-disabled-opacity` | The hidden radio of a disabled option showed through | The rule that hides the radios names `:disabled` too |
   | `.outline` on `:hover`, `:active`, `:focus` and `[aria-current]`, at (0,4,0) | A red Reject turned green on hover, and a fix for `:hover` and `:focus-visible` alone still flashed jade when pressed | `:is(button, [type=submit]).outline.reject` sets the neutral look at (0,3,0). A second rule adds `:is([aria-current], :hover, :active, :focus)`, ties Pico at (0,4,0), and wins by coming later |
@@ -73,10 +73,12 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico's root font size grows to 131.25% on wide screens | The page grew on a big monitor | `--pico-font-size: 87.5%`, later in the cascade, holds 14px at every width |
   | `.container` has no side padding from 576px, relying on its own narrower widths | With our wider max-width, cards touched the window's edges between 576 and about 1155px | `main.container` sets `padding-inline: 1.25rem` |
   | Pico sets no textarea height | The note shrank to two lines | `textarea { min-height: 7rem }`, as the old page had |
-  | A tooltip is one centred line, at (0,2,1), and (0,3,1) on hover | A chip's long detail ran off the window's right edge | `.status .chip[data-tooltip]::before` wraps it and hangs it from the chip's right edge, and repeats Pico's hover transform at (0,4,1) |
+  | A tooltip is one centred line, at (0,2,1), and (0,3,1) on hover | A chip's long detail ran off the window's right edge, and below 700px, where the chips move left, off its left edge | `.status .chip[data-tooltip]::before` wraps it and hangs it from the chip's right edge, and repeats Pico's hover transform at (0,4,1). Below 700px it hangs from the left edge of the row of chips, and the caret goes |
   | `details summary::after` floats the chevron right, after the summary's content | Filed under's chevron sat under its list | `.side details summary::after` is absolute, top right |
   | `article > header` and `article > footer` bleed with negative margins and a tinted background | The bundle's header and footer stuck out of the card | `.bundle > header` and `.bundle > footer`, at (0,1,1), set margin 0 and their own background |
   | `button[type=submit]` is full width, at (0,1,1) | Approve and Reject filled the footer | `.bundle > footer button` sets `width: auto` |
+  | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar with its done line |
+  | `code` is `inline-block`, at (0,0,1) | A long "Files as" id vanished whole behind an ellipsis | `.note .files code { display: inline }` |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 
@@ -125,10 +127,10 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   | faint | `#9aa1ad` | `#5d6574` | Disabled options only |
   | change, learning, decision | `#3b5bdb`, `#0f766e`, `#7c3aed` | `#8ea6ff`, `#2db3a6`, `#c4a1ff` | Kind dots |
   | drop | `#b42318` | `#f0786c` | Reject on hover, errors |
-  | warn | `#b25e00` | `#f2c46b` | Queued, offline, long note |
+  | warn | `#a35600` | `#f2c46b` | Queued, offline, long note, a value not set |
   | ok | `#12915f` | `#2fcf8f` | Connected dot, done icon |
 
-  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1 on our surfaces and 5.28:1 on Pico's dark input background, where Pico uses it for placeholders. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1 and light warn 4.67:1. Drop is at least 5.76:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas, 5.76:1 on the light track. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
+  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1 on our surfaces and 5.28:1 on Pico's dark input background, where Pico uses it for placeholders. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1. Light warn is at least 4.73:1, the track included; the concepts' `#b25e00` was 4.44:1 on the sunken column, where "Not set" shows. Drop is at least 5.76:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas, 5.76:1 on the light track. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
 - **Surfaces.** Cards have a 1px border, a 10px radius and no shadow. Controls have a 6px radius.
 - **Icons.** Five inline SVG symbols in the page, for a commit, a pull request, an agent session, a note and a check. No icon font.
 - **Layout.**

@@ -307,8 +307,8 @@ class BundleSheetTest(Page):
 class BarTest(Page):
     def test_the_tabs_link_queue_and_all_inbox_and_mark_the_current_one(self):
         page = self.render([self.git_bundle()], counts={"queue": 1, "all": 3})
-        self.assertRegex(page, r'<a href="/" aria-current="page" title="[^"]+">Queue<span class="n">1</span></a>')
-        self.assertRegex(page, r'<a href="/\?all=1" title="[^"]+">All inbox<span class="n">3</span></a>')
+        self.assertRegex(page, r'<a href="/" aria-current="page" title="[^"]+">Queue <span class="n">1</span></a>')
+        self.assertRegex(page, r'<a href="/\?all=1" title="[^"]+">All inbox <span class="n">3</span></a>')
         page = self.render([self.git_bundle()], include_all=True, counts={"queue": 1, "all": 3})
         self.assertRegex(page, r'<a href="/" title="[^"]+">Queue')
         self.assertRegex(page, r'<a href="/\?all=1" aria-current="page" title="[^"]+">All inbox')
@@ -344,17 +344,21 @@ class ReadableTimeTest(Page):
         now = datetime(2026, 12, 4, 12, 0).astimezone()
         def shown(delta):
             return self.module.readable_time((now - delta).isoformat(), now=now)
-        local = now.astimezone()
-        self.assertEqual(shown(timedelta(hours=1)), f"Today, {(local - timedelta(hours=1)):%H:%M}")
+        # Each expected time in this machine's zone on its own date: 40 and 400 days back can cross DST.
+        def local(delta):
+            return (now - delta).astimezone()
+        self.assertEqual(shown(timedelta(hours=1)), f"Today, {local(timedelta(hours=1)):%H:%M}")
         self.assertTrue(shown(timedelta(days=1)).startswith("Yesterday, "))
-        earlier = local - timedelta(days=40)
+        earlier = local(timedelta(days=40))
         self.assertEqual(shown(timedelta(days=40)), f"{earlier.day} {earlier:%b}, {earlier:%H:%M}")
-        older = local - timedelta(days=400)
+        older = local(timedelta(days=400))
         self.assertEqual(shown(timedelta(days=400)), f"{older.day} {older:%b %Y}, {older:%H:%M}")
 
     def test_a_value_that_isnt_a_time_is_shown_as_it_is(self):
         self.assertEqual(self.module.readable_time("whenever"), "whenever")
         self.assertEqual(self.module.readable_time(""), "")
+        # A time at the edge of the calendar can't move to this zone: the page still opens.
+        self.assertEqual(self.module.readable_time("0001-01-01T00:00:00+05:00"), "0001-01-01T00:00:00+05:00")
 
 
 if __name__ == "__main__":

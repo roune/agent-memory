@@ -97,6 +97,29 @@ class ReviewCssTest(unittest.TestCase):
         self.assertIn("--pico-primary-hover-background: #006d46", self.css)
 
 
+def contrast(one, two):
+    """WCAG contrast ratio of two #rrggbb colours."""
+    def luminance(colour):
+        channels = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    high, low = sorted((luminance(one), luminance(two)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+class ContrastTest(unittest.TestCase):
+    def test_text_tokens_pass_aa_on_every_surface_in_both_themes(self):
+        # Warn, drop and muted are text: "Not set", the long-note line, badges, Reject. Faint is for disabled options only.
+        css = (ASSETS / "review.css").read_text(encoding="utf-8")
+        tokens = dict(re.findall(r"(--[a-z-]+):\s*light-dark\((#[0-9a-f]{6}),\s*#[0-9a-f]{6}\)", css))
+        dark = dict(re.findall(r"(--[a-z-]+):\s*light-dark\(#[0-9a-f]{6},\s*(#[0-9a-f]{6})\)", css))
+        for theme, colours in (("light", tokens), ("dark", dark)):
+            for text in ("--warn", "--drop", "--pico-muted-color"):
+                for surface in ("--surface", "--sunken", "--canvas", "--track"):
+                    with self.subTest(theme=theme, text=text, surface=surface):
+                        self.assertGreaterEqual(round(contrast(colours[text], colours[surface]), 2), 4.5)
+
+
 class ReviewScriptTest(unittest.TestCase):
     def test_it_holds_what_the_inline_script_did(self):
         script = (ASSETS / "review.js").read_text(encoding="utf-8")

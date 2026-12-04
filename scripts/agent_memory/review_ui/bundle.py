@@ -18,7 +18,6 @@ from agent_memory import approval, inbox, repo, runtime
 from agent_memory.review_ui import view
 
 
-
 # About 512 bge-small tokens of English prose.
 LONG_TEXT_CHARS = 1800
 
@@ -44,7 +43,7 @@ def pointer_block(commits, draft, land_meta):
         commands.append(f"gh pr view {pull_request}" + (f" -R {remote}" if remote else ""))
     read = " ".join(f"<code>{html.escape(command)}</code>" for command in commands)
     return (
-        f'<span class="label">Commits<span class="n">{len(commits)}</span></span><ul class="commits">{items}</ul>'
+        f'<span class="label">Commits <span class="n">{len(commits)}</span></span><ul class="commits">{items}</ul>'
         f'<input type="hidden" name="commit" value="{html.escape(tip)}">'
         f'<p class="how">The memory stores these commits, not their diff. Read them in git: {read}</p>'
     )
@@ -177,7 +176,8 @@ def readable_time(value, now=None):
     which is the browser's: the page is served on 127.0.0.1. The stored value when it isn't a time."""
     try:
         when = datetime.fromisoformat(str(value)).astimezone()
-    except ValueError:
+    except (ValueError, OverflowError):
+        # OverflowError: a time at the edge of the calendar, such as 0001-01-01T00:00:00+05:00.
         return str(value or "")
     today = (now or datetime.now().astimezone()).date()
     day = when.date()
@@ -269,7 +269,7 @@ def render_source(item, commits, draft, land_meta):
                 f'<code>{html.escape(commit["sha"][:10])}</code> {html.escape(commit.get("subject") or "")}</label></li>'
             )
         blocks.append(
-            f'<fieldset class="pick"><legend class="label">Commit<span class="n">{len(commits)}</span></legend>'
+            f'<fieldset class="pick"><legend class="label">Commit <span class="n">{len(commits)}</span></legend>'
             f'<ul class="commits">{"".join(rows)}</ul></fieldset>'
             '<p class="how">A change stores the context of the commit you pick. The diff stays in git.</p>'
         )

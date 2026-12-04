@@ -165,7 +165,7 @@ def render_bar(status, include_all, counts, done, sent_to):
 
     def tab(href, name, title, current, count):
         here = ' aria-current="page"' if current else ""
-        shown = f'<span class="n">{count}</span>' if count is not None else ""
+        shown = f' <span class="n">{count}</span>' if count is not None else ""
         return f'<a href="{href}"{here} title="{html.escape(title)}">{name}{shown}</a>'
 
     tabs = tab("/", "Queue", QUEUE_TITLE, not include_all, counts.get("queue")) + tab(
