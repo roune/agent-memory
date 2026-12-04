@@ -1,19 +1,18 @@
-"""Pure HTML rendering for the local review page.
+"""Pure HTML rendering for the local review page: the bar, the notices, and the page around each bundle.
 
-Layer 4 of the agent_memory package: depends on Layers 0-3 and review_ui.view,
-with zero HTTP server or socket dependencies.
+Layer 4 of the agent_memory package: depends on Layers 0-3, review_ui.view, and review_ui.bundle,
+which renders each bundle's card. Zero HTTP server or socket dependencies.
 """
 
 import html
-from pathlib import Path
+import re
 from urllib.parse import quote
 
 import agent_memory_assets
 import outbox
-import server_client
 
-from agent_memory import delivery, inbox, repo, runtime
-from agent_memory.review_ui import view
+from agent_memory import delivery
+from agent_memory.review_ui import bundle, view
 
 PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -21,23 +20,20 @@ PAGE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Agent memory</title>
+<title>Review – agent-memory</title>
 __STYLES__
 </head>
 <body>
+__ICONS__
+__BAR__
 <main class="container">
-<h1>Review</h1>
-<p class="meta">__LEAD__</p>
-__BANNER__
+__NOTICES__
 __ITEMS__
 </main>
 __SCRIPT__
 </body>
 </html>
 """
-
-# About 512 bge-small tokens of English prose.
-LONG_TEXT_CHARS = 1800
 
 DONE = {
     "sent": ("ok", "Approved and sent to the server."),
@@ -47,42 +43,144 @@ DONE = {
 }
 
 
-def pointer_block(commits, draft, land_meta):
-    """The commits a land or hook bundle stores, and how to read them in git.
+def connected_text(url, who, also=False):
+    lead = "Also connected" if also else "Connected"
+    if (who or {}).get("auth") == "off":
+        return f"{lead} to {url}. Auth is off, so identity comes from ~/.config/agent-memory/identity."
+    return f"{lead} to {url} as {delivery.describe_caller(who or {})}."
 
-    Approve stores all of them, so they are listed, not offered as a choice.
-    """
-    shas = [commit["sha"] for commit in commits]
-    tip = (draft.get("commit") or "").strip()
-    if tip not in shas:
-        tip = shas[-1]
-    items = "".join(
-        f'<li><code>{html.escape(commit["sha"][:10])}</code> {html.escape(commit.get("subject") or "")}</li>'
-        for commit in commits
-    )
-    pull_request = land_meta.get("pull_request")
-    legend = f"Pull request #{pull_request}" if isinstance(pull_request, int) else "Commits"
-    commands = ["git show --stat " + " ".join(sha[:12] for sha in shas)]
-    if isinstance(pull_request, int):
-        remote = (land_meta.get("remote_repo") or "").strip()
-        commands.append(f"gh pr view {pull_request}" + (f" -R {remote}" if remote else ""))
-    read = " · ".join(f"<code>{html.escape(command)}</code>" for command in commands)
+
+def chip(kind, label, detail):
+    """A status chip in the bar. Its detail is a Pico tooltip; the dot is a child span, because a tooltip owns ::before."""
     return (
-        f'<fieldset><legend>{html.escape(legend)}</legend><ul class="commits">{items}</ul></fieldset>'
-        f'<input type="hidden" name="commit" value="{html.escape(tip)}">'
-        f'<p class="meta">The memory stores these commits, not their diff. Read them in git: {read}</p>'
+        f'<span class="chip {kind}" tabindex="0" data-tooltip="{html.escape(detail)}" data-placement="bottom">'
+        f'<span class="dot" aria-hidden="true"></span>{label}</span>'
     )
 
 
-def select_options(choices, selected):
-    return "".join(
-        f'<option{" selected" if choice == selected else ""}>{html.escape(choice)}</option>'
-        for choice in choices
+def server_chip_label(name, url, suffix=""):
+    shown = f'{html.escape(name)} <span class="mono">{html.escape(view.host_of(url))}</span>' if name else (
+        f'<span class="mono">{html.escape(view.host_of(url))}</span>'
     )
+    return shown + (f" {suffix}" if suffix else "")
 
 
-def _banner(kind, text):
-    return f'<p class="banner {kind}">{text}</p>'
+def render_chips(status):
+    """One chip for the home server, one for each other server the page's bundles go to, and one for the outbox."""
+    if status is None:
+        return ""
+    names = view.server_names(status)
+    url = status.get("url") or ""
+    chips = []
+    if not status["configured"]:
+        chips.append(chip("bad", "No server", status["error"] + ". Approve and Reject need a server."))
+    elif status["connected"]:
+        chips.append(chip("ok", server_chip_label(names.get(url, ""), url), "Home. " + connected_text(url, status["who"])))
+    else:
+        chips.append(
+            chip("warn", server_chip_label(names.get(url, ""), url, "offline"), f"Offline: {url} didn't answer ({status['error']}).")
+        )
+    # Each other server a bundle on this page goes to: render_page asked it already, through server_view.
+    homes = status.get("homes") or set()
+    for other, who in (status.get("whos") or {}).items():
+        if other == url or other not in homes:
+            continue
+        if who is not None:
+            chips.append(chip("ok", server_chip_label(names.get(other, ""), other), connected_text(other, who, also=True)))
+        else:
+            said = (status.get("errors") or {}).get(other) or "no answer"
+            chips.append(
+                chip("warn", server_chip_label(names.get(other, ""), other, "offline"), f"Offline: {other} didn't answer ({said}).")
+            )
+    waiting = status["outbox"]
+    if waiting["queued"]:
+        chips.append(
+            chip(
+                "warn",
+                f"{waiting['queued']} queued",
+                f"Queued: {waiting['queued']} waiting in the outbox, the oldest for {waiting['oldest'] or 'a while'}. "
+                "agent-memory sync sends them.",
+            )
+        )
+    return "".join(chips)
+
+
+def notice(kind, text):
+    return f'<p class="notice {kind}">{text}</p>'
+
+
+def render_notices(status):
+    """What needs a person: no server, a server that didn't answer, and what failed for good. Chips hold the rest."""
+    if status is None:
+        return ""
+    parts = []
+    url = html.escape(status.get("url") or "")
+    if not status["configured"]:
+        parts.append(notice("bad", html.escape(status["error"]) + ". Approve and Reject need a server."))
+    elif not status["connected"]:
+        parts.append(
+            notice(
+                "warn",
+                f"Offline: <code>{url}</code> didn't answer ({html.escape(status['error'])}). "
+                "Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
+            )
+        )
+    homes = status.get("homes") or set()
+    for other, who in (status.get("whos") or {}).items():
+        if other == status.get("url") or other not in homes or who is not None:
+            continue
+        said = html.escape((status.get("errors") or {}).get(other) or "no answer")
+        parts.append(
+            notice(
+                "warn",
+                f"Offline: <code>{html.escape(other)}</code> didn't answer ({said}). "
+                "Approve and Reject for its repos wait in the outbox.",
+            )
+        )
+    if status["failed"]:
+        parts.append(render_failed(status["failed"]))
+    return "\n".join(parts)
+
+
+def render_done(done, sent_to):
+    """The done message: one line in the bar, so it stays in view."""
+    if done not in DONE:
+        return ""
+    kind, text = DONE[done]
+    if sent_to and done == "sent":
+        text = f"Approved and sent to {sent_to}."
+    elif sent_to and done == "queued":
+        text = f"Approved and queued for {sent_to}: it didn't answer. agent-memory sync sends it."
+    return f'<p class="done {kind}" role="status">{bundle.icon("check", 16)}{html.escape(text)}</p>'
+
+
+QUEUE_TITLE = "Sessions whose work is on the default branch, plus anything you pinned"
+
+
+ALL_TITLE = "Every inbox bundle, including sessions whose work isn't on the default branch yet"
+
+
+def render_bar(status, include_all, counts, done, sent_to):
+    """The product name, the Queue and All inbox tabs, the status chips, and the done message."""
+
+    def tab(href, name, title, current, count):
+        here = ' aria-current="page"' if current else ""
+        shown = f' <span class="n">{count}</span>' if count is not None else ""
+        return f'<a href="{href}"{here} title="{html.escape(title)}">{name}{shown}</a>'
+
+    tabs = tab("/", "Queue", QUEUE_TITLE, not include_all, counts.get("queue")) + tab(
+        "/?all=1", "All inbox", ALL_TITLE, include_all, counts.get("all")
+    )
+    done_line = render_done(done, sent_to)
+    return (
+        '<header class="bar">\n<div class="container">\n'
+        '<h1 class="brand"><span class="mono">agent-memory</span> Review</h1>\n'
+        f'<nav class="tabs" aria-label="Which bundles">{tabs}</nav>\n'
+        f'<div class="status">{render_chips(status)}</div>\n'
+        "</div>\n"
+        + (f'<div class="container">{done_line}</div>\n' if done_line else "")
+        + "</header>"
+    )
 
 
 def render_failed(failed):
@@ -124,260 +222,27 @@ def render_failed(failed):
     )
 
 
-def render_banner(status, done="", sent_to=""):
-    """Connected, offline or not configured; what waits in the outbox; and what failed for good."""
-    parts = []
-    if done in DONE:
-        kind, text = DONE[done]
-        if sent_to and done == "sent":
-            text = f"Approved and sent to {sent_to}."
-        elif sent_to and done == "queued":
-            text = f"Approved and queued for {sent_to}: it didn't answer. agent-memory sync sends it."
-        parts.append(_banner(kind, html.escape(text)))
-    if status is None:
-        return "\n".join(parts)
-    url = html.escape(status.get("url") or "")
-    if not status["configured"]:
-        parts.append(_banner("bad", html.escape(status["error"]) + ". Approve and Reject need a server."))
-    elif status["connected"]:
-        who = status["who"] or {}
-        parts.append(_banner("ok", f"Connected to <code>{url}</code> as {html.escape(delivery.describe_caller(who))}."))
+def render_page(items, include_all, status=None, done="", sent_to="", counts=None):
+    counts = dict(counts or {})
+    if not include_all:
+        counts.setdefault("queue", len(items))
     else:
-        parts.append(
-            _banner(
-                "warn",
-                f"Offline: <code>{url}</code> didn't answer ({html.escape(status['error'])}). "
-                "Approve and Reject wait in the outbox until <code>agent-memory sync</code> sends them.",
-            )
-        )
-    # Each other server a bundle on this page goes to: render_page asked it already, through server_view.
-    homes = status.get("homes") or set()
-    for other, who in (status.get("whos") or {}).items():
-        if other == status.get("url") or other not in homes:
-            continue
-        shown = html.escape(other)
-        if who is not None:
-            parts.append(_banner("ok", f"Also connected to <code>{shown}</code> as {html.escape(delivery.describe_caller(who))}."))
-        else:
-            said = html.escape((status.get("errors") or {}).get(other) or "no answer")
-            parts.append(
-                _banner(
-                    "warn",
-                    f"Offline: <code>{shown}</code> didn't answer ({said}). "
-                    "Approve and Reject for its repos wait in the outbox.",
-                )
-            )
-    waiting = status["outbox"]
-    if waiting["queued"]:
-        parts.append(
-            _banner(
-                "warn",
-                f"Queued: {waiting['queued']} waiting in the outbox, the oldest for "
-                f"{html.escape(waiting['oldest'] or 'a while')}. <code>agent-memory sync</code> sends them.",
-            )
-        )
-    if status["failed"]:
-        parts.append(render_failed(status["failed"]))
-    return "\n".join(parts)
-
-
-def home_field(status, remote):
-    """A hidden field naming the server whose identity the page shows: Approve checks it against the route of the
-    remote id it gets, so an edited Remote repo id can't send the note to a server the page didn't show."""
-    try:
-        routing = server_client.read_routing() if (status or {}).get("config") else None
-        route = server_client.route_for(remote, routing) if routing else None
-    except server_client.ConfigError:
-        return ""
-    return f'<input type="hidden" name="server" value="{html.escape(route.home)}" data-home>' if route else ""
-
-
-def identity_fields(status, iden, remote="", url=None, token=None):
-    """Organization, team and person. With a token the server pins person, and org and team to its lists."""
-    pinned, who = view.server_who(status, url, token) if url else view.server_view(status, remote)
-    if pinned:
-        who = who or {}
-        if who.get("auth") == "on":
-            orgs = [value for value in who.get("allowed_orgs") or [who.get("org")] if value]
-            teams = [value for value in who.get("allowed_teams") or [who.get("team")] if value]
-            person = html.escape(who.get("person") or "")
-            return (
-                f'<label>Organization <select name="org">{select_options(orgs, who.get("org"))}</select></label>\n'
-                f'<label>Team <select name="team">{select_options(teams, who.get("team"))}</select></label>\n'
-                f'<label>Person (id prefix) <input name="person" type="text" value="{person}" readonly></label>\n'
-                '<p class="meta">Your token sets person, and the organizations and teams you may write as.</p>'
-            )
-        return (
-            '<label>Organization <input name="org" type="text" value="" placeholder="your token\'s"></label>\n'
-            '<label>Team <input name="team" type="text" value="" placeholder="your token\'s"></label>\n'
-            '<label>Person (id prefix) <input name="person" type="text" value="" '
-            'placeholder="set by your token" readonly></label>\n'
-            '<p class="meta">Your token sets person. Blank organization and team mean your token\'s.</p>'
-        )
-    org_d = html.escape(iden.get("org") or "")
-    team_d = html.escape(iden.get("team") or "")
-    person_d = html.escape(iden.get("person") or "")
-    return (
-        f'<label>Organization <input name="org" type="text" value="{org_d}" autocomplete="organization"></label>\n'
-        f'<label>Team <input name="team" type="text" value="{team_d}" autocomplete="organization-title"></label>\n'
-        f'<label>Person (id prefix) <input name="person" type="text" value="{person_d}"></label>'
-    )
-
-
-def send_to_fields(status, iden, remote, choices):
-    """The Send to choice and one identity block per server. Without JS the choice stays off, so only home is sent."""
-    options = "".join(
-        f'<option value="{html.escape(name)}"{" selected" if index == 0 else ""}>{html.escape(name)}'
-        f'{", home" if index == 0 else ""} ({html.escape(url)})</option>'
-        for index, (name, url, _token) in enumerate(choices)
-    )
-    blocks = []
-    for index, (name, url, token) in enumerate(choices):
-        off = "" if index == 0 else " disabled hidden"
-        blocks.append(
-            f'<fieldset data-identity="{html.escape(name)}"{off}><legend>As on {html.escape(name)}</legend>\n'
-            f"{identity_fields(status, iden, remote, url=url, token=token)}\n</fieldset>"
-        )
-    return (
-        home_field(status, remote)
-        + f'\n<label>Send to <select name="server" data-send-to disabled>{options}</select></label>\n'
-        '<p class="meta">A memory that stores a commit (a change) goes to the home server, where commit dedupe looks.</p>\n'
-        + "\n".join(blocks)
-    )
-
-
-def render_page(items, include_all, status=None, done="", sent_to=""):
-    lead = "Sessions whose work is on the default branch, plus anything you pinned."
-    if include_all:
-        lead = "Every inbox bundle."
+        counts.setdefault("all", len(items))
     if not items:
         body = "<p>Nothing to review.</p>"
     else:
-        blocks = []
-        for item in items:
-            sid = html.escape(item["session_id"])
-            tool = html.escape(item.get("tool") or "")
-            draft = item.get("draft") or {}
-            domain = draft.get("domain") if draft.get("domain") in runtime.DOMAINS else "code"
-            draft_text = html.escape(draft.get("text") or "")
-            land_meta = item.get("land") or {}
-            if land_meta.get("commits"):
-                commits = [
-                    {"sha": c.get("sha", ""), "subject": c.get("subject", "")}
-                    for c in land_meta["commits"]
-                    if c.get("sha")
-                ]
-            else:
-                commits = inbox.candidate_commits(item)
-            kinds = runtime.KINDS if commits else tuple(name for name in runtime.KINDS if name != "change")
-            draft_kind = draft.get("kind")
-            if draft_kind in kinds:
-                kind = draft_kind
-            elif commits:
-                kind = "change"
-            else:
-                kind = "learning"
-            if commits and item.get("tool") == "git":
-                commit_block = pointer_block(commits, draft, land_meta)
-            elif commits:
-                radios = []
-                default_sha = (draft.get("commit") or "").strip()
-                if not any(commit["sha"] == default_sha for commit in commits):
-                    default_sha = commits[0]["sha"]
-                for commit in commits:
-                    checked = " checked" if commit["sha"] == default_sha else ""
-                    short = html.escape(commit["sha"][:10])
-                    subj = html.escape(commit.get("subject") or "")
-                    sha = html.escape(commit["sha"])
-                    radios.append(
-                        f'<label><input type="radio" name="commit" value="{sha}"{checked}> {short} {subj}</label>'
-                    )
-                commit_block = "<fieldset><legend>Commit</legend>" + "".join(radios) + "</fieldset>"
-            else:
-                commit_block = "<p class=\"meta\">No commit yet. A change needs one. The working tree diff stays in git.</p>"
-            message = item.get("last_assistant_message") or ""
-            message_block = ""
-            if message:
-                message_block = f"<pre>{html.escape(message[:4000])}</pre>"
-            text_label = "Context of this commit" if kind == "change" else "Keep this text"
-            # Rendered for every form, and hidden while the text is short. The
-            # page script follows the textarea; without JS it shows the load state.
-            hidden = "" if len(draft.get("text") or "") > LONG_TEXT_CHARS else " hidden"
-            long_note = (
-                f'<p class="meta" data-long-note aria-live="polite"{hidden}>This text is long. '
-                "The embedding reads only about the first 512 tokens. "
-                "Trim it, or keep what matters first.</p>"
-            )
-            iden = repo.read_identity()
-            # As approve does: the bundle's own id, else the origin of its repo.
-            rr_default = (land_meta.get("remote_repo") or "").strip()
-            if not rr_default and item.get("repo") and Path(str(item["repo"])).is_dir():
-                rr_default = repo.git_remote_repo_id(str(item["repo"]))
-            remote_d = html.escape(rr_default)
-            occurred_default = html.escape(item.get("ended_at") or "")
-            record_val = ""
-            record_block = (
-                '<label>Record <select name="record">'
-                + "".join(
-                    f'<option value="{html.escape(r)}"{" selected" if r == record_val else ""}>{html.escape(r or "(none)")}</option>'
-                    for r in runtime.RECORDS
-                )
-                + "</select></label>"
-            )
-            choices = view.send_to_choices(status, rr_default) if item.get("tool") != "git" else []
-            who_fields = (
-                send_to_fields(status, iden, rr_default, choices)
-                if choices
-                else home_field(status, rr_default) + "\n" + identity_fields(status, iden, rr_default)
-            )
-            extra_fields = f"""
-{who_fields}
-<label>Occurred at <input name="occurred_at" type="text" value="{occurred_default}"></label>
-<label>Remote repo id <input name="remote_repo" type="text" value="{remote_d}" placeholder="github.com/owner/repo"></label>
-{record_block}
-<label>Subject <input name="subject" type="text" value=""></label>
-<label>Alarm <input name="alarm" type="text" value=""></label>
-<label>Look at <input name="look_at" type="text" value=""></label>
-<label>Supersedes (document id) <input name="supersedes" type="text" value=""></label>
-<label>Superseded by <input name="superseded_by" type="text" value=""></label>
-<label>Updates (document id) <input name="updates" type="text" value=""></label>
-"""
-            blocks.append(
-                f"""<article class="bundle">
-<p><strong>{html.escape(item.get("repo") or "")}</strong></p>
-<p class="meta">{tool} · {sid} · {html.escape(item.get("ended_at") or "")}</p>
-<p class="meta">A change stores the context of its commits. The diff stays in git.</p>
-<form method="post" action="/approve">
-<input type="hidden" name="session_id" value="{sid}">
-<input type="hidden" name="tool" value="{tool}">
-{commit_block}
-{message_block}
-<label>Kind <select name="kind">{select_options(kinds, kind)}</select></label>
-<label>Domain <select name="domain">{select_options(runtime.DOMAINS, domain)}</select></label>
-{extra_fields}
-<label>{text_label} <textarea name="text" data-long-chars="{LONG_TEXT_CHARS}">{draft_text}</textarea></label>
-{long_note}
-<button type="submit">Approve</button>
-</form>
-<form method="post" action="/reject">
-<input type="hidden" name="session_id" value="{sid}">
-<input type="hidden" name="tool" value="{tool}">
-<button type="submit" class="outline reject">Reject</button>
-</form>
-</article>"""
-            )
-        body = "\n".join(blocks)
-    toggle = "Show the hidden sessions" if not include_all else "Show the default queue"
-    href = "/?all=1" if not include_all else "/"
-    body += f'<p><a href="{href}">{toggle}</a></p>'
-    return (
-        # The bundles go in last, so text in them can't match a placeholder.
-        PAGE.replace("__STYLES__", stylesheet_links())
-        .replace("__SCRIPT__", script_tag())
-        .replace("__LEAD__", html.escape(lead))
-        .replace("__BANNER__", render_banner(status, done, sent_to))
-        .replace("__ITEMS__", body)
-    )
+        body = "\n".join(bundle.render_bundle(item, status) for item in items)
+    # After the bundles: rendering them asks each server they go to, and the chips show those.
+    parts = {
+        "STYLES": stylesheet_links(),
+        "SCRIPT": script_tag(),
+        "BAR": render_bar(status, include_all, counts, done, sent_to),
+        "NOTICES": render_notices(status),
+        "ITEMS": body,
+        "ICONS": bundle.ICONS,
+    }
+    # One pass over the template: text that a part brings in is never read as a placeholder.
+    return re.sub(r"__(STYLES|SCRIPT|ICONS|BAR|NOTICES|ITEMS)__", lambda match: parts[match.group(1)], PAGE)
 
 
 def asset_url(name):

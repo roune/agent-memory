@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""The review page's markup: the bar, the bundle sheet, and what each form submits.
+
+Standard library only. render_page runs without a server (status None), with a
+temporary HOME for the identity file; test_cutover.py covers the page over HTTP
+with stub servers. docs/review-ui-plan.md describes the design.
+"""
+
+import os
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import agent_memory  # noqa: E402
+
+A, B, C = ("a" * 40, "b" * 40, "c" * 40)
+
+
+class FormControls(HTMLParser):
+    """What each form on a page submits, as a browser without JS would send it.
+
+    A form's controls are its own and those joined to it with form=. Disabled
+    controls, and controls in a disabled fieldset, are left out, as are
+    unchecked radios and checkboxes. A select sends its selected option, else
+    its first. Buttons are listed apart, with the form they submit.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.fields = {}  # form id -> [(name, value)]
+        self.buttons = []  # (form id, text, attrs)
+        self._form = None
+        self._fieldsets = []
+        self._select = None
+        self._textarea = None
+        self._button = None
+        self._option = None
+
+    def _owner(self, attrs):
+        return attrs.get("form") or self._form
+
+    def _off(self, attrs):
+        return "disabled" in attrs or any(self._fieldsets)
+
+    def _add(self, owner, name, value):
+        self.fields.setdefault(owner, []).append((name, value))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self._form = attrs.get("id") or attrs.get("action")
+            self.fields.setdefault(self._form, [])
+        elif tag == "fieldset":
+            self._fieldsets.append("disabled" in attrs)
+        elif tag == "input":
+            kind = attrs.get("type", "text")
+            if not attrs.get("name") or self._off(attrs) or kind in ("submit", "button", "reset"):
+                return
+            if kind in ("radio", "checkbox") and "checked" not in attrs:
+                return
+            self._add(self._owner(attrs), attrs["name"], attrs.get("value", "on" if kind in ("radio", "checkbox") else ""))
+        elif tag == "select":
+            self._select = {"attrs": attrs, "options": []}
+        elif tag == "option" and self._select is not None:
+            self._option = {"value": attrs.get("value"), "text": "", "selected": "selected" in attrs}
+            self._select["options"].append(self._option)
+        elif tag == "textarea":
+            self._textarea = {"attrs": attrs, "text": ""}
+        elif tag == "button":
+            self._button = {"attrs": attrs, "text": ""}
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+        elif tag == "fieldset" and self._fieldsets:
+            self._fieldsets.pop()
+        elif tag == "option":
+            self._option = None
+        elif tag == "select" and self._select is not None:
+            attrs, options = self._select["attrs"], self._select["options"]
+            self._select = None
+            if attrs.get("name") and not self._off(attrs) and options:
+                chosen = next((option for option in options if option["selected"]), options[0])
+                value = chosen["value"] if chosen["value"] is not None else chosen["text"]
+                self._add(self._owner(attrs), attrs["name"], value)
+        elif tag == "textarea" and self._textarea is not None:
+            attrs, text = self._textarea["attrs"], self._textarea["text"]
+            self._textarea = None
+            if attrs.get("name") and not self._off(attrs):
+                # The parser keeps the newline after <textarea>, which a browser drops.
+                self._add(self._owner(attrs), attrs["name"], text[1:] if text.startswith("\n") else text)
+        elif tag == "button" and self._button is not None:
+            attrs = self._button["attrs"]
+            self.buttons.append((self._owner(attrs), self._button["text"].strip(), attrs))
+            self._button = None
+
+    def handle_data(self, data):
+        if self._option is not None:
+            self._option["text"] += data
+        elif self._textarea is not None:
+            self._textarea["text"] += data
+        if self._button is not None:
+            self._button["text"] += data
+
+
+def form_controls(page):
+    parser = FormControls()
+    parser.feed(page)
+    parser.close()
+    return parser
+
+
+def submitted(page, form_id):
+    """{name: value} the form sends; a name sent twice is a test failure, as the server keeps only the first."""
+    pairs = form_controls(page).fields[form_id]
+    names = [name for name, _ in pairs]
+    duplicated = {name for name in names if names.count(name) > 1}
+    if duplicated:
+        raise AssertionError(f"{form_id} sends {sorted(duplicated)} more than once")
+    return dict(pairs)
+
+
+# Every field the Approve form sent before R2, without a server configured.
+APPROVE_FIELDS = {
+    "session_id", "tool", "commit", "kind", "domain", "text", "org", "team", "person", "occurred_at",
+    "remote_repo", "record", "subject", "alarm", "look_at", "supersedes", "superseded_by", "updates",
+}
+
+
+class Page(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.module = agent_memory
+        home = mock.patch.dict(os.environ, {"HOME": str(self.root / "home")})
+        home.start()
+        self.addCleanup(home.stop)
+        self.identity("org = roune\nteam = core\nperson = dev\n")
+        # A session bundle's candidates come from git; these tests give them directly, where the card looks them up.
+        self.candidates = {}
+        candidates = mock.patch.object(
+            agent_memory.inbox, "candidate_commits", lambda item: self.candidates.get(item["session_id"], [])
+        )
+        candidates.start()
+        self.addCleanup(candidates.stop)
+
+    def identity(self, text):
+        path = self.module.identity_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def git_bundle(self, **extra):
+        item = {
+            "session_id": "land-x",
+            "tool": "git",
+            "repo": str(self.root / "repo"),
+            "ended_at": "2026-11-06T10:00:00+00:00",
+            "draft": {"kind": "change", "domain": "code", "text": "why", "commit": B},
+            "land": {
+                "remote_repo": "github.com/example/proj",
+                "pull_request": 5,
+                "commits": [{"sha": A, "subject": "one"}, {"sha": B, "subject": "two"}],
+            },
+            "last_assistant_message": "",
+        }
+        item.update(extra)
+        return item
+
+    def session_bundle(self, **extra):
+        item = {
+            "session_id": "9c2e7d14-5b1a-4f0e-8d3a-1e6b2c9f4a77",
+            "tool": "claude-code",
+            "repo": str(self.root / "repo"),
+            "ended_at": "2026-11-06T09:15:02+00:00",
+            "draft": {"kind": "learning", "domain": "operations", "text": "the lock was stale"},
+            "land": {"remote_repo": "gitlab.example.com/team/api"},
+            "last_assistant_message": "I traced the failure to the migration lock.",
+        }
+        item.update(extra)
+        return item
+
+    def render(self, items, include_all=False, **kwargs):
+        return self.module.render_page(items, include_all, **kwargs)
+
+    def anchor(self, item):
+        return self.module.bundle_anchor(item)
+
+
+class ApproveFormTest(Page):
+    def test_a_git_bundle_sends_every_field_it_sent_before(self):
+        item = self.git_bundle()
+        sent = submitted(self.render([item]), f"approve-{self.anchor(item)}")
+        self.assertEqual(set(sent), APPROVE_FIELDS)
+        self.assertEqual(sent["commit"], B)
+        self.assertEqual(sent["kind"], "change")
+        self.assertEqual(sent["text"], "why")
+        self.assertEqual((sent["org"], sent["team"], sent["person"]), ("roune", "core", "dev"))
+        self.assertEqual(sent["remote_repo"], "github.com/example/proj")
+        self.assertEqual(sent["occurred_at"], "2026-11-06T10:00:00+00:00")
+
+    def test_a_session_bundle_sends_the_checked_candidate(self):
+        item = self.session_bundle(draft={"kind": "change", "domain": "code", "text": "t", "commit": B})
+        self.candidates[item["session_id"]] = [{"sha": A, "subject": "one"}, {"sha": B, "subject": "two"}]
+        page = self.render([item])
+        sent = submitted(page, f"approve-{self.anchor(item)}")
+        self.assertEqual(set(sent), APPROVE_FIELDS)
+        self.assertEqual(sent["commit"], B)
+        self.assertEqual(page.count('type="radio" name="commit"'), 2)
+
+    def test_a_session_without_commits_sends_no_commit_and_offers_no_change(self):
+        item = self.session_bundle()
+        page = self.render([item])
+        sent = submitted(page, f"approve-{self.anchor(item)}")
+        self.assertEqual(set(sent), APPROVE_FIELDS - {"commit"})
+        self.assertEqual(sent["kind"], "learning")
+        self.assertNotIn("<option>change</option>", page)
+
+    def test_approve_and_reject_are_footer_buttons_of_their_own_forms(self):
+        item = self.git_bundle()
+        anchor = self.anchor(item)
+        controls = form_controls(self.render([item]))
+        buttons = {text: form for form, text, _ in controls.buttons}
+        self.assertEqual(buttons, {"Approve": f"approve-{anchor}", "Reject": f"reject-{anchor}"})
+        # A Reject never sends what the Approve form holds.
+        self.assertEqual(submitted(self.render([item]), f"reject-{anchor}"), {"session_id": "land-x", "tool": "git"})
+
+    def test_two_bundles_have_their_own_forms(self):
+        first, second = self.git_bundle(), self.session_bundle()
+        page = self.render([first, second])
+        self.assertEqual(submitted(page, f"approve-{self.anchor(first)}")["session_id"], "land-x")
+        self.assertEqual(submitted(page, f"approve-{self.anchor(second)}")["session_id"], second["session_id"])
+        self.assertEqual(len({self.anchor(first), self.anchor(second)}), 2)
+
+
+class BundleSheetTest(Page):
+    def test_the_header_names_owner_and_repo_the_source_and_the_time(self):
+        item = self.git_bundle()
+        page = self.render([item])
+        self.assertIn(f'<h2 id="{self.anchor(item)}-h">example/proj</h2>', page)
+        self.assertIn('<time datetime="2026-11-06T10:00:00+00:00"', page)
+        self.assertRegex(page, r'<span class="badge"><svg[^>]*><use href="#i-commit"/></svg>git</span>')
+
+    def test_the_pr_badge_links_only_for_a_github_remote(self):
+        page = self.render([self.git_bundle()])
+        self.assertIn('href="https://github.com/example/proj/pull/5"', page)
+        item = self.git_bundle()
+        item["land"]["remote_repo"] = "gitlab.example.com/team/proj"
+        page = self.render([item])
+        self.assertNotIn("/pull/5", page)
+        self.assertRegex(page, r'<span class="badge"><svg[^>]*><use href="#i-pr"/></svg>#5</span>')
+
+    def test_a_session_id_shows_short_and_whole_in_its_tooltip(self):
+        item = self.session_bundle()
+        page = self.render([item])
+        self.assertIn(f'data-tooltip="claude-code {item["session_id"]}" data-placement="bottom">9c2e7d14</span>', page)
+        note = self.session_bundle(session_id="release-checklist", tool="note")
+        self.assertIn(">release-checklist</span>", self.render([note]))
+        self.assertIn('<use href="#i-note"/></svg>Note</span>', self.render([note]))
+
+    def test_the_note_label_follows_kind_and_files_as_names_the_id(self):
+        item = self.session_bundle()
+        page = self.render([item])
+        self.assertIn(f'<label for="{self.anchor(item)}-text" data-note-label>What was learned</label>', page)
+        self.assertIn(f"<code data-files-as>dev-learning-{item['session_id']}</code>", page)
+        page = self.render([self.git_bundle()])
+        self.assertIn("data-note-label>What this change was for</label>", page)
+
+    def test_the_last_agent_message_is_a_quote(self):
+        page = self.render([self.session_bundle()])
+        self.assertIn('<span class="label">Last agent message</span><blockquote class="said">I traced', page)
+
+    def test_filed_under_stays_closed_when_nothing_needs_a_look(self):
+        page = self.render([self.git_bundle()])
+        self.assertIn('<details class="filed">', page)
+        self.assertIn("<span>Org</span><span>roune</span>", page)
+        self.assertIn("<span>Repo</span><span>github.com/example/proj</span>", page)
+
+    def test_filed_under_opens_for_a_blank_identity_value(self):
+        self.identity("org = roune\nteam = \nperson = dev\n")
+        page = self.render([self.git_bundle()])
+        self.assertIn('<details class="filed" open>', page)
+        self.assertIn('<span>Team</span><span><span class="missing">Not set</span></span>', page)
+
+    def test_filed_under_opens_for_a_blank_remote_repo_id(self):
+        item = self.session_bundle(land={})
+        page = self.render([item])
+        self.assertIn('<details class="filed" open>', page)
+        self.assertIn('name="remote_repo" type="text" value=""', page)
+
+    def test_linked_record_starts_closed(self):
+        # No draft carries its fields, so it never has a value to show.
+        page = self.render([self.git_bundle()])
+        self.assertIn('<details class="linked">', page)
+        self.assertNotIn('<details class="linked" open>', page)
+
+
+class BarTest(Page):
+    def test_the_tabs_link_queue_and_all_inbox_and_mark_the_current_one(self):
+        page = self.render([self.git_bundle()], counts={"queue": 1, "all": 3})
+        self.assertRegex(page, r'<a href="/" aria-current="page" title="[^"]+">Queue <span class="n">1</span></a>')
+        self.assertRegex(page, r'<a href="/\?all=1" title="[^"]+">All inbox <span class="n">3</span></a>')
+        page = self.render([self.git_bundle()], include_all=True, counts={"queue": 1, "all": 3})
+        self.assertRegex(page, r'<a href="/" title="[^"]+">Queue')
+        self.assertRegex(page, r'<a href="/\?all=1" aria-current="page" title="[^"]+">All inbox')
+        self.assertNotIn("Show the hidden sessions", page)
+
+    def test_the_done_message_is_a_status_line_in_the_bar(self):
+        page = self.render([], done="sent")
+        bar = page.split('<header class="bar">', 1)[1].split("</header>", 1)[0]
+        self.assertIn('<p class="done ok" role="status">', bar)
+        self.assertIn("Approved and sent to the server.", bar)
+        self.assertNotIn('role="status"', self.render([], done="bogus"))
+
+    def test_a_hidden_bundle_on_all_inbox_says_why_and_how_to_pin_it(self):
+        item = self.session_bundle(
+            hidden={"label": "Not on main yet", "why": "Nothing on main since…", "keep_hint": "The queue hides it. To pin it there:", "keep": "agent-memory keep s1 --tool claude-code"}
+        )
+        page = self.render([item], include_all=True)
+        self.assertIn('<span class="badge warn" data-tooltip="Nothing on main since…" data-placement="bottom">Not on main yet</span>', page)
+        self.assertIn("<code>agent-memory keep s1 --tool claude-code</code>", page)
+        self.assertNotIn("Not on main yet", self.render([self.session_bundle()], include_all=True))
+
+    def test_a_placeholder_in_a_draft_or_the_done_line_stays_text(self):
+        # One pass over the template: ?to=__ITEMS__ once printed the queue twice.
+        item = self.git_bundle(draft={"kind": "change", "domain": "code", "text": "__ITEMS__ __BAR__", "commit": B})
+        page = self.render([item], done="sent", sent_to="__ITEMS__")
+        self.assertEqual(page.count('<article class="bundle"'), 1)
+        self.assertEqual(page.count('<header class="bar">'), 1)
+
+
+class ReadableTimeTest(Page):
+    def test_today_yesterday_this_year_and_older(self):
+        # Local noon, so an hour earlier is still today in any time zone.
+        now = datetime(2026, 12, 4, 12, 0).astimezone()
+        def shown(delta):
+            return self.module.readable_time((now - delta).isoformat(), now=now)
+        # Each expected time in this machine's zone on its own date: 40 and 400 days back can cross DST.
+        def local(delta):
+            return (now - delta).astimezone()
+        self.assertEqual(shown(timedelta(hours=1)), f"Today, {local(timedelta(hours=1)):%H:%M}")
+        self.assertTrue(shown(timedelta(days=1)).startswith("Yesterday, "))
+        earlier = local(timedelta(days=40))
+        self.assertEqual(shown(timedelta(days=40)), f"{earlier.day} {earlier:%b}, {earlier:%H:%M}")
+        older = local(timedelta(days=400))
+        self.assertEqual(shown(timedelta(days=400)), f"{older.day} {older:%b %Y}, {older:%H:%M}")
+
+    def test_a_value_that_isnt_a_time_is_shown_as_it_is(self):
+        self.assertEqual(self.module.readable_time("whenever"), "whenever")
+        self.assertEqual(self.module.readable_time(""), "")
+        # A time at the edge of the calendar can't move to this zone: the page still opens.
+        self.assertEqual(self.module.readable_time("0001-01-01T00:00:00+05:00"), "0001-01-01T00:00:00+05:00")
+
+
+if __name__ == "__main__":
+    unittest.main()

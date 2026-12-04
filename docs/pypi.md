@@ -28,4 +28,4 @@ agent-memory runs on macOS, Linux and WSL 2.
 - [Editor hooks](https://github.com/roune/agent-memory/blob/main/docs/harnesses.md): Cursor, Claude Code, Codex and Pi.
 - [Issues](https://github.com/roune/agent-memory/issues)
 
-Noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](https://github.com/roune/agent-memory/blob/main/LICENSE).
+Noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](https://github.com/roune/agent-memory/blob/main/LICENSE). The review page's stylesheet, Pico CSS 2.1.1, ships unedited under the MIT License.

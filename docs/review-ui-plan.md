@@ -22,7 +22,7 @@ Seen by rendering `render_page` with two sample bundles (a land bundle with a PR
 - **Text that doesn't apply.** "A change stores the context of its commits" shows on every bundle, learnings included.
 - **No dark mode, no focus styles, narrow inputs, and the assistant's last message is set in monospace.**
 
-All of it lived in one 22-line `<style>` of 20 rules inside the `PAGE` string (`scripts/agent_memory/review_ui/render.py:16`), and markup built with f-strings in `render_page` (`render.py:300`).
+All of it lived in one 21-line `<style>` of 19 rules inside the `PAGE` string (`scripts/agent_memory/review_ui/render.py:16`), and markup built with f-strings in `render_page` (`render.py:300`).
 
 ## What stays locked
 
@@ -64,7 +64,7 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico rule | What it broke | What `review.css` does |
   |---|---|---|
   | `[data-tooltip]::before` and `::after` draw the tooltip | A status dot drawn with `.chip::before` sat at opacity 0, and its hover drew a green blob | Dots are child `<span>`s. Nothing with `data-tooltip` uses its own `::before` or `::after` |
-  | `[data-tooltip]` gets a dotted underline | Chips, times and ids looked like links | `.bar .chip[data-tooltip]`, at (0,3,0), drops it on chips, and `.bundle > header [data-tooltip]` on times and ids |
+  | `[data-tooltip]:not(a,button,input,[role=button])`, at (0,2,0), gets a dotted underline | Chips, times and ids looked like links | `.status .chip`, at (0,2,0), ties it and comes later, on chips, and `.bundle > header [data-tooltip]` on times and ids |
   | `[type=radio]~label:not(:last-of-type)` adds `margin-inline-end: 1em` | Segmented options were off-centre: 74px wide in an 89px cell | `.seg [type=radio] ~ label:not(:last-of-type) { margin: 0 }` |
   | `input:not([type=submit],[type=button],[type=reset])[disabled]`, at (0,2,1), sets opacity through `--pico-form-element-disabled-opacity` | The hidden radio of a disabled option showed through | The rule that hides the radios names `:disabled` too |
   | `.outline` on `:hover`, `:active`, `:focus` and `[aria-current]`, at (0,4,0) | A red Reject turned green on hover, and a fix for `:hover` and `:focus-visible` alone still flashed jade when pressed | `:is(button, [type=submit]).outline.reject` sets the neutral look at (0,3,0). A second rule adds `:is([aria-current], :hover, :active, :focus)`, ties Pico at (0,4,0), and wins by coming later |
@@ -73,6 +73,12 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico's root font size grows to 131.25% on wide screens | The page grew on a big monitor | `--pico-font-size: 87.5%`, later in the cascade, holds 14px at every width |
   | `.container` has no side padding from 576px, relying on its own narrower widths | With our wider max-width, cards touched the window's edges between 576 and about 1155px | `main.container` sets `padding-inline: 1.25rem` |
   | Pico sets no textarea height | The note shrank to two lines | `textarea { min-height: 7rem }`, as the old page had |
+  | A tooltip is one centred line, at (0,2,1), and (0,3,1) on hover | A chip's long detail ran off the window's right edge, and below 700px, where the chips move left, off its left edge | `.status .chip[data-tooltip]::before` wraps it and hangs it from the chip's right edge, and repeats Pico's hover transform at (0,4,1). Below 700px it hangs from the left edge of the row of chips, and the caret goes |
+  | `details summary::after` floats the chevron right, after the summary's content | Filed under's chevron sat under its list | `.side details summary::after` is absolute, top right |
+  | `article > header` and `article > footer` bleed with negative margins and a tinted background | The bundle's header and footer stuck out of the card | `.bundle > header` and `.bundle > footer`, at (0,1,1), set margin 0 and their own background |
+  | `button[type=submit]` is full width, at (0,1,1) | Approve and Reject filled the footer | `.bundle > footer button` sets `width: auto` |
+  | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar with its done line |
+  | `code` is `inline-block`, at (0,0,1) | A long "Files as" id vanished whole behind an ellipsis | `.note .files code { display: inline }` |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 
@@ -121,12 +127,12 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   | faint | `#9aa1ad` | `#5d6574` | Disabled options only |
   | change, learning, decision | `#3b5bdb`, `#0f766e`, `#7c3aed` | `#8ea6ff`, `#2db3a6`, `#c4a1ff` | Kind dots |
   | drop | `#b42318` | `#f0786c` | Reject on hover, errors |
-  | warn | `#b25e00` | `#f2c46b` | Queued, offline, long note |
+  | warn | `#a35600` | `#f2c46b` | Queued, offline, long note, a value not set |
   | ok | `#12915f` | `#2fcf8f` | Connected dot, done icon |
 
-  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1 and light warn 4.67:1. Drop is at least 5.92:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
+  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1 on our surfaces and 5.28:1 on Pico's dark input background, where Pico uses it for placeholders. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1. Light warn is at least 4.73:1, the track included; the concepts' `#b25e00` was 4.44:1 on the sunken column, where "Not set" shows. Drop is at least 5.76:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas, 5.76:1 on the light track. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
 - **Surfaces.** Cards have a 1px border, a 10px radius and no shadow. Controls have a 6px radius.
-- **Icons.** Four inline SVG symbols in the page, for a commit, a pull request, an agent session and a check. No icon font.
+- **Icons.** Five inline SVG symbols in the page, for a commit, a pull request, an agent session, a note and a check. No icon font.
 - **Layout.**
 
   ```
@@ -185,7 +191,8 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - The product name.
   - **Queue (n)** and **All inbox (n)** as tabs: links to `/` and `/?all=1`, the current one marked with `aria-current`. They replace the lead sentence and the "Show the hidden sessions" link at the bottom (`render.py:421`). Each tab's `title` says what it holds.
   - **All inbox says why a bundle is hidden.** A bundle the queue hides (not pinned, and nothing on its default branch since the session started touches its files) gets a "Not on main yet" badge, named after its default branch. Its source shows `agent-memory keep <id>`, which pins it into the queue. Marking them takes the same `landed` check the queue already runs, once per unpinned bundle; pinned bundles still cost no git.
-  - A chip for the home server, one for each other server, and one for the outbox. Each has a dot `<span>`, its detail in `data-tooltip`, and `tabindex="0"` so the tooltip reaches the keyboard. The detail is also the chip's `aria-label`, because a tooltip isn't announced.
+  - A chip for the home server, one for each other server, and one for the outbox. Each has a dot `<span>`, its detail in `data-tooltip`, and `tabindex="0"` so the tooltip reaches the keyboard. Not an `aria-label`: ARIA doesn't allow one on a plain `<span>`. Chrome reads a tooltip's text, which Pico draws with `content: attr(data-tooltip)`, as part of the chip; R3's review checks what a screen reader says.
+  - **A problem is a line too.** No server, or a server that didn't answer, also gets a line above the bundles with the full message and its commands, as the banner gave it. A tooltip is cut off at the window's edge and needs a hover, and these need a person.
 - **The done message** is one line in the bar, with a check icon and `role="status"`, so it stays in view when the page opens at the next bundle. Failed items stay a bordered panel, because they carry commands to run.
 - **The bundle header:**
   - The remote id's `owner/name`, with the local path beside it in muted mono.
@@ -210,7 +217,7 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - **It opens by itself** when a value needs attention: a blank organization, team or person when auth is off, or a blank remote repo id.
   - **With Send to,** each server has its own identity fieldset, as `send_to_fields` renders them today. Filed under holds all of them, the summary shows the chosen server's, and "opens by itself" judges home's, the one sent without JS. When the select changes, the page script switches the summary and opens Filed under if the chosen server's values need attention.
   - The page script refreshes the summary when an input changes. Without JS the summary shows the values the page loaded with, as the long-text note does today.
-- **Linked record** is a second `<details>`, open when any of its fields has a value. Its fields sit in a `div` so they pair up.
+- **Linked record** is a second `<details>`, closed: no draft fills its fields, so it never has a value to show. Its fields sit in a `div` so they pair up.
 - **The footer** sticks to the bottom of the window while its bundle is in view, so Approve stays in reach on a long card or a phone:
   - It says where the note goes: "Sends to home 127.0.0.1:8765".
   - Where there is a choice, it shows the Send to select instead, joined to the Approve form with `form="approve-…"`. That works without JS.
@@ -272,7 +279,7 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
   - The Approve form, with the footer's Send to, still posts every field it posts today. A small `html.parser` helper in the tests collects the controls a form submits: its own, plus those joined to it with `form=`, skipping disabled controls and those in a disabled fieldset.
   - The exact-markup asserts in `test_cutover.py` move with the markup; what they check stays.
   - The Reject button belongs to the Reject form, and that form holds only `session_id` and `tool`.
-  - Filed under opens when a value needs attention, and Linked record when a field has a value.
+  - Filed under opens when a value needs attention, and Linked record starts closed.
   - A time renders with its ISO value in `datetime`.
   - The tabs link `/` and `/?all=1`, and the current one has `aria-current`.
   - On All inbox, a bundle the queue hides has the "Not on main yet" badge and its `keep` command, and a pinned or landed one has neither.
@@ -312,7 +319,7 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 ## Risks to watch
 
 - **Fighting Pico.** The critique's revision needed 95 rules, about a quarter of Pico's. If `review.css` reaches about half, plain CSS was the better choice, and that PR's review should say so. A rule that needs a long selector to beat Pico is the early sign. A new collision goes in the table in [How Pico is used](#how-pico-is-used).
-- **`light-dark()` needs a 2024 browser:** Chrome 123, Safari 17.5 or Firefox 120. In an older one every token is invalid and the page falls back to Pico's own colours: plainer, still usable.
+- **`light-dark()` needs a 2024 browser:** Chrome 123, Safari 17.5 or Firefox 120. In an older one every declaration that uses a token is dropped: cards and banners lose their borders and backgrounds, and muted text takes the body colour, because the `:root:root` override still replaces Pico's. Plainer, still usable.
 - **Pico's element selectors.** Pico styles bare elements, so the `pre` blocks in the Failed panel and the `code` in commands may change. The R1 and R4 screenshots cover the Failed panel.
 - **A stale summary.** Without JS, Filed under's summary keeps its load-time values after an edit. The inputs are what posts, and they are right.
 - **The vendored file in reviews.** 83 KB of minified CSS in a diff hides nothing a reviewer can read. The hash test and the two-source check are what review it.

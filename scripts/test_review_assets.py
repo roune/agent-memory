@@ -10,6 +10,7 @@ import html
 import importlib
 import re
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -72,18 +73,51 @@ class ReviewCssTest(unittest.TestCase):
     def test_it_beats_pico_by_scope_never_by_important(self):
         self.assertNotIn("!important", self.css)
 
-    def test_it_loads_nothing_from_the_network(self):
-        # The page opens offline: no web font, no CDN, no @import.
-        self.assertNotIn("@import", self.css)
-        self.assertNotRegex(self.css, r"url\(\s*['\"]?(https?:)?//")
-        self.assertNotIn("@font-face", self.css)
+    def test_no_served_css_loads_anything_from_the_network(self):
+        # The page opens offline: no web font, no CDN, no @import. Pico's only url()s are data: icons.
+        pico = (ASSETS / agent_memory_assets.PICO).read_text(encoding="utf-8")
+        for name, css in (("review.css", self.css), ("pico", pico)):
+            with self.subTest(name):
+                self.assertNotIn("@import", css)
+                self.assertNotIn("@font-face", css)
+                self.assertEqual(re.findall(r"url\(\s*(?!['\"]?data:)[^)]*\)", css), [])
 
-    def test_pico_colours_are_overridden_at_its_own_specificity(self):
-        # Pico sets --pico-* colours at (0,2,0) inside its theme blocks; a :root override loses.
-        root_only = self.css.split(":root:root", 1)[0]
-        self.assertNotRegex(root_only, r"--pico-[a-z-]*(color|background|border)\s*:")
+    def test_a_plain_root_rule_sets_only_picos_sizes(self):
+        # Pico sets every --pico-* colour at (0,2,0) inside its theme blocks, so a :root override of one loses.
+        # Colours go in :root:root; a plain :root may set only these.
+        sizes = {
+            "--pico-font-size", "--pico-line-height", "--pico-border-radius", "--pico-spacing",
+            "--pico-form-element-spacing-vertical", "--pico-form-element-spacing-horizontal",
+        }
+        blocks = re.findall(r"(?:^|\})\s*:root\s*\{([^}]*)\}", self.css)
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertLessEqual(set(re.findall(r"(--pico-[a-z-]+)\s*:", block)), sizes)
         self.assertIn("--pico-muted-color: light-dark(#646b79, #8b94a5)", self.css)
         self.assertIn("--pico-primary-hover-background: #006d46", self.css)
+
+
+def contrast(one, two):
+    """WCAG contrast ratio of two #rrggbb colours."""
+    def luminance(colour):
+        channels = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    high, low = sorted((luminance(one), luminance(two)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+class ContrastTest(unittest.TestCase):
+    def test_text_tokens_pass_aa_on_every_surface_in_both_themes(self):
+        # Warn, drop and muted are text: "Not set", the long-note line, badges, Reject. Faint is for disabled options only.
+        css = (ASSETS / "review.css").read_text(encoding="utf-8")
+        tokens = dict(re.findall(r"(--[a-z-]+):\s*light-dark\((#[0-9a-f]{6}),\s*#[0-9a-f]{6}\)", css))
+        dark = dict(re.findall(r"(--[a-z-]+):\s*light-dark\(#[0-9a-f]{6},\s*(#[0-9a-f]{6})\)", css))
+        for theme, colours in (("light", tokens), ("dark", dark)):
+            for text in ("--warn", "--drop", "--pico-muted-color"):
+                for surface in ("--surface", "--sunken", "--canvas", "--track"):
+                    with self.subTest(theme=theme, text=text, surface=surface):
+                        self.assertGreaterEqual(round(contrast(colours[text], colours[surface]), 2), 4.5)
 
 
 class ReviewScriptTest(unittest.TestCase):
@@ -98,6 +132,10 @@ class ReviewScriptTest(unittest.TestCase):
 class PageLinksTest(unittest.TestCase):
     def setUp(self):
         self.cli = load_cli()
+        # No identity file: the page never reads the real ~/.config.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.cli.HOME = Path(home.name)
         self.page = self.cli.render_page([], False)
 
     def test_the_page_links_the_files_and_inlines_neither(self):

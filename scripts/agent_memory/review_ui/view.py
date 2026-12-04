@@ -3,6 +3,8 @@
 Layer 4 of the agent_memory package: pure data/status queries, zero HTML or HTTP server code.
 """
 
+from urllib.parse import urlparse
+
 import outbox
 import server_client
 
@@ -57,6 +59,31 @@ def server_who(status, url, token):
     return bool(token) and (who is None or who.get("auth") == "on"), who
 
 
+def server_names(status):
+    """url -> server name, as servers.toml (or the old files, converted) names them. {} without a server."""
+    try:
+        routing = server_client.read_routing() if (status or {}).get("config") else None
+    except server_client.ConfigError:
+        return {}
+    return {url: name for name, url in routing.servers.items()} if routing else {}
+
+
+def bundle_home(status, remote):
+    """(name, url) of the server a bundle of remote goes to by default, its route's home. None when there is none."""
+    try:
+        routing = server_client.read_routing() if (status or {}).get("config") else None
+        route = server_client.route_for(remote, routing) if routing else None
+    except server_client.ConfigError:
+        return None
+    return (route.home, routing.servers[route.home]) if route else None
+
+
+def host_of(url):
+    """127.0.0.1:8765 for http://127.0.0.1:8765: the part of a server's URL a person tells servers apart by."""
+    parsed = urlparse(url or "")
+    return (parsed.netloc + parsed.path.rstrip("/")) or (url or "")
+
+
 def server_view(status, remote):
     """(pinned, whoami) for the server that keeps remote's memories, as the page shows it.
 
@@ -101,3 +128,23 @@ def send_to_choices(status, remote):
         if name == route.home or can_write:
             choices.append((name, url, token))
     return choices if len(choices) > 1 else []
+
+
+def identity_summary(status, iden, remote, choices):
+    """{org, team, person} as the home server will file the note, and whether a person must look.
+
+    With Send to it is home's: the block sent without JS. A blank value needs a look only when the
+    page fills it from the identity file, because a token fills its own.
+    """
+    if choices:
+        _name, url, token = choices[0]
+        pinned, who = server_who(status, url, token)
+    else:
+        pinned, who = server_view(status, remote)
+    if pinned:
+        who = who or {}
+        if who.get("auth") == "on":
+            return {"org": who.get("org") or "", "team": who.get("team") or "", "person": who.get("person") or ""}, False
+        return {"org": "your token's", "team": "your token's", "person": "set by your token", "token": True}, False
+    values = {key: iden.get(key) or "" for key in ("org", "team", "person")}
+    return values, not all(values.values())

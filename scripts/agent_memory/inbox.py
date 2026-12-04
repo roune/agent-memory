@@ -5,6 +5,7 @@ Layer 2 of the agent_memory package: depends only on stdlib and Layer 1
 """
 
 import json
+import shlex
 import shutil
 from pathlib import Path
 
@@ -131,16 +132,51 @@ def landed(bundle, branches=None):
     return commits
 
 
-def offered(include_all):
+def offered(include_all, counts=None):
     """The bundles the review page shows. git runs only for a bundle the default queue may hide:
-    one that isn't pinned (land, the git hooks, note and keep pin theirs) shows when it has landed."""
+    one that isn't pinned (land, the git hooks, note and keep pin theirs) shows when it has landed.
+
+    All inbox runs the same check, to say why the queue hides a bundle. counts, when given, gets
+    how many bundles each tab holds: {"queue": n, "all": n}.
+    """
     items = []
     branches = {}
+    total = in_queue = 0
     for bundle in bundles():
-        if include_all or bundle.get("pinned") or landed(bundle, branches):
+        total += 1
+        queued = bool(bundle.get("pinned")) or bool(landed(bundle, branches))
+        in_queue += queued
+        if queued:
             items.append(dict(bundle))
+        elif include_all:
+            items.append(dict(bundle, hidden=hidden_reason(bundle, branches)))
     items.sort(key=lambda item: item.get("ended_at") or "", reverse=True)
+    if counts is not None:
+        counts.update(queue=in_queue, all=total)
     return items
+
+
+def hidden_reason(bundle, branches):
+    """Why the default queue hides a bundle, for its badge on All inbox, and the command that pins it there."""
+    repo = bundle.get("repo") or ""
+    tool = bundle.get("tool") or ""
+    keep_command = f"agent-memory keep {shlex.quote(bundle.get('session_id') or '')}" + (f" --tool {tool}" if tool else "")
+    keep = {"keep_hint": "The queue hides it. To pin it there:", "keep": keep_command}
+    if not repo or not Path(repo).is_dir():
+        return dict(
+            keep,
+            label="Repo folder missing",
+            why=f"{repo or 'Its repo'} isn't on this machine, so the queue can't see whether its work landed.",
+        )
+    # default_branch names the remote-tracking ref, origin/main: the badge says main.
+    branch = branches.get(repo) or default_branch(repo)
+    if branch.startswith("origin/"):
+        branch = branch[len("origin/") :]
+    return dict(
+        keep,
+        label=f"Not on {branch} yet",
+        why=f"Nothing on {branch} since this session started touches its files, so the queue hides it.",
+    )
 
 
 def keep(args):

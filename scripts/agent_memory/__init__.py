@@ -229,23 +229,26 @@ from agent_memory.repo import (  # noqa: E402
     write_repo_config,
 )
 from agent_memory.review_ui import (  # noqa: E402
+    bundle as review_bundle,
     render as review_render,
     server as review_server,
     view as review_view,
 )
-from agent_memory.review_ui.render import (  # noqa: E402
-    DONE,
+from agent_memory.review_ui.bundle import (  # noqa: E402
     LONG_TEXT_CHARS,
-    PAGE,
-    _banner,
+    bundle_anchor,
     home_field,
     identity_fields,
     pointer_block,
-    render_banner,
+    readable_time,
+    render_bundle,
+    select_options,
+)
+from agent_memory.review_ui.render import (  # noqa: E402
+    DONE,
+    PAGE,
     render_failed,
     render_page,
-    select_options,
-    send_to_fields,
 )
 from agent_memory.review_ui.server import (  # noqa: E402
     ReviewHandler,
