@@ -71,6 +71,8 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico's theme block sets `--pico-card-box-shadow` | Setting it on `:root` didn't remove the seven-layer shadow | `article.bundle { box-shadow: none }` |
   | Pico's theme blocks set every `--pico-*` colour, such as `--pico-muted-color`, at (0,2,0) (`:root:not([data-theme])`) | A `:root` override of the dark muted grey lost, and the side column stayed at 4.34:1 | `:root:root`, after Pico, at (0,2,0), for any `--pico-*` colour we change |
   | Pico's root font size grows to 131.25% on wide screens | The page grew on a big monitor | `--pico-font-size: 87.5%`, later in the cascade, holds 14px at every width |
+  | `.container` has no side padding from 576px, relying on its own narrower widths | With our wider max-width, cards touched the window's edges between 576 and about 1155px | `main.container` sets `padding-inline: 1.25rem` |
+  | Pico sets no textarea height | The note shrank to two lines | `textarea { min-height: 7rem }`, as the old page had |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 

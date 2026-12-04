@@ -54,9 +54,16 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Pico's .container steps through fixed widths, with no side padding from 576px: one width, padded at every size. */
 main.container {
   max-width: calc(1120px + 2.5rem);
   padding-block: 1rem 4rem;
+  padding-inline: 1.25rem;
+}
+
+/* Pico gives a textarea no height, so the note showed two lines. */
+textarea {
+  min-height: 7rem;
 }
 
 h1 {
