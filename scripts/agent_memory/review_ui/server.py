@@ -5,6 +5,7 @@ Layer 4 of the agent_memory package: depends on Layers 0-3 and review_ui.view / 
 
 import html
 import os
+import re
 import signal
 import sys
 import webbrowser
@@ -95,9 +96,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         form = self._form()
         session_id = form.get("session_id", "")
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        # The tab the form came from, kept through the redirect and every Back link.
+        include_all = query.get("all", [""])[0] == "1"
+        back = f"<p><a href='{'/?all=1' if include_all else '/'}'>Back</a></p>"
+        # The bundle to open at afterwards. http.server doesn't check header values, so only an id goes in Location.
+        next_anchor = query.get("next", [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", next_anchor):
+            next_anchor = ""
         try:
             bundle = inbox.find_bundle(session_id, form.get("tool") or None)
-            path = urlparse(self.path).path
+            path = url.path
             if path == "/approve":
                 result = approval.approve(
                     bundle,
@@ -128,7 +138,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send(404, "not found")
                 return
         except approval.AlreadySettled as error:
-            self._send(409, f"<p>{html.escape(str(error))}</p><p><a href='/'>Back</a></p>")
+            self._send(409, f"<p>{html.escape(str(error))}</p>{back}")
             return
         except delivery.Refused as error:
             stored = ""
@@ -140,14 +150,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 )
             self._send(
                 error.error.status if 400 <= error.error.status < 500 else 400,
-                f"<p>{html.escape(str(error))}</p>{stored}<p>The bundle is kept.</p><p><a href='/'>Back</a></p>",
+                f"<p>{html.escape(str(error))}</p>{stored}<p>The bundle is kept.</p>{back}",
             )
             return
         except (SystemExit, ValueError, OSError, server_client.ConfigError) as error:
-            self._send(400, f"<p>{html.escape(str(error))}</p><p><a href='/'>Back</a></p>")
+            self._send(400, f"<p>{html.escape(str(error))}</p>{back}")
             return
         self.send_response(303)
-        self.send_header("Location", f"/?done={done}")
+        location = f"/?all=1&done={done}" if include_all else f"/?done={done}"
+        self.send_header("Location", location + (f"#{next_anchor}" if next_anchor else ""))
         self.end_headers()
 
 

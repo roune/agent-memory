@@ -681,7 +681,8 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertIn("gh pr view 5 -R github.com/example/proj", approve)
         self.assertIn(f"git show --stat {first[:12]} {second[:12]}", approve)
         self.assertNotIn("Unusual", approve)
-        self.assertNotIn('type="radio"', approve)
+        # No commit to pick: Kind and Domain are radios, the commit is not.
+        self.assertNotIn('type="radio" name="commit"', approve)
         self.assertEqual(approve.count('name="commit"'), 1)
         self.assertIn(f'<input type="hidden" name="commit" value="{second}">', approve)
         # The note is on every form, hidden while the text is short; the page script follows the textarea.

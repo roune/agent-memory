@@ -8,7 +8,92 @@ document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
   var limit = parseInt(area.getAttribute("data-long-chars"), 10);
   var update = function () { note.hidden = Array.from(area.value).length <= limit; };
   area.addEventListener("input", update);
+  area.reviewLong = update;
   update();
+});
+
+// The control of that name the form will send: with Send to, the identity
+// block of a server not chosen is disabled.
+function sent(form, name) {
+  return Array.from(form.elements).filter(function (field) {
+    return field.name === name && !field.matches(":disabled");
+  })[0] || null;
+}
+
+// "Today, 09:15", "Yesterday, 17:42", "3 Dec, 17:42" or "3 Dec 2025, 17:42", as
+// readable_time writes it. The value as it is when it isn't an ISO 8601 time: Date reads
+// "1" or "Dec 3 2026" too, and Python doesn't.
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var ISO = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+function midnight(date) {
+  // setHours, not new Date(y, m, d): that one reads a year below 100 as 19xx.
+  var day = new Date(date.getTime());
+  day.setHours(0, 0, 0, 0);
+  return day;
+}
+function readable(value) {
+  if (!ISO.test(value)) return value;
+  // Date reads only the extended form: a T, and an offset with its colon.
+  var when = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? value + "T00:00" : value.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  if (isNaN(when.getTime())) return value;
+  var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+  var day = midnight(when);
+  var today = midnight(new Date());
+  var days = Math.round((today - day) / 86400000);
+  var prefix;
+  if (days === 0) prefix = "Today";
+  else if (days === 1) prefix = "Yesterday";
+  else if (day.getFullYear() === today.getFullYear()) prefix = day.getDate() + " " + MONTHS[day.getMonth()];
+  else prefix = day.getDate() + " " + MONTHS[day.getMonth()] + " " + day.getFullYear();
+  return prefix + ", " + pad(when.getHours()) + ":" + pad(when.getMinutes());
+}
+
+// Filed under: a value as its summary shows it. With auth off a blank org, team or person
+// is filled from the identity file, as Approve does; a token's reads as its placeholder
+// ("your token's"); any other blank is not set.
+function shown(field, name) {
+  if (!field) return "";
+  var value = field.value.trim();
+  if (name === "occurred_at") return readable(value);
+  if (!value && field.getAttribute("data-fallback")) return field.getAttribute("data-fallback");
+  if (!value && name !== "remote_repo" && field.placeholder) return field.placeholder;
+  return value;
+}
+
+function needsLook(form) {
+  return ["org", "team", "person", "remote_repo"].some(function (name) {
+    return !shown(sent(form, name), name);
+  });
+}
+
+// Each Approve form: the note's label and "Files as" follow Kind, and Filed
+// under's summary follows its inputs and the Send to choice.
+document.querySelectorAll("form[id^='approve-']").forEach(function (form) {
+  var label = form.querySelector("label[data-note-label]");
+  var filesAs = form.querySelector("[data-files-as]");
+  var sessionId = form.elements.namedItem("session_id");
+  var refresh = function () {
+    var kind = form.querySelector("input[name=kind]:checked");
+    if (label && kind) label.textContent = kind.getAttribute("data-note");
+    if (filesAs && kind && sessionId) {
+      var person = sent(form, "person");
+      var who = (person && (person.value.trim() || person.getAttribute("data-fallback"))) || "‹person›";
+      filesAs.textContent = who + "-" + kind.value + "-" + sessionId.value;
+    }
+    form.querySelectorAll("[data-kv]").forEach(function (cell) {
+      var text = shown(sent(form, cell.getAttribute("data-kv")), cell.getAttribute("data-kv"));
+      cell.textContent = text;
+      if (!text) {
+        var missing = document.createElement("span");
+        missing.className = "missing";
+        missing.textContent = "Not set";
+        cell.appendChild(missing);
+      }
+    });
+  };
+  form.addEventListener("input", refresh);
+  form.addEventListener("change", refresh);
+  form.reviewRefresh = refresh;
 });
 
 // Send to: the identity block of the chosen server is the one sent. Without JS
@@ -18,8 +103,9 @@ document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
   var form = choice.form;
   var blocks = form.querySelectorAll("fieldset[data-identity]");
   var home = form.querySelector("input[data-home]");
-  var kind = form.querySelector("select[name=kind]");
+  var filed = form.querySelector("details.filed");
   var show = function () {
+    var kind = form.querySelector("input[name=kind]:checked");
     var change = kind && kind.value === "change";
     Array.from(choice.options).forEach(function (option, index) {
       option.disabled = change && index > 0;
@@ -30,10 +116,66 @@ document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
       block.disabled = !on;
       block.hidden = !on;
     });
+    if (form.reviewRefresh) form.reviewRefresh();
   };
   if (home) home.disabled = true;
   choice.disabled = false;
-  choice.addEventListener("change", show);
-  if (kind) kind.addEventListener("change", show);
+  choice.addEventListener("change", function () {
+    show();
+    // The chosen server's values need a look: open Filed under on them.
+    if (filed && needsLook(form)) filed.open = true;
+  });
+  form.addEventListener("change", function (event) {
+    if (event.target.name === "kind") show();
+  });
+  form.reviewShow = show;
   show();
+});
+
+// Enter on a Kind or Domain segment never approves. In a text field Enter clicks the form's
+// first submit button, the disabled one, so nothing happens. A radio isn't a text field,
+// and for one Chrome passes over a disabled button to Approve in the footer.
+document.addEventListener("keydown", function (event) {
+  var target = event.target;
+  if (event.key === "Enter" && (target.type === "radio" || target.type === "checkbox") && target.form && target.form.id.indexOf("approve-") === 0) {
+    event.preventDefault();
+  }
+});
+
+// Submitting shows it: a spinner on the button pressed, and both buttons off,
+// so a double click can't approve twice.
+document.querySelectorAll("article.bundle").forEach(function (bundle) {
+  var buttons = bundle.querySelectorAll("footer button[form]");
+  bundle.querySelectorAll("form").forEach(function (form) {
+    form.addEventListener("submit", function (event) {
+      if (bundle.hasAttribute("data-sending")) {
+        event.preventDefault();
+        return;
+      }
+      bundle.setAttribute("data-sending", "");
+      var pressed = event.submitter || bundle.querySelector("footer button[form='" + form.id + "']");
+      if (pressed) pressed.setAttribute("aria-busy", "true");
+      buttons.forEach(function (button) { button.disabled = true; });
+    });
+  });
+});
+
+// Back to the page. From the browser's cache, the buttons work again. Without the cache the
+// browser puts back what was typed and chosen after this script ran, and Firefox keeps a
+// button disabled across a reload: what follows the fields is worked out again.
+window.addEventListener("pageshow", function () {
+  document.querySelectorAll("article.bundle").forEach(function (bundle) {
+    bundle.removeAttribute("data-sending");
+    bundle.querySelectorAll("footer button[form]").forEach(function (button) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    });
+  });
+  document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
+    if (area.reviewLong) area.reviewLong();
+  });
+  document.querySelectorAll("form[id^='approve-']").forEach(function (form) {
+    if (form.reviewShow) form.reviewShow();
+    else if (form.reviewRefresh) form.reviewRefresh();
+  });
 });

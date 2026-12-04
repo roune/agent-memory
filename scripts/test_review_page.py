@@ -6,6 +6,7 @@ temporary HOME for the identity file; test_cutover.py covers the page over HTTP
 with stub servers. docs/review-ui-plan.md describes the design.
 """
 
+import html
 import os
 import re
 import sys
@@ -217,19 +218,20 @@ class ApproveFormTest(Page):
         self.assertEqual(sent["commit"], B)
         self.assertEqual(page.count('type="radio" name="commit"'), 2)
 
-    def test_a_session_without_commits_sends_no_commit_and_offers_no_change(self):
+    def test_a_session_without_commits_sends_no_commit_and_no_change(self):
         item = self.session_bundle()
         page = self.render([item])
         sent = submitted(page, f"approve-{self.anchor(item)}")
         self.assertEqual(set(sent), APPROVE_FIELDS - {"commit"})
         self.assertEqual(sent["kind"], "learning")
-        self.assertNotIn("<option>change</option>", page)
+        self.assertRegex(page, r'<input type="radio" name="kind" id="[^"]+" value="change" disabled')
 
     def test_approve_and_reject_are_footer_buttons_of_their_own_forms(self):
         item = self.git_bundle()
         anchor = self.anchor(item)
         controls = form_controls(self.render([item]))
-        buttons = {text: form for form, text, _ in controls.buttons}
+        # Not the Approve form's disabled default button, which only stops Enter from approving.
+        buttons = {text: form for form, text, attrs in controls.buttons if "disabled" not in attrs}
         self.assertEqual(buttons, {"Approve": f"approve-{anchor}", "Reject": f"reject-{anchor}"})
         # A Reject never sends what the Approve form holds.
         self.assertEqual(submitted(self.render([item]), f"reject-{anchor}"), {"session_id": "land-x", "tool": "git"})
@@ -282,14 +284,14 @@ class BundleSheetTest(Page):
     def test_filed_under_stays_closed_when_nothing_needs_a_look(self):
         page = self.render([self.git_bundle()])
         self.assertIn('<details class="filed">', page)
-        self.assertIn("<span>Org</span><span>roune</span>", page)
-        self.assertIn("<span>Repo</span><span>github.com/example/proj</span>", page)
+        self.assertIn('<span>Org</span><span data-kv="org">roune</span>', page)
+        self.assertIn('<span>Repo</span><span data-kv="remote_repo">github.com/example/proj</span>', page)
 
     def test_filed_under_opens_for_a_blank_identity_value(self):
         self.identity("org = roune\nteam = \nperson = dev\n")
         page = self.render([self.git_bundle()])
         self.assertIn('<details class="filed" open>', page)
-        self.assertIn('<span>Team</span><span><span class="missing">Not set</span></span>', page)
+        self.assertIn('<span>Team</span><span data-kv="team"><span class="missing">Not set</span></span>', page)
 
     def test_filed_under_opens_for_a_blank_remote_repo_id(self):
         item = self.session_bundle(land={})
@@ -302,6 +304,90 @@ class BundleSheetTest(Page):
         page = self.render([self.git_bundle()])
         self.assertIn('<details class="linked">', page)
         self.assertNotIn('<details class="linked" open>', page)
+
+
+class KindAndDomainTest(Page):
+    def radios(self, page, anchor, name):
+        """[(value, checked, disabled)] for one bundle's Kind or Domain radios, in order."""
+        found = re.findall(rf'<input type="radio" name="{name}" id="{anchor}-{name}-\w+" value="(\w+)"([^>]*)>', page)
+        return [(value, " checked" in rest, " disabled" in rest) for value, rest in found]
+
+    def test_a_bundle_without_commits_shows_change_disabled_with_its_reason(self):
+        item = self.session_bundle()
+        anchor = self.anchor(item)
+        page = self.render([item])
+        self.assertEqual(
+            self.radios(page, anchor, "kind"),
+            [("change", False, True), ("learning", True, False), ("decision", False, False)],
+        )
+        self.assertIn(f'<fieldset class="seg" aria-describedby="{anchor}-kind-why">\n<legend>Kind</legend>', page)
+        self.assertIn(f'<p class="hint" id="{anchor}-kind-why">No commit yet, so this can&#x27;t be a change.</p>', page)
+        # With commits, Change is a choice like the others, and there is no reason to give.
+        item = self.git_bundle()
+        page = self.render([item])
+        self.assertEqual([disabled for _, _, disabled in self.radios(page, self.anchor(item), "kind")], [False] * 3)
+        self.assertNotIn("-kind-why", page)
+
+    def test_the_checked_radio_matches_todays_default_kind_and_domain(self):
+        with_commits = [{"sha": A, "subject": "one"}]
+        cases = [
+            (self.git_bundle(), None, ("change", "code")),
+            (self.session_bundle(), None, ("learning", "operations")),
+            # A change needs a commit, so a draft that says change falls back to learning, as the select did.
+            (self.session_bundle(draft={"kind": "change", "domain": "code", "text": "t"}), None, ("learning", "code")),
+            (self.session_bundle(draft={"kind": "bogus", "domain": "bogus", "text": "t"}), with_commits, ("change", "code")),
+            (self.session_bundle(draft={"kind": "decision", "domain": "architecture", "text": "t"}), with_commits, ("decision", "architecture")),
+        ]
+        for item, candidates, (kind, domain) in cases:
+            with self.subTest(draft=item["draft"], commits=bool(candidates)):
+                self.candidates = {item["session_id"]: candidates} if candidates else {}
+                page = self.render([item])
+                anchor = self.anchor(item)
+                sent = submitted(page, f"approve-{anchor}")
+                self.assertEqual((sent["kind"], sent["domain"]), (kind, domain))
+                for name in ("kind", "domain"):
+                    self.assertEqual(sum(checked for _, checked, _ in self.radios(page, anchor, name)), 1)
+
+    def test_each_kind_carries_its_note_label_and_its_dot(self):
+        item = self.git_bundle()
+        anchor = self.anchor(item)
+        page = self.render([item])
+        for kind, label in self.module.NOTE_LABELS.items():
+            with self.subTest(kind):
+                self.assertRegex(page, rf'value="{kind}"[^>]* data-note="{re.escape(html.escape(label))}">')
+                self.assertIn(
+                    f'<label class="k-{kind}" for="{anchor}-kind-{kind}"><span class="dot"></span>{kind.capitalize()}</label>', page
+                )
+        self.assertIn(f'<label for="{anchor}-domain-operations">Operations</label>', page)
+
+    def test_every_id_on_a_page_of_several_bundles_is_unique(self):
+        notes = self.session_bundle(session_id="release-checklist", tool="note")
+        page = self.render([self.git_bundle(), self.session_bundle(), notes], include_all=True)
+        ids = re.findall(r'\sid="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)), sorted(i for i in ids if ids.count(i) > 1))
+        # Every label for= names one of them.
+        self.assertLessEqual(set(re.findall(r'<label[^>]* for="([^"]+)"', page)), set(ids))
+
+
+class NextBundleTest(Page):
+    def test_each_form_names_the_bundle_after_it_and_keeps_the_tab(self):
+        bundles = [self.git_bundle(), self.session_bundle(), self.session_bundle(session_id="release-checklist", tool="note")]
+        a = [self.anchor(item) for item in bundles]
+        page = self.render(bundles)
+        self.assertIn(f'<form id="approve-{a[0]}" method="post" action="/approve?next={a[1]}">', page)
+        self.assertIn(f'<form id="reject-{a[1]}" method="post" action="/reject?next={a[2]}">', page)
+        # The last bundle has none after it: the page opens at the top.
+        self.assertIn(f'<form id="approve-{a[2]}" method="post" action="/approve">', page)
+        page = self.render(bundles[:2], include_all=True)
+        self.assertIn(f'<form id="approve-{a[0]}" method="post" action="/approve?all=1&amp;next={a[1]}">', page)
+        self.assertIn(f'<form id="reject-{a[1]}" method="post" action="/reject?all=1">', page)
+
+    def test_an_anchor_is_always_an_id_the_handler_takes(self):
+        for session_id in ("s1", "a b", "x/../y", "ü", "a" * 200, '"><script>'):
+            with self.subTest(session_id=session_id):
+                anchor = self.anchor({"tool": "claude-code", "session_id": session_id})
+                self.assertRegex(anchor, r"\A[A-Za-z0-9_-]{1,100}\Z")
+                self.assertEqual(anchor, self.anchor({"tool": "claude-code", "session_id": session_id}))
 
 
 class BarTest(Page):
@@ -363,3 +449,34 @@ class ReadableTimeTest(Page):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixesTest(Page):
+    """What PR 56's review asked for: the outcome in the title, no approve on Enter, and what Approve falls back to."""
+
+    def test_the_title_says_what_the_last_approve_or_reject_did(self):
+        # A page load doesn't announce role="status", and the page opens past the bar: a screen reader reads the title.
+        self.assertIn("<title>Review – agent-memory</title>", self.render([]))
+        self.assertIn("<title>Approved and queued for team – Review – agent-memory</title>", self.render([], done="queued", sent_to="team"))
+        self.assertIn("<title>Rejected – Review – agent-memory</title>", self.render([], done="rejected"))
+        self.assertIn("<title>Review – agent-memory</title>", self.render([], done="<b>"))
+
+    def test_enter_in_the_approve_form_never_approves(self):
+        # Implicit submission clicks the form's default button, its first submit button: a disabled one does nothing.
+        page = self.render([self.session_bundle(), self.git_bundle()])
+        for item in (self.session_bundle(), self.git_bundle()):
+            anchor = self.anchor(item)
+            form = page.split(f'<form id="approve-{anchor}"', 1)[1].split("</form>", 1)[0]
+            self.assertRegex(form, r'^[^>]*>\s*<button type="submit" disabled hidden></button>')
+            self.assertEqual(form.count("<button"), 1)
+
+    def test_with_auth_off_each_identity_field_carries_what_approve_falls_back_to(self):
+        page = self.render([self.session_bundle()])
+        for name, value in (("org", "roune"), ("team", "core"), ("person", "dev")):
+            with self.subTest(name):
+                self.assertRegex(page, rf'<input name="{name}" type="text" value="{value}" data-fallback="{value}"')
+
+    def test_kind_and_domain_names_cover_the_kinds_and_domains_approve_takes(self):
+        bundle = self.module.review_bundle
+        self.assertEqual(tuple(bundle.KIND_NAMES), self.module.KINDS)
+        self.assertEqual(tuple(bundle.DOMAIN_NAMES), self.module.DOMAINS)

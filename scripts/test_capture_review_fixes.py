@@ -262,7 +262,8 @@ class ReviewPageTest(Base):
         os.environ["AGENT_MEMORY_DIR"] = str(self.store)
         with mock.patch.object(module.runtime, "HOME", self.home):
             page = module.render_page([item], True)
-        return module, page, page.split('action="/approve"', 1)[1].split("</form>", 1)[0]
+        # The Approve form: on All inbox it posts to /approve?all=1.
+        return module, page, page.split('<form id="approve-', 1)[1].split("</form>", 1)[0]
 
     def item(self, **extra):
         item = {

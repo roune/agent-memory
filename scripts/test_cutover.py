@@ -9,6 +9,7 @@ so nothing touches the real ~/.config, data/ or Qdrant.
 import argparse
 import contextlib
 import html
+import http.client
 import io
 import json
 import os
@@ -668,7 +669,7 @@ class ReviewPageTest(ReviewPageCase):
         self.bundle()
         page = self.get()
         self.assertIn("Connected to", page)
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
 
     def test_offline_says_so_and_approve_queues(self):
         self.connect(dead_url())
@@ -728,6 +729,66 @@ class ReviewPageTest(ReviewPageCase):
         self.assertEqual(status, 200)
         self.assertTrue(url.endswith("/?done=rejected"), url)
         self.assertEqual(self.server.posts("/v1/rejections"), [{"repo": REPO, "shas": [A]}])
+
+
+class ReviewRedirectTest(ReviewPageCase):
+    """After Approve or Reject the page opens at the bundle the form named, on the tab it came from."""
+
+    def post_raw(self, path, **form):
+        """(status, Location, body) of the answer itself, without following the redirect."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.page.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        headers = {"Origin": self.base, "Content-Type": "application/x-www-form-urlencoded"}
+        connection.request("POST", path, body=urlencode(form), headers=headers)
+        response = connection.getresponse()
+        return response.status, response.getheader("Location"), response.read().decode()
+
+    def test_approve_from_all_inbox_opens_at_the_next_bundle_on_all_inbox(self):
+        self.bundle()
+        status, location, _ = self.post_raw(
+            "/approve?all=1&next=b-git-s2", session_id="s1", tool="git", kind="change", domain="code", text="why", commit=A
+        )
+        self.assertEqual(status, 303)
+        self.assertRegex(location, r"\A/\?all=1&done=\w+#b-git-s2\Z")
+
+    def test_reject_from_the_queue_opens_at_the_next_bundle_on_the_queue(self):
+        self.bundle()
+        self.assertEqual(self.post_raw("/reject?next=b-git-s2", session_id="s1", tool="git")[:2], (303, "/?done=rejected#b-git-s2"))
+        self.bundle()
+        self.assertEqual(self.post_raw("/reject?all=1", session_id="s1", tool="git")[:2], (303, "/?all=1&done=rejected"))
+
+    def test_a_next_that_isnt_an_id_is_dropped(self):
+        # http.server doesn't check header values, so only an id may reach Location.
+        for bad in ("b x", "b-1\r\nSet-Cookie: x=1", "../b", "b#c", "b" * 101, ""):
+            with self.subTest(next=bad):
+                self.bundle()
+                status, location, _ = self.post_raw("/reject?" + urlencode({"next": bad}), session_id="s1", tool="git")
+                self.assertEqual((status, location), (303, "/?done=rejected"))
+
+    def test_an_error_page_leads_back_to_the_tab(self):
+        form = {"session_id": "nope", "tool": "git", "kind": "change", "domain": "code", "text": "why", "commit": A}
+        status, _, page = self.post_raw("/approve?all=1&next=b-git-s2", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<a href='/?all=1'>Back</a>", page)
+        status, _, page = self.post_raw("/approve?next=b-git-s2", **form)
+        self.assertEqual(status, 400)
+        self.assertIn("<a href='/'>Back</a>", page)
+        # A 409 too: the bundle stays, so Back leads to it.
+        agent_memory.approve(self.bundle(tool="cursor"), "change", "code", "the stored text", commit=A)
+        self.bundle(tool="cursor")
+        status, _, page = self.post_raw("/approve?all=1", session_id="s1", tool="cursor", kind="change", domain="code", text="new", commit=A)
+        self.assertEqual(status, 409)
+        self.assertIn("<a href='/?all=1'>Back</a>", page)
+
+    def test_no_post_runs_offered(self):
+        # offered() runs git for every unpinned bundle: a POST takes the next bundle from the form instead.
+        with mock.patch.object(agent_memory.inbox, "offered", side_effect=AssertionError("a POST ran offered()")) as offered:
+            self.bundle()
+            approved = self.post_raw("/approve?all=1&next=b-git-s2", session_id="s1", tool="git", kind="change", domain="code", text="why", commit=A)
+            self.bundle(session_id="s2", shas=(B,))
+            rejected = self.post_raw("/reject?next=b-git-s3", session_id="s2", tool="git")
+        self.assertEqual((approved[0], rejected[0]), (303, 303))
+        offered.assert_not_called()
 
 
 class AuthOnReviewPageTest(ReviewPageTest):
@@ -835,7 +896,7 @@ class TokenWithAuthOffTest(ReviewPageCase):
         self.connect(self.server.url, "am_left_over")
         self.bundle()
         page = self.get()
-        self.assertIn('name="person" type="text" value="tester">', page)
+        self.assertIn('name="person" type="text" value="tester" data-fallback="tester">', page)
         self.assertNotIn("set by your token", page)
 
     def test_per_repo_mode_shows_each_bundle_the_identity_of_its_own_server(self):

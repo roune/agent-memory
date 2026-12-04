@@ -21,7 +21,7 @@
   --sunken: light-dark(#f8f9fb, #1b2029);
   --line: light-dark(#e3e6eb, #272d3a);
   --track: light-dark(#eef0f3, #11151d);
-  --faint: light-dark(#9aa1ad, #5d6574);   /* disabled options only: 2.6:1 */
+  --faint: light-dark(#9aa1ad, #5d6574);   /* disabled options only: 2.3:1 on the light track, 3.1:1 on the dark */
 
   --change: light-dark(#3b5bdb, #8ea6ff);
   --learning: light-dark(#0f766e, #2db3a6);
@@ -303,7 +303,12 @@ article.bundle {
   border-radius: 10px;
   background: var(--surface);
   box-shadow: none;
-  /* Clears the sticky bar with its done line, 76px, when the page opens at a bundle. */
+  /* Clears the sticky bar, 48px, when the page opens at a bundle. */
+  scroll-margin-top: 4.25rem;
+}
+
+/* And the done line under it, 76px in all. */
+body:has(.bar .done) article.bundle {
   scroll-margin-top: 6.5rem;
 }
 
@@ -400,8 +405,8 @@ article.bundle {
 }
 
 .label,
-.side > label,
-.pick legend {
+.pick legend,
+.seg legend {
   display: block;
   margin: 0 0 0.375rem;
   font-size: var(--t-xs);
@@ -414,10 +419,103 @@ article.bundle {
   font-variant-numeric: tabular-nums;
 }
 
-.side > label > select {
-  margin: 0.25rem 0 0;
+/* Kind and Domain: radios on a neutral track, the chosen one raised on the surface.
+   Each Kind carries its hue as a dot, and nowhere else. */
+/* Pico's fieldset adds a bottom margin at (0,0,1); the side column's gap spaces it. */
+.seg {
+  margin: 0;
+}
+
+.seg > div {
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--track);
+}
+
+/* The radio stays in the page for the keyboard and screen readers; its label is the control.
+   Pico's [type=radio] sizes and draws it at (0,1,0), and its disabled opacity is (0,2,1). */
+.seg input[type=radio],
+.seg input[type=radio]:disabled {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Out of the flow, all three would sit in the track's first corner: each goes to its label's cell,
+   where a magnifier following focus looks. */
+.seg input[type=radio]:nth-of-type(2) {
+  grid-column: 2;
+}
+
+.seg input[type=radio]:nth-of-type(3) {
+  grid-column: 3;
+}
+
+/* Pico's [type=radio] ~ label, at (0,1,1), and its :not(:last-of-type) margin, at (0,2,1). */
+.seg [type=radio] ~ label,
+.seg [type=radio] ~ label:not(:last-of-type) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.25rem 0.375rem;
+  border-radius: 6px;
   font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+  white-space: nowrap;
+}
+
+.seg [type=radio] ~ label:hover {
   color: var(--pico-color);
+}
+
+.seg [type=radio]:checked + label {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.06);
+  color: var(--pico-h1-color);
+  font-weight: 600;
+}
+
+.seg [type=radio]:focus-visible + label {
+  outline: 2px solid var(--pico-primary);
+  outline-offset: 0;
+}
+
+.seg [type=radio]:disabled + label {
+  color: var(--faint);
+  cursor: not-allowed;
+}
+
+.seg .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--k);
+}
+
+.seg [type=radio]:disabled + label .dot {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--faint);
+}
+
+.k-change { --k: var(--change); }
+.k-learning { --k: var(--learning); }
+.k-decision { --k: var(--decision); }
+
+.hint {
+  margin: -0.5rem 0 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
 }
 
 /* The source: commits are a quiet list, where the subject is the content and the SHA an id. */
@@ -703,9 +801,30 @@ blockquote.said {
 }
 
 @media (max-width: 700px) {
-  /* A sticky bar would take an eighth of a phone screen. */
+  /* A sticky bar would take an eighth of a phone screen. The done line stays, though: the bar's own
+     box goes, so its rows are the body's, and the done row sticks to the window by itself. */
   .bar {
-    position: static;
+    display: contents;
+  }
+
+  .bar > .container:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .bar .container + .container {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    padding-block: 0.5rem;
+    background: var(--canvas);
+  }
+
+  article.bundle {
+    scroll-margin-top: 1rem;
+  }
+
+  body:has(.bar .done) article.bundle {
+    scroll-margin-top: 5rem;
   }
 
   .status {
