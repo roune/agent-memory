@@ -305,8 +305,11 @@ class ReviewPageTest(Base):
         self.assertIn("This text is long", form)
         self.assertIn('data-long-note aria-live="polite" hidden>', form)
         self.assertIn(f'data-long-chars="{module.LONG_TEXT_CHARS}"', form)
-        self.assertIn('querySelectorAll("textarea[data-long-chars]")', page)
-        self.assertIn('addEventListener("input"', page)
+        # The script that follows the textarea is review.js, which the page links.
+        self.assertIn('<script src="/assets/review.js?v=', page)
+        script = (ROOT / "scripts" / "agent_memory_assets" / "review.js").read_text(encoding="utf-8")
+        self.assertIn('querySelectorAll("textarea[data-long-chars]")', script)
+        self.assertIn('addEventListener("input"', script)
 
     def test_a_long_draft_shows_the_note_without_js(self):
         module = load_module("agent_memory_long_test")

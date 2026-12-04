@@ -22,7 +22,7 @@ Seen by rendering `render_page` with two sample bundles (a land bundle with a PR
 - **Text that doesn't apply.** "A change stores the context of its commits" shows on every bundle, learnings included.
 - **No dark mode, no focus styles, narrow inputs, and the assistant's last message is set in monospace.**
 
-All of it lives in one 30-line `<style>` inside the `PAGE` string (`scripts/agent_memory/review_ui/render.py:16`), and markup built with f-strings in `render_page` (`render.py:300`).
+All of it lived in one 22-line `<style>` of 20 rules inside the `PAGE` string (`scripts/agent_memory/review_ui/render.py:16`), and markup built with f-strings in `render_page` (`render.py:300`).
 
 ## What stays locked
 
@@ -52,7 +52,7 @@ All of it lives in one 30-line `<style>` inside the `PAGE` string (`scripts/agen
 - **The jade theme.** Its primary colour, `#007a50`, is the colour of Approve and focus.
 - **Pinned by hash.** jsDelivr lists the file's SHA-256 as `dc3885c4785f04e3bd458469eec0d18bc071c2b1f1d2fd735e83d00dfe9571b3`. A copy read from jsDelivr while drafting matched it, at 83,318 bytes. R1 takes the file from npm's tarball for `@picocss/pico` 2.1.1, checks the tarball against npm's `sha512-kIDugA7P…KfXnMg==` integrity, and checks the file against that SHA-256. Two sources agree, or R1 stops.
 
-**Upstream is quiet.** 2.1.1 is 21 months old. That suits a vendored copy: we own it, it never changes under us, and a dead upstream costs nothing. A Pico upgrade is a PR of its own that replaces the file, its licence and the pin, with screenshots.
+**Upstream is quiet.** 2.1.1 is 21 months old. That suits a vendored copy: we own it, it never changes under us, and a dead upstream costs nothing. A Pico upgrade is a PR of its own that replaces the file, its licence and the pin, edits AGENTS.md's exception, which names the version, and shows screenshots.
 
 ## How Pico is used
 
@@ -64,10 +64,10 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | Pico rule | What it broke | What `review.css` does |
   |---|---|---|
   | `[data-tooltip]::before` and `::after` draw the tooltip | A status dot drawn with `.chip::before` sat at opacity 0, and its hover drew a green blob | Dots are child `<span>`s. Nothing with `data-tooltip` uses its own `::before` or `::after` |
-  | `[data-tooltip]` gets a dotted underline | Chips, times and ids looked like links | `.bar .chip[data-tooltip]`, at (0,3,0), drops it |
+  | `[data-tooltip]` gets a dotted underline | Chips, times and ids looked like links | `.bar .chip[data-tooltip]`, at (0,3,0), drops it on chips, and `.bundle > header [data-tooltip]` on times and ids |
   | `[type=radio]~label:not(:last-of-type)` adds `margin-inline-end: 1em` | Segmented options were off-centre: 74px wide in an 89px cell | `.seg [type=radio] ~ label:not(:last-of-type) { margin: 0 }` |
-  | `[type=radio]:disabled` sets opacity 0.5 | The hidden radio of a disabled option showed through | The rule that hides the radios names `:disabled` too |
-  | `.outline` hover, at (0,4,0) | A red Reject turned green on hover | The rules are scoped as `.bundle > footer button.outline.reject` |
+  | `input:not([type=submit],[type=button],[type=reset])[disabled]`, at (0,2,1), sets opacity through `--pico-form-element-disabled-opacity` | The hidden radio of a disabled option showed through | The rule that hides the radios names `:disabled` too |
+  | `.outline` on `:hover`, `:active`, `:focus` and `[aria-current]`, at (0,4,0) | A red Reject turned green on hover, and a fix for `:hover` and `:focus-visible` alone still flashed jade when pressed | `:is(button, [type=submit]).outline.reject` sets the neutral look at (0,3,0). A second rule adds `:is([aria-current], :hover, :active, :focus)`, ties Pico at (0,4,0), and wins by coming later |
   | Pico's theme block sets `--pico-card-box-shadow` | Setting it on `:root` didn't remove the seven-layer shadow | `article.bundle { box-shadow: none }` |
   | Pico's theme blocks set every `--pico-*` colour, such as `--pico-muted-color`, at (0,2,0) (`:root:not([data-theme])`) | A `:root` override of the dark muted grey lost, and the side column stayed at 4.34:1 | `:root:root`, after Pico, at (0,2,0), for any `--pico-*` colour we change |
   | Pico's root font size grows to 131.25% on wide screens | The page grew on a big monitor | `--pico-font-size: 87.5%`, later in the cascade, holds 14px at every width |
@@ -97,7 +97,7 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
 
     Weights: 400, 500 and 600. Nothing sits between the sizes. The first Pico concept used 9 sizes in three families.
   - **Mono only for SHAs, ids and commands,** at 12px. Times use tabular figures.
-  - **The note is set in the page's sans, at 15px/1.6.** It stands out through its own bordered surface and its label, not a second typeface. This reverses the earlier drafts' serif. Serif is one rule away if Miguel wants it back.
+  - **The note is set in the page's sans, at 15px/1.6.** It stands out through its own bordered surface and its label, not a second typeface. The shipped page was never serif; the earlier drafts were. Going back to the drafts' serif is one rule if Miguel wants it.
 - **A colour budget.** Each colour has one job:
   - **Neutrals** for everything else: a grey canvas, white surfaces, a lightly sunken side column, 1px lines.
   - **Jade** only for Approve, focus and the current tab.
@@ -122,7 +122,7 @@ This section describes the third. [What the concepts showed](#what-the-concepts-
   | warn | `#b25e00` | `#f2c46b` | Queued, offline, long note |
   | ok | `#12915f` | `#2fcf8f` | Connected dot, done icon |
 
-  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1, light warn 4.67:1, and drop at least 6.18:1 in both themes. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
+  **Contrast, measured.** Muted text is at least 4.95:1 on every light surface but the track of the tabs and segment labels, where it is 4.69:1. Pico's dark muted is only 4.34:1 on the sunken column, below WCAG AA's 4.5:1, so dark muted becomes `#8b94a5`, at least 5.35:1. It has to be set at (0,2,0) to beat Pico's theme block (see the table above); the critique's concept never set it, so its dark side column still shows Pico's grey. White on jade is 5.39:1 and light warn 4.67:1. Drop is at least 5.92:1: 6.18:1 on surfaces, 5.92:1 on the dark sunken column, 6.08:1 on the light canvas. White on Pico's dark Approve hover, `#00895a`, is 4.44:1, below AA, so both themes use its light hover, `#006d46`, at 6.41:1. Faint is 2.6:1, so it is used only for disabled options, which AA exempts. The critique also used it for the commit count, which moves to muted.
 - **Surfaces.** Cards have a 1px border, a 10px radius and no shadow. Controls have a 6px radius.
 - **Icons.** Four inline SVG symbols in the page, for a commit, a pull request, an agent session and a check. No icon font.
 - **Layout.**
@@ -171,7 +171,8 @@ All three were checked in Chrome at 1280 and 600 pixels wide, in light and dark.
   - `review.css`, ours.
   - `review.js`, the page script moved out of the `PAGE` string.
 
-  `agent_memory_assets/__init__.py` pins `PICO_VERSION = "2.1.1"` and `PICO_SHA256`, as it already pins the compose image. NOTICE gains one line naming Pico, its version, its licence and the licence file.
+  `agent_memory_assets/__init__.py` holds `PICO_VERSION = "2.1.1"` and `PICO_SHA256`, next to the compose image's name and pin pattern. NOTICE gains a third-party paragraph naming Pico, its version, its licence and the licence file. NOTICE is PolyForm's file of `Required Notice:` lines, so that paragraph doesn't start with those words.
+  **Licence metadata.** The wheel and the sdist now carry MIT code, so `pyproject.toml`'s `license` becomes `PolyForm-Noncommercial-1.0.0 AND MIT` and `license-files` adds `pico.LICENSE.md`. The Homebrew formula's `license` becomes `all_of: ["PolyForm-Noncommercial-1.0.0", "MIT"]`, and the image's OCI licence label follows, since the image copies `agent_memory_assets`.
   `pyproject.toml`'s `package-data` names all four (it lists files by name, `pyproject.toml:76`), and CI's wheel and sdist checks list them too (`.github/workflows/test.yml:42-44`), since Homebrew builds from the sdist.
 - **Served from the review server.** `ReviewHandler.do_GET` answers `/assets/<name>` for those four names only, read with `importlib.resources`. Any other name is a 404, and no part of the URL becomes a filesystem path.
   - **Headers.** The answers get the same Host check, a `text/css` or `text/javascript` type, and `Cache-Control: max-age=31536000, immutable`. `_send` sets no caching header today, so without one the browser would fetch Pico's 83 KB on every load.
@@ -239,12 +240,13 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 ### PR 0: This plan, and the exception
 
 - This file, linked from AGENTS.md's "Working here".
-- **AGENTS.md "Do not":** the dependency line gains its one exception: the review page's stylesheet, Pico CSS, vendored as one pinned and hashed file in `agent_memory_assets`. No other CSS or JS library, no Python package and no build step.
+- **AGENTS.md "Do not":** the dependency line gains its one exception: the review page's stylesheet, Pico CSS, vendored as one pinned and hashed file in `agent_memory_assets`, with its licence file next to it. No other CSS or JS library, no Python package and no build step.
 - **`pyproject.toml`:** the comment on `dependencies = []` names the vendored stylesheet. The list stays empty.
 
 ### PR R1: Pico, the asset route and the tokens
 
-- Vendor `pico.jade.min.css` and its licence as above, checked against both hashes. Add the NOTICE line.
+- Vendor `pico.jade.min.css` and its licence as above, checked against both hashes. Add the NOTICE paragraph and the licence metadata.
+- `do_GET` routes by path: `/` is the page, `/assets/<name>` a file, and anything else a 404. Today `/favicon.ico` builds the whole page, whoami included.
 - Add `review.css` with the tokens, the type scale, the surfaces and the Pico fixes from [How Pico is used](#how-pico-is-used), and move the page script to `review.js`.
 - Add the `/assets/<name>` route.
 - The page links Pico and `review.css`, and drops the old inline styles. The markup barely changes, so this PR mostly restyles.
@@ -308,11 +310,12 @@ As in the earlier plans: after each PR is opened, an independent read-only Opus 
 ## Risks to watch
 
 - **Fighting Pico.** The critique's revision needed 95 rules, about a quarter of Pico's. If `review.css` reaches about half, plain CSS was the better choice, and that PR's review should say so. A rule that needs a long selector to beat Pico is the early sign. A new collision goes in the table in [How Pico is used](#how-pico-is-used).
+- **`light-dark()` needs a 2024 browser:** Chrome 123, Safari 17.5 or Firefox 120. In an older one every token is invalid and the page falls back to Pico's own colours: plainer, still usable.
 - **Pico's element selectors.** Pico styles bare elements, so the `pre` blocks in the Failed panel and the `code` in commands may change. The R1 and R4 screenshots cover the Failed panel.
 - **A stale summary.** Without JS, Filed under's summary keeps its load-time values after an edit. The inputs are what posts, and they are right.
 - **The vendored file in reviews.** 83 KB of minified CSS in a diff hides nothing a reviewer can read. The hash test and the two-source check are what review it.
 
 ## Questions for Miguel
 
-1. Is the note in sans, as the critique proposed, fine, or should it stay in serif?
+1. Is the note in sans, as the critique proposed, fine, or should it go back to the drafts' serif?
 2. Are `j` and `k` for moving between bundles welcome? The earlier drafts had no keys at all. They only move, and only when you aren't typing.

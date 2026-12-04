@@ -39,10 +39,17 @@ jobs:
         run: uvx twine check --strict dist/*
       - name: shellcheck on the install script
         run: shellcheck -s sh scripts/install.sh
-      - name: The wheel and the sdist carry the packaged compose.yaml
+      - name: The wheel and the sdist carry the packaged compose.yaml and the review page's files
         run: |
-          unzip -Z1 dist/*.whl | grep -qx 'agent_memory_assets/compose.yaml'
-          tar tzf dist/*.tar.gz | grep -q 'scripts/agent_memory_assets/compose.yaml'
+          # Listed once: grep -q can stop reading early, and pipefail would fail the step on the writer's SIGPIPE.
+          wheel=$(unzip -Z1 dist/*.whl)
+          sdist=$(tar tzf dist/*.tar.gz)
+          for name in compose.yaml pico.jade.min.css pico.LICENSE.md review.css review.js; do
+            grep -qx "agent_memory_assets/$name" <<< "$wheel" || { echo "the wheel lacks $name"; exit 1; }
+            grep -q "/scripts/agent_memory_assets/$name\$" <<< "$sdist" || { echo "the sdist lacks $name"; exit 1; }
+          done
+          # Pico's licence, as wheel licence metadata too.
+          grep -q 'dist-info/licenses/scripts/agent_memory_assets/pico.LICENSE.md$' <<< "$wheel"
       - name: Install the wheel without the server extra
         run: |
           uv venv --python 3.12 /tmp/venv
@@ -51,6 +58,10 @@ jobs:
           cd /tmp && /tmp/venv/bin/python -c "
           import agent_memory_assets, sys
           sys.exit(0 if agent_memory_assets.compose_bytes() == open('$GITHUB_WORKSPACE/compose.yaml', 'rb').read() else 1)"
+          # And the review page's Pico, still the pinned file.
+          /tmp/venv/bin/python -c "
+          import agent_memory_assets, hashlib, sys
+          sys.exit(0 if hashlib.sha256(agent_memory_assets.asset_bytes(agent_memory_assets.PICO)).hexdigest() == agent_memory_assets.PICO_SHA256 else 1)"
           cd "$GITHUB_WORKSPACE"
           /tmp/venv/bin/agent-memory --help
           # agent-memory mcp runs from the installed wheel: its module is packaged.

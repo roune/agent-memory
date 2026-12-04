@@ -6,7 +6,9 @@ with zero HTTP server or socket dependencies.
 
 import html
 from pathlib import Path
+from urllib.parse import quote
 
+import agent_memory_assets
 import outbox
 import server_client
 
@@ -17,72 +19,19 @@ PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Agent memory</title>
-<style>
-  body { font: 16px/1.45 ui-sans-serif, system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; color: #1c1917; background: #fafaf9; }
-  h1 { font-size: 1.4rem; }
-  article { background: white; border: 1px solid #e7e5e4; border-radius: 8px; padding: 1rem 1.1rem; margin: 1rem 0; }
-  .meta { color: #57534e; font-size: 0.92rem; }
-  pre { white-space: pre-wrap; background: #f5f5f4; padding: 0.7rem; border-radius: 6px; }
-  fieldset { border: 1px solid #e7e5e4; border-radius: 6px; margin: 0.8rem 0; }
-  fieldset label { font-family: ui-monospace, monospace; font-size: 0.92rem; }
-  label { display: block; margin-top: 0.7rem; }
-  textarea { width: 100%; min-height: 7rem; font: inherit; }
-  select { font: inherit; }
-  button { font: inherit; margin-right: 0.4rem; margin-top: 0.8rem; }
-  a { color: #1d4ed8; }
-  code { font-family: ui-monospace, monospace; font-size: 0.88rem; overflow-wrap: anywhere; }
-  ul.commits { margin: 0.3rem 0; padding-left: 1.2rem; }
-  .banner { border-radius: 6px; padding: 0.6rem 0.8rem; margin: 0.6rem 0; background: #f5f5f4; }
-  .banner.ok { background: #ecfdf5; }
-  .banner.warn { background: #fffbeb; }
-  .banner.bad { background: #fef2f2; }
-  input[readonly] { background: #f5f5f4; }
-</style>
+__STYLES__
 </head>
 <body>
+<main class="container">
 <h1>Review</h1>
 <p class="meta">__LEAD__</p>
 __BANNER__
 __ITEMS__
-<script>
-// The long-text note follows the textarea as you type. Without JS it shows
-// how the text was when the page loaded.
-document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
-  var note = area.form && area.form.querySelector("[data-long-note]");
-  if (!note) return;
-  var limit = parseInt(area.getAttribute("data-long-chars"), 10);
-  var update = function () { note.hidden = Array.from(area.value).length <= limit; };
-  area.addEventListener("input", update);
-  update();
-});
-// Send to: the identity block of the chosen server is the one sent. Without JS
-// the choice stays off, and the hidden home field is sent. A change stores a
-// commit, so it goes home: the other servers are offered for the other kinds.
-document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
-  var form = choice.form;
-  var blocks = form.querySelectorAll("fieldset[data-identity]");
-  var home = form.querySelector("input[data-home]");
-  var kind = form.querySelector("select[name=kind]");
-  var show = function () {
-    var change = kind && kind.value === "change";
-    Array.from(choice.options).forEach(function (option, index) {
-      option.disabled = change && index > 0;
-    });
-    if (change) choice.selectedIndex = 0;
-    blocks.forEach(function (block) {
-      var on = block.getAttribute("data-identity") === choice.value;
-      block.disabled = !on;
-      block.hidden = !on;
-    });
-  };
-  if (home) home.disabled = true;
-  choice.disabled = false;
-  choice.addEventListener("change", show);
-  if (kind) kind.addEventListener("change", show);
-  show();
-});
-</script>
+</main>
+__SCRIPT__
 </body>
 </html>
 """
@@ -394,7 +343,7 @@ def render_page(items, include_all, status=None, done="", sent_to=""):
 <label>Updates (document id) <input name="updates" type="text" value=""></label>
 """
             blocks.append(
-                f"""<article>
+                f"""<article class="bundle">
 <p><strong>{html.escape(item.get("repo") or "")}</strong></p>
 <p class="meta">{tool} · {sid} · {html.escape(item.get("ended_at") or "")}</p>
 <p class="meta">A change stores the context of its commits. The diff stays in git.</p>
@@ -413,7 +362,7 @@ def render_page(items, include_all, status=None, done="", sent_to=""):
 <form method="post" action="/reject">
 <input type="hidden" name="session_id" value="{sid}">
 <input type="hidden" name="tool" value="{tool}">
-<button type="submit">Reject</button>
+<button type="submit" class="outline reject">Reject</button>
 </form>
 </article>"""
             )
@@ -422,7 +371,26 @@ def render_page(items, include_all, status=None, done="", sent_to=""):
     href = "/?all=1" if not include_all else "/"
     body += f'<p><a href="{href}">{toggle}</a></p>'
     return (
-        PAGE.replace("__LEAD__", html.escape(lead))
+        # The bundles go in last, so text in them can't match a placeholder.
+        PAGE.replace("__STYLES__", stylesheet_links())
+        .replace("__SCRIPT__", script_tag())
+        .replace("__LEAD__", html.escape(lead))
         .replace("__BANNER__", render_banner(status, done, sent_to))
         .replace("__ITEMS__", body)
     )
+
+
+def asset_url(name):
+    """/assets/<name>?v=<content hash>: the browser keeps a file until it changes."""
+    return f"/assets/{quote(name)}?v={agent_memory_assets.asset_version(name)}"
+
+
+def stylesheet_links():
+    return "\n".join(
+        f'<link rel="stylesheet" href="{html.escape(asset_url(name))}">'
+        for name in (agent_memory_assets.PICO, "review.css")
+    )
+
+
+def script_tag():
+    return f'<script src="{html.escape(asset_url("review.js"))}"></script>'

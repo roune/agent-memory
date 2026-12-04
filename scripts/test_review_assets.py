@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""The review page's files: Pico CSS vendored unedited and pinned, our stylesheet over it, and the script.
+
+Standard library only. docs/review-ui-plan.md says why Pico, and how review.css
+beats a Pico rule without editing it.
+"""
+
+import hashlib
+import html
+import importlib
+import re
+import sys
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "scripts" / "agent_memory_assets"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import agent_memory_assets  # noqa: E402
+
+
+def load_cli():
+    return importlib.import_module("agent_memory")
+
+
+class PicoPinTest(unittest.TestCase):
+    def test_pico_is_the_pinned_file_unedited(self):
+        data = (ASSETS / agent_memory_assets.PICO).read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), agent_memory_assets.PICO_SHA256)
+        self.assertIn(f"Pico CSS ✨ v{agent_memory_assets.PICO_VERSION} ".encode(), data[:200])
+
+    def test_its_mit_licence_ships_next_to_it(self):
+        text = (ASSETS / agent_memory_assets.PICO_LICENSE).read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("MIT License"))
+        self.assertIn("Copyright (c) 2019-2024 Pico", text)
+
+    def test_the_package_data_and_the_licence_metadata_carry_them(self):
+        with open(ROOT / "pyproject.toml", "rb") as handle:
+            project = tomllib.load(handle)
+        package_data = project["tool"]["setuptools"]["package-data"]["agent_memory_assets"]
+        for name in agent_memory_assets.REVIEW_ASSETS:
+            with self.subTest(name):
+                self.assertIn(name, package_data)
+                self.assertTrue((ASSETS / name).is_file())
+        self.assertEqual(project["project"]["license"], "PolyForm-Noncommercial-1.0.0 AND MIT")
+        self.assertIn(f"scripts/agent_memory_assets/{agent_memory_assets.PICO_LICENSE}", project["project"]["license-files"])
+
+
+class AssetLookupTest(unittest.TestCase):
+    def test_only_the_listed_names_are_read(self):
+        for name in ("__init__.py", "compose.yaml", "../agent_memory.py", "", "review.css/", "REVIEW.CSS"):
+            with self.subTest(name):
+                with self.assertRaises(KeyError):
+                    agent_memory_assets.asset_bytes(name)
+
+    def test_the_version_is_the_content_hash(self):
+        for name in agent_memory_assets.REVIEW_ASSETS:
+            with self.subTest(name):
+                data = (ASSETS / name).read_bytes()
+                self.assertEqual(agent_memory_assets.asset_bytes(name), data)
+                self.assertEqual(agent_memory_assets.asset_version(name), hashlib.sha256(data).hexdigest()[:12])
+
+
+class ReviewCssTest(unittest.TestCase):
+    def setUp(self):
+        # The rules, without the comments that explain them.
+        self.css = re.sub(r"/\*.*?\*/", "", (ASSETS / "review.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+
+    def test_it_beats_pico_by_scope_never_by_important(self):
+        self.assertNotIn("!important", self.css)
+
+    def test_it_loads_nothing_from_the_network(self):
+        # The page opens offline: no web font, no CDN, no @import.
+        self.assertNotIn("@import", self.css)
+        self.assertNotRegex(self.css, r"url\(\s*['\"]?(https?:)?//")
+        self.assertNotIn("@font-face", self.css)
+
+    def test_pico_colours_are_overridden_at_its_own_specificity(self):
+        # Pico sets --pico-* colours at (0,2,0) inside its theme blocks; a :root override loses.
+        root_only = self.css.split(":root:root", 1)[0]
+        self.assertNotRegex(root_only, r"--pico-[a-z-]*(color|background|border)\s*:")
+        self.assertIn("--pico-muted-color: light-dark(#646b79, #8b94a5)", self.css)
+        self.assertIn("--pico-primary-hover-background: #006d46", self.css)
+
+
+class ReviewScriptTest(unittest.TestCase):
+    def test_it_holds_what_the_inline_script_did(self):
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        self.assertIn('querySelectorAll("textarea[data-long-chars]")', script)
+        self.assertIn('querySelectorAll("select[data-send-to]")', script)
+        self.assertNotIn("fetch(", script)
+        self.assertNotIn("XMLHttpRequest", script)
+
+
+class PageLinksTest(unittest.TestCase):
+    def setUp(self):
+        self.cli = load_cli()
+        self.page = self.cli.render_page([], False)
+
+    def test_the_page_links_the_files_and_inlines_neither(self):
+        head = self.page.split("</head>", 1)[0]
+        pico = agent_memory_assets.asset_version(agent_memory_assets.PICO)
+        ours = agent_memory_assets.asset_version("review.css")
+        # Pico first, so review.css wins every tie.
+        self.assertRegex(
+            head,
+            re.escape(f'<link rel="stylesheet" href="/assets/pico.jade.min.css?v={pico}">')
+            + r"\s*"
+            + re.escape(f'<link rel="stylesheet" href="/assets/review.css?v={ours}">'),
+        )
+        self.assertIn(f'<script src="/assets/review.js?v={agent_memory_assets.asset_version("review.js")}"></script>', self.page)
+        self.assertNotIn("<style", self.page)
+        self.assertNotRegex(self.page, r"<script>")
+        self.assertNotRegex(self.page, r"https?://[^\"']*\.(css|js)\b")
+
+    def test_it_declares_both_colour_schemes_and_a_viewport(self):
+        self.assertIn('<meta name="color-scheme" content="light dark">', self.page)
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', self.page)
+        self.assertIn('<main class="container">', self.page)
+
+    def test_a_placeholder_in_a_bundle_stays_text(self):
+        # The bundles go in last, so a placeholder in a draft can't pull in the stylesheet links.
+        item = {
+            "session_id": "s1",
+            "tool": "claude-code",
+            "repo": str(ROOT / "no-such-repo"),
+            "started_at": "2026-11-01T00:00:00+00:00",
+            "ended_at": "2026-11-01T01:00:00+00:00",
+            "draft": {"kind": "learning", "domain": "code", "text": "__STYLES__ and __SCRIPT__"},
+            "last_assistant_message": "",
+        }
+        page = self.cli.render_page([item], True)
+        self.assertIn(html.escape("__STYLES__ and __SCRIPT__"), page)
+        self.assertEqual(page.count('<link rel="stylesheet"'), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

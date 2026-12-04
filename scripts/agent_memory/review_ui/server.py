@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
+import agent_memory_assets
 import server_client
 
 from agent_memory import approval, delivery, inbox, runtime
@@ -27,6 +28,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_asset(self, name):
+        """One of the packaged review files, by exact name. The name never becomes a path."""
+        if name not in agent_memory_assets.REVIEW_ASSETS:
+            self._send(404, "not found", "text/plain; charset=utf-8")
+            return
+        data = agent_memory_assets.asset_bytes(name)
+        self.send_response(200)
+        self.send_header("Content-Type", agent_memory_assets.REVIEW_ASSETS[name])
+        self.send_header("Content-Length", str(len(data)))
+        # The page links each file with ?v=<content hash>, so a cached copy is never stale.
+        self.send_header("Cache-Control", "max-age=31536000, immutable")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
@@ -54,7 +70,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._send(403, "localhost only")
             return
-        query = parse_qs(urlparse(self.path).query)
+        url = urlparse(self.path)
+        if url.path.startswith("/assets/"):
+            self._send_asset(url.path[len("/assets/") :])
+            return
+        if url.path != "/":
+            # /favicon.ico and the like: without this, each built the whole page, whoami included.
+            self._send(404, "not found", "text/plain; charset=utf-8")
+            return
+        query = parse_qs(url.query)
         include_all = query.get("all", ["0"])[0] == "1"
         done = query.get("done", [""])[0]
         sent_to = query.get("to", [""])[0]

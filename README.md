@@ -215,6 +215,8 @@ Noncommercial use is free under the [PolyForm Noncommercial License 1.0.0](LICEN
 
 Required Notice: Copyright (c) 2026 Miguel Porcar (https://github.com/roune/agent-memory)
 
+The review page's stylesheet, [Pico CSS](https://picocss.com) 2.1.1, is vendored unedited under the [MIT License](scripts/agent_memory_assets/pico.LICENSE.md).
+
 ## Where to read next
 
 - [docs/context.md](docs/context.md) — decisions already made.
