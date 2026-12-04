@@ -310,6 +310,105 @@ class ReviewPageTest(Base):
         self.assertIn('data-long-note aria-live="polite">This text is long', form)
 
 
+class ReviewQueueGitCallsTest(Base):
+    """The page's queue runs git once per repo and per unpinned bundle, never once per commit.
+
+    35 land bundles took about 23 s per load when offered() checked every
+    commit since each bundle's start with git merge-base.
+    """
+
+    BUNDLES = 12
+
+    def setUp(self):
+        super().setUp()
+        saved = os.environ.get("AGENT_MEMORY_DIR")
+        self.addCleanup(
+            lambda: os.environ.pop("AGENT_MEMORY_DIR", None)
+            if saved is None
+            else os.environ.__setitem__("AGENT_MEMORY_DIR", saved)
+        )
+        os.environ["AGENT_MEMORY_DIR"] = str(self.store)
+        # init is dated 1999 and main's other commits 2001; a commit made in 2005 is only on feature.
+        env = dict(os.environ, GIT_AUTHOR_DATE="1999-01-01T00:00:00+00:00", GIT_COMMITTER_DATE="1999-01-01T00:00:00+00:00")
+        subprocess.run(
+            ["git", "commit", "-q", "--amend", "--allow-empty", "--no-edit", "--reset-author"],
+            cwd=self.repo, env=env, check=True, capture_output=True,
+        )
+        for index in range(self.BUNDLES):
+            self.commit(f"landed {index}", "2001-01-01T00:00:00+00:00")
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("only on feature", "2005-01-01T00:00:00+00:00")
+        self.git("checkout", "-q", "main")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def commit(self, message, when):
+        env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", message], cwd=self.repo, env=env, check=True, capture_output=True
+        )
+
+    def file(self, session_id, pinned, started_at="2000-01-01T00:00:00+00:00"):
+        bundle = {
+            "tool": "claude-code",
+            "session_id": session_id,
+            "repo": str(self.repo),
+            "started_at": started_at,
+            "ended_at": started_at,
+            "pinned": pinned,
+            "git": {"paths": []},
+            "draft": {"kind": "learning", "domain": "code", "text": "t"},
+        }
+        folder = self.store / "inbox" / "claude-code" / session_id
+        folder.mkdir(parents=True)
+        (folder / "bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
+
+    def offered(self, include_all=False):
+        module = load_module("agent_memory_queue_git_calls_test")
+        calls = []
+        real = module.git
+
+        def counting(command, cwd):
+            calls.append(command[1] if command[0] == "git" else command[0])
+            return real(command, cwd)
+
+        module.git = counting
+        items = module.offered(include_all)
+        return sorted(item["session_id"] for item in items), calls
+
+    def test_pinned_bundles_need_no_git(self):
+        for index in range(self.BUNDLES):
+            self.file(f"s{index:02}", pinned=True)
+        shown, calls = self.offered()
+        self.assertEqual(len(shown), self.BUNDLES)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.offered(include_all=True)[1], [])
+
+    def test_unpinned_bundles_run_one_log_each_and_one_branch_lookup(self):
+        for index in range(self.BUNDLES):
+            self.file(f"s{index:02}", pinned=False)
+        # Nothing has landed on main since this one started, so the default queue hides it.
+        self.file("later", pinned=False, started_at="2010-01-01T00:00:00+00:00")
+        shown, calls = self.offered()
+        self.assertEqual(shown, [f"s{index:02}" for index in range(self.BUNDLES)])
+        self.assertEqual(calls.count("log"), self.BUNDLES + 1)
+        self.assertNotIn("merge-base", calls)
+        # default_branch, once for the repo: symbolic-ref (no origin/HEAD here), then show-ref.
+        self.assertEqual(len(calls) - calls.count("log"), 2)
+        self.assertEqual(sorted(self.offered(include_all=True)[0]), sorted(shown + ["later"]))
+
+    def test_a_commit_only_on_another_branch_does_not_land(self):
+        # Started after main's last commit and before the feature commit.
+        self.file("feature-only", pinned=False, started_at="2003-01-01T00:00:00+00:00")
+        shown, _calls = self.offered()
+        self.assertEqual(shown, [])
+        module = load_module("agent_memory_feature_only_test")
+        [bundle] = module.bundles()
+        self.assertEqual(module.landed(bundle), [])
+        self.assertEqual([c["subject"] for c in module.candidate_commits(bundle)], ["only on feature"])
+
+
 def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
