@@ -79,6 +79,7 @@ Pico is the reset, the form normalisation, dark mode, `aria-busy` and tooltips. 
   | `button[type=submit]` is full width, at (0,1,1) | Approve and Reject filled the footer | `.bundle > footer button` sets `width: auto` |
   | `body>header` gets `padding-block: var(--pico-block-spacing-vertical)`, at (0,0,2) | The sticky bar was 24px taller, and the jump to a bundle would have hidden its header under it | `.bar { padding-block: 0 }`; each bundle's `scroll-margin-top` clears the bar with its done line |
   | `code` is `inline-block`, at (0,0,1) | A long "Files as" id vanished whole behind an ellipsis | `.note .files code { display: inline }` |
+  | `fieldset` has `margin-bottom: var(--pico-spacing)` | Kind's reason sat twice as far below it as Domain sat below Kind | `.seg { margin: 0 }`, at (0,1,0); the side column's gap spaces the controls |
 
   Chrome also doesn't lay out a `<details>` element's children as grid items, so fields inside one sit in a `div`.
 

@@ -231,7 +231,12 @@ def render_page(items, include_all, status=None, done="", sent_to="", counts=Non
     if not items:
         body = "<p>Nothing to review.</p>"
     else:
-        body = "\n".join(bundle.render_bundle(item, status) for item in items)
+        # Each form names the bundle after it, so the page opens there after an Approve or Reject
+        # without another offered(), which would run git for every unpinned bundle.
+        anchors = [bundle.bundle_anchor(item) for item in items] + [""]
+        body = "\n".join(
+            bundle.render_bundle(item, status, include_all, anchors[index + 1]) for index, item in enumerate(items)
+        )
     # After the bundles: rendering them asks each server they go to, and the chips show those.
     parts = {
         "STYLES": stylesheet_links(),

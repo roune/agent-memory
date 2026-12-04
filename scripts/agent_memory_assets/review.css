@@ -400,8 +400,8 @@ article.bundle {
 }
 
 .label,
-.side > label,
-.pick legend {
+.pick legend,
+.seg legend {
   display: block;
   margin: 0 0 0.375rem;
   font-size: var(--t-xs);
@@ -414,10 +414,91 @@ article.bundle {
   font-variant-numeric: tabular-nums;
 }
 
-.side > label > select {
-  margin: 0.25rem 0 0;
+/* Kind and Domain: radios on a neutral track, the chosen one raised on the surface.
+   Each Kind carries its hue as a dot, and nowhere else. */
+/* Pico's fieldset adds a bottom margin at (0,0,1); the side column's gap spaces it. */
+.seg {
+  margin: 0;
+}
+
+.seg > div {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--track);
+}
+
+/* The radio stays in the page for the keyboard and screen readers; its label is the control.
+   Pico's [type=radio] sizes and draws it at (0,1,0), and its disabled opacity is (0,2,1). */
+.seg input[type=radio],
+.seg input[type=radio]:disabled {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+}
+
+/* Pico's [type=radio] ~ label, at (0,1,1), and its :not(:last-of-type) margin, at (0,2,1). */
+.seg [type=radio] ~ label,
+.seg [type=radio] ~ label:not(:last-of-type) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.25rem 0.375rem;
+  border-radius: 6px;
   font-size: var(--t-sm);
+  color: var(--pico-muted-color);
+  white-space: nowrap;
+}
+
+.seg [type=radio] ~ label:hover {
   color: var(--pico-color);
+}
+
+.seg [type=radio]:checked + label {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.06);
+  color: var(--pico-h1-color);
+  font-weight: 600;
+}
+
+.seg [type=radio]:focus-visible + label {
+  outline: 2px solid var(--pico-primary-focus);
+  outline-offset: 0;
+}
+
+.seg [type=radio]:disabled + label {
+  color: var(--faint);
+  cursor: not-allowed;
+}
+
+.seg .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--k);
+}
+
+.seg [type=radio]:disabled + label .dot {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--faint);
+}
+
+.k-change { --k: var(--change); }
+.k-learning { --k: var(--learning); }
+.k-decision { --k: var(--decision); }
+
+.hint {
+  margin: -0.5rem 0 0;
+  font-size: var(--t-xs);
+  color: var(--pico-muted-color);
 }
 
 /* The source: commits are a quiet list, where the subject is the content and the SHA an id. */

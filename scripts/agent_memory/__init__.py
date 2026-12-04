@@ -236,6 +236,7 @@ from agent_memory.review_ui import (  # noqa: E402
 )
 from agent_memory.review_ui.bundle import (  # noqa: E402
     LONG_TEXT_CHARS,
+    NOTE_LABELS,
     bundle_anchor,
     home_field,
     identity_fields,

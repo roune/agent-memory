@@ -125,6 +125,10 @@ class ReviewScriptTest(unittest.TestCase):
         script = (ASSETS / "review.js").read_text(encoding="utf-8")
         self.assertIn('querySelectorAll("textarea[data-long-chars]")', script)
         self.assertIn('querySelectorAll("select[data-send-to]")', script)
+        # R3: Kind is radios, and a submit shows Pico's spinner.
+        self.assertIn("input[name=kind]:checked", script)
+        self.assertNotIn("select[name=kind]", script)
+        self.assertIn('setAttribute("aria-busy", "true")', script)
         self.assertNotIn("fetch(", script)
         self.assertNotIn("XMLHttpRequest", script)
 

@@ -136,12 +136,21 @@ def identity_fields(status, iden, remote="", url=None, token=None):
     )
 
 
-# The note's label follows Kind. R3's page script changes it with Kind.
+# The note's label follows Kind: each Kind radio carries its label, and the page script swaps it in.
 NOTE_LABELS = {
     "change": "What this change was for",
     "learning": "What was learned",
     "decision": "What was decided, and why",
 }
+
+
+KIND_NAMES = {"change": "Change", "learning": "Learning", "decision": "Decision"}
+
+
+DOMAIN_NAMES = {"code": "Code", "architecture": "Architecture", "operations": "Operations"}
+
+
+NO_CHANGE = "No commit yet, so this can't be a change."
 
 
 TOOL_NAMES = {
@@ -274,7 +283,7 @@ def render_source(item, commits, draft, land_meta):
             '<p class="how">A change stores the context of the commit you pick. The diff stays in git.</p>'
         )
     else:
-        blocks.append('<p class="how">No commit yet. A change needs one. The working tree diff stays in git.</p>')
+        blocks.append('<p class="how">No commit yet. The working tree diff stays in git.</p>')
     hidden = item.get("hidden")
     if hidden:
         blocks.append(f'<p class="how">{html.escape(hidden["keep_hint"])} <code>{html.escape(hidden["keep"])}</code></p>')
@@ -313,13 +322,14 @@ def render_filed_under(status, iden, remote, occurred, choices):
         return html.escape(value) if value else f'<span class="missing">{blank}</span>'
 
     rows = [
-        ("Org", shown(values["org"])),
-        ("Team", shown(values["team"])),
-        ("Person", shown(values["person"])),
-        ("Repo", shown(remote)),
-        ("When", shown(readable_time(occurred) if occurred else "")),
+        ("Org", "org", shown(values["org"])),
+        ("Team", "team", shown(values["team"])),
+        ("Person", "person", shown(values["person"])),
+        ("Repo", "remote_repo", shown(remote)),
+        ("When", "occurred_at", shown(readable_time(occurred) if occurred else "")),
     ]
-    summary = "".join(f"<span>{key}</span><span>{value}</span>" for key, value in rows)
+    # data-kv names the input each value comes from: the page script refreshes it from there.
+    summary = "".join(f'<span>{key}</span><span data-kv="{name}">{value}</span>' for key, name, value in rows)
     who_fields = (
         identity_blocks(status, iden, remote, choices)
         if choices
@@ -374,7 +384,36 @@ def render_footer(status, anchor, remote, choices):
     )
 
 
-def render_bundle(item, status):
+def segmented(anchor, name, legend, names, checked, off=(), why=""):
+    """Kind or Domain: a fieldset of radios on a track. A choice in off is disabled, and why says so under it."""
+    why_id = f"{anchor}-{name}-why"
+    rows = []
+    for value, shown in names.items():
+        radio_id = f"{anchor}-{name}-{value}"
+        state = (" checked" if value == checked else "") + (" disabled" if value in off else "")
+        if name == "kind":
+            extra = f' data-note="{html.escape(NOTE_LABELS[value])}"'
+            label = f'<label class="k-{value}" for="{radio_id}"><span class="dot"></span>{html.escape(shown)}</label>'
+        else:
+            extra = ""
+            label = f'<label for="{radio_id}">{html.escape(shown)}</label>'
+        rows.append(f'<input type="radio" name="{name}" id="{radio_id}" value="{value}"{state}{extra}>{label}')
+    described = f' aria-describedby="{why_id}"' if why else ""
+    hint = f'\n<p class="hint" id="{why_id}">{html.escape(why)}</p>' if why else ""
+    return (
+        f'<fieldset class="seg"{described}>\n<legend>{legend}</legend>\n<div>\n'
+        + "\n".join(rows)
+        + f"\n</div>\n</fieldset>{hint}"
+    )
+
+
+def form_action(path, include_all, next_anchor):
+    """/approve or /reject, keeping the tab, and naming the bundle the page should open at afterwards."""
+    query = (["all=1"] if include_all else []) + ([f"next={next_anchor}"] if next_anchor else [])
+    return path + ("?" + "&amp;".join(query) if query else "")
+
+
+def render_bundle(item, status, include_all=False, next_anchor=""):
     sid = html.escape(item["session_id"])
     tool = html.escape(item.get("tool") or "")
     anchor = bundle_anchor(item)
@@ -385,6 +424,7 @@ def render_bundle(item, status):
         commits = [{"sha": c.get("sha", ""), "subject": c.get("subject", "")} for c in land_meta["commits"] if c.get("sha")]
     else:
         commits = inbox.candidate_commits(item)
+    # A change stores a commit: without one, Change shows disabled, with the reason.
     kinds = runtime.KINDS if commits else tuple(name for name in runtime.KINDS if name != "change")
     draft_kind = draft.get("kind")
     if draft_kind in kinds:
@@ -406,7 +446,7 @@ def render_bundle(item, status):
     )
     return f"""<article class="bundle" id="{anchor}" aria-labelledby="{anchor}-h">
 {render_header(item, anchor, remote)}
-<form id="approve-{anchor}" method="post" action="/approve">
+<form id="approve-{anchor}" method="post" action="{form_action("/approve", include_all, next_anchor)}">
 <input type="hidden" name="session_id" value="{sid}">
 <input type="hidden" name="tool" value="{tool}">
 <div class="sheet">
@@ -415,14 +455,14 @@ def render_bundle(item, status):
 {render_note(anchor, kind, draft, files_as)}
 </div>
 <div class="side">
-<label>Kind <select name="kind">{select_options(kinds, kind)}</select></label>
-<label>Domain <select name="domain">{select_options(runtime.DOMAINS, domain)}</select></label>
+{segmented(anchor, "kind", "Kind", KIND_NAMES, kind, () if commits else ("change",), "" if commits else NO_CHANGE)}
+{segmented(anchor, "domain", "Domain", DOMAIN_NAMES, domain)}
 {filed}
 {render_linked()}
 </div>
 </div>
 </form>
-<form id="reject-{anchor}" method="post" action="/reject">
+<form id="reject-{anchor}" method="post" action="{form_action("/reject", include_all, next_anchor)}">
 <input type="hidden" name="session_id" value="{sid}">
 <input type="hidden" name="tool" value="{tool}">
 </form>
