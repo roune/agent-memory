@@ -22,6 +22,8 @@ AGENT_MEMORY_PUBLIC_URL               the server's https origin, no path; its
 AGENT_MEMORY_OIDC_ISSUER              e.g. https://accounts.google.com
 AGENT_MEMORY_OIDC_CLIENT_ID           the app the admin registered
 AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE  a file holding its secret, never the secret
+AGENT_MEMORY_EMA_ISSUER               turns on Okta zero-touch (the ID-JAG grant);
+                                      must equal AGENT_MEMORY_OIDC_ISSUER
 
 The embedder comes from AGENT_MEMORY_EMBEDDER and AGENT_MEMORY_EMBED_MODEL,
 read by embedder.config_from_env().
@@ -67,6 +69,7 @@ class Settings:
     oidc_issuer: str = ""
     oidc_client_id: str = ""
     oidc_client_secret_file: str = ""
+    ema_issuer: str = ""
     fts_fallback: bool = True
 
     @property
@@ -85,6 +88,10 @@ class Settings:
     def signin_on(self):
         return bool(self.oidc_issuer)
 
+    @property
+    def ema_on(self):
+        return bool(self.ema_issuer)
+
     def client_secret(self):
         """The provider app's secret, read from its file each time, never kept in the environment."""
         return Path(self.oidc_client_secret_file).read_text(encoding="utf-8").strip()
@@ -92,7 +99,7 @@ class Settings:
     def signin_problems(self):
         """What stops sign-in from starting, one line each; empty when it can start or is off."""
         if not self.signin_on:
-            return []
+            return ["AGENT_MEMORY_EMA_ISSUER needs sign-in: set AGENT_MEMORY_OIDC_ISSUER too"] if self.ema_on else []
         problems = []
         if self.auth_off:
             problems.append("AGENT_MEMORY_OIDC_ISSUER needs auth on; unset AGENT_MEMORY_AUTH=off")
@@ -103,6 +110,11 @@ class Settings:
             problems.extend(url_problems("AGENT_MEMORY_PUBLIC_URL", self.public_url, path_ok=False))
         if not self.oidc_client_id:
             problems.append("AGENT_MEMORY_OIDC_CLIENT_ID is required for sign-in")
+        if self.ema_on and self.ema_issuer != self.oidc_issuer:
+            # An ID-JAG's (iss, sub) must be the one a sign-in bound to a member.
+            problems.append(
+                f"AGENT_MEMORY_EMA_ISSUER must equal AGENT_MEMORY_OIDC_ISSUER ({self.oidc_issuer}), not {self.ema_issuer}"
+            )
         if not self.oidc_client_secret_file:
             problems.append("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE is required for sign-in")
         else:
@@ -146,6 +158,7 @@ class Settings:
             oidc_issuer=(environ.get("AGENT_MEMORY_OIDC_ISSUER") or "").strip(),
             oidc_client_id=(environ.get("AGENT_MEMORY_OIDC_CLIENT_ID") or "").strip(),
             oidc_client_secret_file=(environ.get("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE") or "").strip(),
+            ema_issuer=(environ.get("AGENT_MEMORY_EMA_ISSUER") or "").strip(),
             fts_fallback=_bool_env(environ.get("AGENT_MEMORY_FTS_FALLBACK"), default=True),
         )
 

@@ -45,6 +45,7 @@ then, before any code.
 
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import re
@@ -56,6 +57,8 @@ from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+
+from store_core import StoreError
 
 from agent_memory_server import auth, browser_session, client_documents, clients, grants, members, oauth_store, oidc, pages
 from agent_memory_server.client_documents import DocumentError, is_client_id_url, redirect_registered
@@ -84,6 +87,9 @@ SETUP_LIFETIME = "365d"
 PURPOSES = ("login", "setup")
 MCP_PATH = "/mcp"
 MCP_SCOPES = ("read",)
+# Okta zero-touch (S5): the RFC 7523 grant that carries an ID-JAG, advertised as the ID-JAG profile.
+JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+ID_JAG_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
 # An MCP client's access token. Refresh tokens come with S3b; until then the client signs in again.
 ACCESS_FOR = timedelta(hours=1)
 # Why grants.issue refused, when something ended the sign-in while its token was being made.
@@ -749,6 +755,8 @@ def routes(settings, store, provider, documents=None):
                 answer = await code_grant(form, client)
             elif form.get("grant_type") == "refresh_token" and client is not None:
                 answer = await refresh_grant(form, client)
+            elif form.get("grant_type") == JWT_BEARER and settings.ema_on:
+                answer = await assertion_grant(form, client)
             else:
                 raise OAuthError("unsupported_grant_type", "grant_type is authorization_code, or refresh_token for an MCP client")
         except OAuthError as error:
@@ -883,6 +891,79 @@ def routes(settings, store, provider, documents=None):
             {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes), "refresh_token": issued[0]}, expires_at
         )
 
+    async def assertion_grant(form, client):
+        """Okta zero-touch: an ID-JAG from the organization's provider, for a one-hour read token for /mcp.
+
+        Only a confidential client an owner registered may present one, as
+        the MCP SDK requires. The person must have signed in once, so their
+        provider account is bound to a member. No refresh token: the client
+        asks the provider for a new ID-JAG.
+        """
+        if client is None or not client.confidential or client.kind != "registered":
+            raise OAuthError("unauthorized_client", "the jwt-bearer grant needs a confidential client an owner registered")
+        if "resource" in form and resource_of(client.client_id, form["resource"]) is None:
+            raise OAuthError("invalid_target", f"an MCP client may ask only for {mcp_resource}")
+
+        async def refuse(reason, description, error="invalid_grant"):
+            await run_in_threadpool(
+                members.record, store, "", "id_jag_refused", client.client_id, {"reason": reason, "message": description}
+            )
+            raise OAuthError(error, description)
+
+        try:
+            claims = await run_in_threadpool(provider.verify_id_jag, form.get("assertion"), issuer, mcp_resource, client.client_id)
+        except oidc.ProviderError as error:
+            log.warning("id-jag: %s", error)
+            raise OAuthError("temporarily_unavailable", "the sign-in provider can't be reached") from None
+        except oidc.InvalidToken as error:
+            log.warning("id-jag refused: %s%s", error, error.clock_note)
+            await refuse(error.reason, str(error))
+        if claims.get("scope") is not None and "read" not in claims["scope"].split():
+            await refuse("scope", "the assertion doesn't grant read", error="invalid_scope")
+        member, why = await run_in_threadpool(members.member_by_identity, store, provider.issuer, claims["sub"])
+        if why == "unbound":
+            await refuse("unbound", "this person hasn't signed in to this server yet; sign in once in the browser")
+        if why == "retired":
+            await refuse("retired", "this provider account was replaced by another; sign in with the new one")
+        if member is None or member.status != "active":
+            await refuse("not_member", "this person is not an active member of this server")
+        org = await server_org()
+        expires_at = access_ends(None)
+        token_id, secret = await run_in_threadpool(
+            lambda: store.create_token(
+                member.person,
+                org,
+                member.team,
+                MCP_SCOPES,
+                allowed_teams=member.other_teams,
+                label=client_label(client),
+                expires_at=expires_at,
+                resource=MCP_PATH,
+                source="oauth",
+                # As a refresh adds none: one an hour per person would fill the log.
+                audit=False,
+            )
+        )
+        # Kept until the assertion ends, with the leeway it was checked with.
+        seen_until = auth.stamp(datetime.fromtimestamp(claims["exp"] + oidc.LEEWAY, timezone.utc))
+        try:
+            refused = await run_in_threadpool(
+                grants.spend_assertion, store, claims["jti"], seen_until, token_id, client.client_id, member.person
+            )
+        except StoreError:
+            # Not linked to its client, so a block couldn't reach it: it goes now.
+            with contextlib.suppress(StoreError):
+                await run_in_threadpool(store.revoke_token, token_id, "oauth")
+            raise
+        if refused == "replay":
+            await refuse("replay", "this assertion was already used")
+        if refused == "client":
+            await refuse("client", "this client was blocked or removed", error="unauthorized_client")
+        if refused is not None:
+            await refuse("revoked", "this person was signed out or removed meanwhile")
+        await run_in_threadpool(clients.used, store, client.client_id)
+        return with_expiry({"access_token": secret, "token_type": "Bearer", "scope": " ".join(MCP_SCOPES)}, expires_at)
+
     async def active_member(person):
         member = await run_in_threadpool(members.member_by_person, store, person)
         if member is None or member.status != "active":
@@ -990,6 +1071,9 @@ def routes(settings, store, provider, documents=None):
         }
         if (await run_in_threadpool(members.settings, store))["registration"] == "on":
             found["registration_endpoint"] = issuer + "/oauth/register"
+        if settings.ema_on:
+            found["grant_types_supported"].append(JWT_BEARER)
+            found["authorization_grant_profiles_supported"] = [ID_JAG_PROFILE]
         return JSONResponse(found)
 
     registrations = deque()

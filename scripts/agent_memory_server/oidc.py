@@ -16,6 +16,13 @@ Checks, as the plan lists them under "At every sign-in":
 
 members.admit applies the rest: email_verified, the domain, membership, the
 person name and the role.
+
+Okta zero-touch (S5): verify_id_jag checks an ID-JAG, an assertion the same
+provider signed for a client to trade at the token endpoint, against the
+same keys: typ oauth-id-jag+jwt (or with application/ in front); iss; a
+sub; aud equal to this server's issuer alone; resource, when there is one,
+naming its /mcp; client_id equal to the client that presents it; exp, and no more than ID_JAG_MAX_SECONDS ahead; iat; and
+a jti, whose single use the token endpoint enforces.
 """
 
 import base64
@@ -43,6 +50,11 @@ CONFIGURATION_TTL = 86400
 TIMEOUT = 10
 MAX_BYTES = 1 << 20
 REQUIRED_CLAIMS = ("iss", "aud", "sub", "exp", "iat")
+ID_JAG_TYPE = "oauth-id-jag+jwt"
+ID_JAG_CLAIMS = ("iss", "aud", "sub", "exp", "iat", "jti", "client_id")
+# An ID-JAG is for an exchange right away: one that lasts longer is refused.
+ID_JAG_MAX_SECONDS = 600
+MAX_JTI = 255
 
 
 class ProviderError(Exception):
@@ -92,10 +104,10 @@ def fetch_json(url, data=None, headers=None):
         raise ProviderError(f"{url} did not answer JSON") from None
 
 
-def _number(claims, name):
+def _number(claims, name, what="the ID token"):
     value = claims.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InvalidToken("claims", f"the ID token's {name} is not a number")
+        raise InvalidToken("claims", f"{what}'s {name} is not a number")
     return value
 
 
@@ -173,52 +185,62 @@ class Provider:
                 return next(iter(self._keys.values()))
         raise InvalidToken("kid", f"the provider has no signing key {kid!r}")
 
-    def verify_id_token(self, token, nonce):
-        """The ID token's claims, after every check. Raises InvalidToken, or ProviderError."""
+    def _verified(self, token, audience, required, what, aud_words):
+        """The claims of a JWT this provider signed, for audience: the signature, alg, iss, aud and times.
+
+        what names the token in messages ("the ID token", "the assertion").
+        """
         if not isinstance(token, str) or not token:
-            raise InvalidToken("missing", "the provider sent no ID token")
+            raise InvalidToken("missing", f"{what} wasn't sent")
         try:
             header = jwt.get_unverified_header(token)
         except jwt.PyJWTError:
-            raise InvalidToken("malformed", "the ID token is not a JWT") from None
+            raise InvalidToken("malformed", f"{what} is not a JWT") from None
         algorithm = header.get("alg")
         if algorithm not in ALGORITHMS:
-            raise InvalidToken("alg", f"the ID token is signed with {algorithm!r}; only RS256 and ES256 are accepted")
+            raise InvalidToken("alg", f"{what} is signed with {algorithm!r}; only RS256 and ES256 are accepted")
         key_type, key_algorithm, key = self._key(header.get("kid"))
         if KEY_TYPES[algorithm] != key_type or key_algorithm not in (None, algorithm):
-            raise InvalidToken("alg", f"the ID token's {algorithm} doesn't match its key")
+            raise InvalidToken("alg", f"{what}'s {algorithm} doesn't match its key")
         try:
             claims = jwt.decode(
                 token,
                 key.key,
                 algorithms=[algorithm],
-                audience=self.client_id,
+                audience=audience,
                 issuer=self.issuer,
                 options={
-                    "require": list(REQUIRED_CLAIMS),
+                    "require": list(required),
                     "verify_exp": False,
                     "verify_iat": False,
                     "verify_nbf": False,
                 },
             )
         except jwt.InvalidSignatureError:
-            raise InvalidToken("signature", "the ID token's signature doesn't verify") from None
+            raise InvalidToken("signature", f"{what}'s signature doesn't verify") from None
         except jwt.InvalidAudienceError:
-            raise InvalidToken("aud", "the ID token is for another client (aud)") from None
+            raise InvalidToken("aud", f"{what} is for {aud_words} (aud)") from None
         except jwt.InvalidIssuerError:
-            raise InvalidToken("iss", "the ID token is from another issuer (iss)") from None
+            raise InvalidToken("iss", f"{what} is from another issuer (iss)") from None
         except jwt.MissingRequiredClaimError as error:
-            raise InvalidToken("claims", f"the ID token has no {error.claim}") from None
+            raise InvalidToken("claims", f"{what} has no {error.claim}") from None
         except jwt.PyJWTError as error:
-            raise InvalidToken("invalid", f"the ID token can't be used: {error}") from None
+            raise InvalidToken("invalid", f"{what} can't be used: {error}") from None
         now = self._clock()
-        note = f" (the server's clock reads {now - _number(claims, 'iat'):+.0f} s from the token's iat)"
-        if now > _number(claims, "exp") + LEEWAY:
-            raise InvalidToken("expired", "the ID token has expired", note)
-        if _number(claims, "iat") > now + LEEWAY:
-            raise InvalidToken("iat", "the ID token was issued in the future; check the server's clock", note)
-        if "nbf" in claims and _number(claims, "nbf") > now + LEEWAY:
-            raise InvalidToken("nbf", "the ID token is not valid yet", note)
+        note = f" (the server's clock reads {now - _number(claims, 'iat', what):+.0f} s from the token's iat)"
+        if now > _number(claims, "exp", what) + LEEWAY:
+            raise InvalidToken("expired", f"{what} has expired", note)
+        if _number(claims, "iat", what) > now + LEEWAY:
+            raise InvalidToken("iat", f"{what} was issued in the future; check the server's clock", note)
+        if "nbf" in claims and _number(claims, "nbf", what) > now + LEEWAY:
+            raise InvalidToken("nbf", f"{what} is not valid yet", note)
+        return header, claims
+
+    def verify_id_token(self, token, nonce):
+        """The ID token's claims, after every check. Raises InvalidToken, or ProviderError."""
+        if not isinstance(token, str) or not token:
+            raise InvalidToken("missing", "the provider sent no ID token")
+        _, claims = self._verified(token, self.client_id, REQUIRED_CLAIMS, "the ID token", "another client")
         audiences = [claims["aud"]] if isinstance(claims["aud"], str) else list(claims["aud"])
         azp = claims.get("azp")
         if azp is not None and azp != self.client_id:
@@ -233,6 +255,44 @@ class Provider:
             or not hmac.compare_digest(sent.encode("utf-8"), nonce.encode("utf-8"))
         ):
             raise InvalidToken("nonce", "the ID token's nonce doesn't match this sign-in")
+        return claims
+
+    def verify_id_jag(self, token, audience, resource, client_id):
+        """An ID-JAG's claims, after every check but the jti's single use. Raises InvalidToken, or ProviderError.
+
+        audience is this server's issuer, resource its /mcp, and client_id the
+        client that presented the assertion and authenticated.
+        """
+        what = "the assertion"
+        if not isinstance(token, str) or not token:
+            raise InvalidToken("missing", "no assertion was sent")
+        try:
+            typ = jwt.get_unverified_header(token).get("typ")
+        except jwt.PyJWTError:
+            raise InvalidToken("malformed", f"{what} is not a JWT") from None
+        # RFC 7515 4.1.9: a typ without a slash is short for application/ and it.
+        if not isinstance(typ, str) or typ.lower() not in (ID_JAG_TYPE, "application/" + ID_JAG_TYPE):
+            raise InvalidToken("typ", f"{what}'s typ is {typ!r}, not {ID_JAG_TYPE}")
+        _, claims = self._verified(token, audience, ID_JAG_CLAIMS, what, "another server")
+        if claims["aud"] != audience and claims["aud"] != [audience]:
+            raise InvalidToken("aud", f"{what} names other audiences beside this server (aud)")
+        if not isinstance(claims["sub"], str) or not claims["sub"]:
+            raise InvalidToken("sub", f"{what} has no sub")
+        if claims["client_id"] != client_id:
+            raise InvalidToken("client_id", f"{what} was issued to another client (client_id)")
+        # Optional in the draft, one or a list; the token is for /mcp either way.
+        named = claims.get("resource", resource)
+        named = named if isinstance(named, list) else [named]
+        if not any(isinstance(item, str) and item.rstrip("/") == resource.rstrip("/") for item in named):
+            raise InvalidToken("resource", f"{what} is for another resource; this server's is {resource}")
+        if _number(claims, "exp", what) > self._clock() + ID_JAG_MAX_SECONDS + LEEWAY:
+            raise InvalidToken("exp", f"{what} lasts longer than {ID_JAG_MAX_SECONDS // 60} minutes")
+        jti = claims["jti"]
+        if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI:
+            raise InvalidToken("jti", f"{what}'s jti must be text of at most {MAX_JTI} characters")
+        scope = claims.get("scope")
+        if scope is not None and not isinstance(scope, str):
+            raise InvalidToken("scope", f"{what}'s scope isn't text")
         return claims
 
     def exchange_code(self, code, redirect_uri, verifier, client_secret):
