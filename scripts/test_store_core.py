@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """store_core.Store on a plain path, and the laptop wrappers that resolve one."""
 
+import gc
 import importlib.util
 import os
+import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -55,6 +59,7 @@ class StoreOnAPathTest(unittest.TestCase):
         os.environ.pop("AGENT_MEMORY_DIR", None)
         self.path = Path(self.tmp.name) / "server" / "memories.sqlite"
         self.store = store_core.Store(self.path)
+        self.addCleanup(self.store.close)
 
     def tearDown(self):
         for name, value in self.saved.items():
@@ -110,6 +115,138 @@ class StoreOnAPathTest(unittest.TestCase):
         self.store.save_approved(document("1"))
         self.store.save_approved(document("2", supersedes="tester-learning-1"))
         self.assertEqual(self.store.get_memory("tester-learning-1")["superseded_by"], "tester-learning-2")
+
+    def test_schema_initializes_once_and_pragmas_are_applied(self):
+        with mock.patch("store_core.ensure_schema", wraps=store_core.ensure_schema) as spy:
+            self.store.save_approved(document("1"))
+            self.store.save_approved(document("2"))
+            self.assertEqual(len(self.store.query_memories()), 2)
+            self.assertIsNotNone(self.store.get_memory("tester-learning-1"))
+            self.assertEqual(spy.call_count, 1)
+        with self.store._connection(create=False) as conn:
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], store_core.BUSY_TIMEOUT_MS)
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+
+    def test_connections_are_reused_per_thread_and_closed_cleanly(self):
+        self.store.save_approved(document("1"))
+        with self.store._connection(create=False) as first:
+            first_id = id(first)
+        with self.store._connection(create=False) as second:
+            self.assertEqual(id(second), first_id)
+
+        other_ids = []
+
+        def worker():
+            with self.store._connection(create=False) as conn:
+                other_ids.append(id(conn))
+            with self.store._connection(create=False) as conn:
+                other_ids.append(id(conn))
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        self.assertEqual(len(other_ids), 2)
+        self.assertEqual(other_ids[0], other_ids[1])
+        self.assertNotEqual(other_ids[0], first_id)
+
+        self.store.close()
+        self.assertEqual(len(self.store._handles), 0)
+        # Reopens cleanly after close().
+        self.assertEqual(self.store.get_memory("tester-learning-1")["text"], "a note")
+
+    def test_exiting_worker_thread_closes_and_releases_its_handle(self):
+        self.store.save_approved(document("1"))
+        opened = []
+
+        def worker():
+            with self.store._connection(create=False) as conn:
+                opened.append(conn)
+                conn.execute("SELECT 1").fetchone()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        gc.collect()
+        # Dead thread's handle is finalized and evicted from WeakSet automatically.
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+
+    def test_close_waits_to_retire_active_worker_handle_without_breaking_query(self):
+        self.store.save_approved(document("1", text="safe"))
+        entered = threading.Event()
+        proceed = threading.Event()
+        results = []
+
+        def worker():
+            with self.store._connection(create=False) as conn:
+                entered.set()
+                proceed.wait(5)
+                row = conn.execute("SELECT text FROM memory WHERE id = ?", ("tester-learning-1",)).fetchone()
+                results.append(row["text"])
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(entered.wait(5))
+        # Closing from another thread retires the active handle instead of closing mid-query.
+        self.store.close()
+        proceed.set()
+        thread.join(timeout=5)
+        self.assertEqual(results, ["safe"])
+        self.assertEqual(len(self.store._handles), 0)
+
+    def test_unlink_recreate_and_directory_path_and_error_eviction(self):
+        # Directory at path with create=False returns empty instead of raising FileNotFoundError.
+        dir_store = store_core.Store(Path(self.tmp.name))
+        self.addCleanup(dir_store.close)
+        self.assertEqual(dir_store.query_memories(), [])
+
+        self.store.save_approved(document("1", text="before"))
+        self.store.close()
+        self.path.unlink()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        self.assertIsNone(self.store.get_memory("tester-learning-1"))
+        # Recreating an empty file re-runs schema init even if inode is reused.
+        self.path.touch()
+        self.assertEqual(self.store.query_memories(), [])
+        self.store.save_approved(document("2", text="after"))
+        self.assertEqual(self.store.get_memory("tester-learning-2")["text"], "after")
+
+        # Transient busy/locked OperationalError keeps the healthy handle cached;
+        # structural OperationalError/DatabaseError evicts it.
+        with self.store._connection(create=False) as conn:
+            first_id = id(conn)
+        with self.assertRaises(sqlite3.OperationalError):
+            with self.store._connection(create=False):
+                raise sqlite3.OperationalError("database is locked")
+        with self.store._connection(create=False) as conn:
+            self.assertEqual(id(conn), first_id)
+        with self.assertRaises(sqlite3.DatabaseError):
+            with self.store._connection(create=False):
+                raise sqlite3.DatabaseError("database disk image is malformed")
+        with self.store._connection(create=False) as conn:
+            self.assertNotEqual(id(conn), first_id)
+
+    def test_replacing_sqlite_file_invalidates_cached_connection(self):
+        self.store.save_approved(document("1", text="old"))
+        self.assertEqual(self.store.get_memory("tester-learning-1")["text"], "old")
+
+        replacement = self.path.with_name("replacement.sqlite")
+        other = store_core.Store(replacement)
+        other.save_approved(document("1", text="new"))
+        other.close()
+        os.replace(replacement, self.path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+        self.assertEqual(self.store.get_memory("tester-learning-1")["text"], "new")
+        self.store.close()
 
 
 class LaptopWrapperTest(unittest.TestCase):

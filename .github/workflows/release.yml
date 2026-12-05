@@ -67,7 +67,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.check.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0 AND MIT
+            org.opencontainers.image.licenses=PolyForm-Small-Business-1.0.0 AND MIT
             org.opencontainers.image.title=agent-memory-server
             org.opencontainers.image.description=The agent-memory server: the write API and read-only MCP next to Qdrant.
 
