@@ -19,9 +19,9 @@ person name and the role.
 
 Okta zero-touch (S5): verify_id_jag checks an ID-JAG, an assertion the same
 provider signed for a client to trade at the token endpoint, against the
-same keys: typ oauth-id-jag+jwt; iss; a sub; aud equal to this server's
-issuer alone; resource equal to its /mcp; client_id equal to the client
-that presents it; exp, and no more than ID_JAG_MAX_SECONDS ahead; iat; and
+same keys: typ oauth-id-jag+jwt (or with application/ in front); iss; a
+sub; aud equal to this server's issuer alone; resource, when there is one,
+naming its /mcp; client_id equal to the client that presents it; exp, and no more than ID_JAG_MAX_SECONDS ahead; iat; and
 a jti, whose single use the token endpoint enforces.
 """
 
@@ -51,7 +51,7 @@ TIMEOUT = 10
 MAX_BYTES = 1 << 20
 REQUIRED_CLAIMS = ("iss", "aud", "sub", "exp", "iat")
 ID_JAG_TYPE = "oauth-id-jag+jwt"
-ID_JAG_CLAIMS = ("iss", "aud", "sub", "exp", "iat", "jti", "client_id", "resource")
+ID_JAG_CLAIMS = ("iss", "aud", "sub", "exp", "iat", "jti", "client_id")
 # An ID-JAG is for an exchange right away: one that lasts longer is refused.
 ID_JAG_MAX_SECONDS = 600
 MAX_JTI = 255
@@ -270,7 +270,8 @@ class Provider:
             typ = jwt.get_unverified_header(token).get("typ")
         except jwt.PyJWTError:
             raise InvalidToken("malformed", f"{what} is not a JWT") from None
-        if not isinstance(typ, str) or typ.lower() != ID_JAG_TYPE:
+        # RFC 7515 4.1.9: a typ without a slash is short for application/ and it.
+        if not isinstance(typ, str) or typ.lower() not in (ID_JAG_TYPE, "application/" + ID_JAG_TYPE):
             raise InvalidToken("typ", f"{what}'s typ is {typ!r}, not {ID_JAG_TYPE}")
         _, claims = self._verified(token, audience, ID_JAG_CLAIMS, what, "another server")
         if claims["aud"] != audience and claims["aud"] != [audience]:
@@ -279,7 +280,10 @@ class Provider:
             raise InvalidToken("sub", f"{what} has no sub")
         if claims["client_id"] != client_id:
             raise InvalidToken("client_id", f"{what} was issued to another client (client_id)")
-        if claims["resource"] != resource:
+        # Optional in the draft, one or a list; the token is for /mcp either way.
+        named = claims.get("resource", resource)
+        named = named if isinstance(named, list) else [named]
+        if not any(isinstance(item, str) and item.rstrip("/") == resource.rstrip("/") for item in named):
             raise InvalidToken("resource", f"{what} is for another resource; this server's is {resource}")
         if _number(claims, "exp", what) > self._clock() + ID_JAG_MAX_SECONDS + LEEWAY:
             raise InvalidToken("exp", f"{what} lasts longer than {ID_JAG_MAX_SECONDS // 60} minutes")

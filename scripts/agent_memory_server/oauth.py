@@ -45,6 +45,7 @@ then, before any code.
 
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import re
@@ -56,6 +57,8 @@ from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+
+from store_core import StoreError
 
 from agent_memory_server import auth, browser_session, client_documents, clients, grants, members, oauth_store, oidc, pages
 from agent_memory_server.client_documents import DocumentError, is_client_id_url, redirect_registered
@@ -937,13 +940,27 @@ def routes(settings, store, provider, documents=None):
                 expires_at=expires_at,
                 resource=MCP_PATH,
                 source="oauth",
+                # As a refresh adds none: one an hour per person would fill the log.
+                audit=False,
             )
         )
         # Kept until the assertion ends, with the leeway it was checked with.
         seen_until = auth.stamp(datetime.fromtimestamp(claims["exp"] + oidc.LEEWAY, timezone.utc))
-        if not await run_in_threadpool(grants.spend_assertion, store, claims["jti"], seen_until, token_id, client.client_id):
-            await run_in_threadpool(store.revoke_token, token_id, "oauth")
+        try:
+            refused = await run_in_threadpool(
+                grants.spend_assertion, store, claims["jti"], seen_until, token_id, client.client_id, member.person
+            )
+        except StoreError:
+            # Not linked to its client, so a block couldn't reach it: it goes now.
+            with contextlib.suppress(StoreError):
+                await run_in_threadpool(store.revoke_token, token_id, "oauth")
+            raise
+        if refused == "replay":
             await refuse("replay", "this assertion was already used")
+        if refused == "client":
+            await refuse("client", "this client was blocked or removed", error="unauthorized_client")
+        if refused is not None:
+            await refuse("revoked", "this person was signed out or removed meanwhile")
         await run_in_threadpool(clients.used, store, client.client_id)
         return with_expiry({"access_token": secret, "token_type": "Bearer", "scope": " ".join(MCP_SCOPES)}, expires_at)
 

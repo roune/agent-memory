@@ -6,18 +6,21 @@ tests are skipped. The ID-JAGs are signed by test_server_mcp_auth's fake
 provider, the same one sign-in trusts.
 """
 
+import sqlite3
 import sys
+import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from agent_memory_server import clients, members
+from agent_memory_server import clients, grants, members
 from agent_memory_server.settings import Settings
 from server_doubles import CLIENT_ID, ISSUER
 from test_server_mcp_auth import APP, APP_REDIRECT, HAVE_SERVER, MCP, PUBLIC
@@ -127,6 +130,70 @@ class AssertionTest(ClientCase):
         reasons = [row["detail"] for row in self.sql("SELECT detail FROM audit WHERE action = 'id_jag_refused'")]
         self.assertEqual(len(reasons), 11)
 
+    def test_the_specs_leeway_on_typ_and_resource(self):
+        for claims, headers in (
+            ({}, {"typ": "application/oauth-id-jag+jwt"}),
+            ({"resource": None}, None),
+            ({"resource": [MCP]}, None),
+            ({"resource": MCP + "/"}, None),
+        ):
+            with self.subTest(claims=claims, headers=headers):
+                answer = self.present(self.id_jag(headers=headers, **claims))
+                self.assertEqual(answer.status_code, 200, answer.text)
+        self.refused(self.present(self.id_jag(resource=[PUBLIC])), words="another resource")
+        self.refused(self.present(self.id_jag(client_id=None)), words="has no client_id")
+
+    def test_an_exchange_adds_no_audit_row_and_sweeps_old_tokens(self):
+        before = len(self.sql("SELECT id FROM audit"))
+        first = self.present(self.id_jag())
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(len(self.sql("SELECT id FROM audit")), before, "one an hour per person would fill the log")
+        old = self.sql("SELECT id FROM token WHERE source = 'oauth'")[0]["id"]
+        connection = sqlite3.connect(self.store.path)
+        with connection:
+            connection.execute("UPDATE token SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?", (old,))
+        connection.close()
+        self.assertEqual(self.present(self.id_jag()).status_code, 200)
+        self.assertEqual(self.sql("SELECT id FROM token WHERE id = ?", old), [])
+        self.assertEqual(self.sql("SELECT token_id FROM assertion_token WHERE token_id = ?", old), [])
+
+    def test_a_block_or_a_removal_during_the_exchange_leaves_no_token(self):
+        found = members.member_by_identity
+
+        def then(change):
+            def checked(*args):
+                answer = found(*args)
+                change()
+                return answer
+
+            return checked
+
+        for change, error, words in (
+            (lambda: clients.set_status(self.store, self.platform, "blocked", "miguel"), "unauthorized_client", "blocked"),
+            (lambda: members.remove(self.store, "alice", "miguel"), "invalid_grant", "signed out or removed"),
+        ):
+            with self.subTest(words=words), mock.patch.object(members, "member_by_identity", then(change)):
+                self.refused(self.present(self.id_jag()), error, words)
+            self.assertEqual(self.sql("SELECT id FROM token WHERE source = 'oauth' AND revoked_at IS NULL"), [])
+            clients.set_status(self.store, self.platform, "allowed", "miguel")
+
+    def test_a_replay_at_the_same_moment_gives_one_token(self):
+        made = [self.store.create_token("alice", "Acme", "Platform", ("read",), source="oauth", audit=False)[0] for _ in range(6)]
+        answers = []
+        start = threading.Barrier(len(made))
+
+        def spend(token_id):
+            start.wait()
+            answers.append(grants.spend_assertion(self.store, "same-jti", "2999-01-01T00:00:00+00:00", token_id, self.platform, "alice"))
+
+        threads = [threading.Thread(target=spend, args=(token_id,)) for token_id in made]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(answers, key=str), [None] + ["replay"] * 5)
+        self.assertEqual(len(self.sql("SELECT id FROM token WHERE source = 'oauth' AND revoked_at IS NULL")), 1)
+
     def test_another_signer_is_refused(self):
         from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -144,9 +211,15 @@ class AssertionTest(ClientCase):
     def test_a_sub_that_never_signed_in(self):
         self.refused(self.present(self.id_jag(sub="sub-nobody")), words="sign in once in the browser")
 
+    def test_a_retired_binding(self):
+        members.rebind(self.store, "alice@acme.test")
+        self.refused(self.present(self.id_jag()), words="replaced by another")
+
     def test_a_removed_member(self):
+        first = self.present(self.id_jag()).json()["access_token"]
         members.remove(self.store, "alice", "miguel")
         self.refused(self.present(self.id_jag()), words="not an active member")
+        self.assertEqual(self.mcp(first).status_code, 401, "removing her ended the token she had")
 
     def test_a_public_client_is_refused(self):
         assertion = self.id_jag(client_id=APP)
@@ -174,6 +247,8 @@ class AssertionTest(ClientCase):
         token = self.present(self.id_jag()).json()["access_token"]
         self.client.post("/oauth/revoke", data={"token": token, "client_id": "agent-memory-cli"})
         self.assertEqual(self.mcp(token).status_code, 200, "another client can't revoke it")
+        self.client.post("/oauth/revoke", data={"token": token})
+        self.assertEqual(self.mcp(token).status_code, 200, "nor a request that names no client")
         self.client.post("/oauth/revoke", data={"token": token, "client_id": self.platform, "client_secret": self.platform_secret})
         self.assertEqual(self.mcp(token).status_code, 401)
 

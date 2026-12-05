@@ -555,18 +555,22 @@ With Okta's Cross App Access, an app the organization already trusts, such as an
 - **Only a confidential client an owner registered** may present one (`client add --confidential`, with `--client-id` set to the client ID Okta puts in the ID-JAG). A public, self-registered or metadata-document client gets `unauthorized_client`; a blocked one, `invalid_client`.
 - **The server checks the ID-JAG:**
   - its signature, against the provider's JWKS, as for an ID token;
-  - `typ` `oauth-id-jag+jwt`;
+  - `typ` `oauth-id-jag+jwt`, or `application/oauth-id-jag+jwt`;
   - `iss`, and a `sub`;
-  - `aud`, this server's issuer alone, and `resource`, its `/mcp`;
+  - `aud`, this server's issuer alone;
+  - `resource`, when there is one, naming its `/mcp` (one value or a list; a trailing slash doesn't matter). The token is for `/mcp` either way;
   - `client_id`, the client that presents it and authenticated;
-  - `exp`, at most ten minutes ahead, and `iat`, within two minutes;
+  - `exp`, at most ten minutes ahead, and `iat` not in the future, within two minutes;
   - a `jti` it hasn't seen, kept until the assertion ends;
   - a `scope` claim, when there is one, that includes `read`.
 - **The person must have signed in once** in the browser, which bound their provider account to a member. An ID-JAG for an unbound `sub` is refused, with a message to sign in once; so is one for a removed member, or for an account a rebind replaced.
-- **The result** is a one-hour `read` token for `/mcp` with source `oauth`, and no refresh token: the app asks Okta for a new ID-JAG instead. Blocking the client revokes these tokens, as it does the others, and removing the member does too.
-- **The audit log** records each refusal (`id_jag_refused`, with the reason). A token given this way adds no row, as a refresh adds none.
+- **The result** is a one-hour `read` token for `/mcp` with source `oauth`, and no refresh token: the app asks Okta for a new ID-JAG instead. Blocking the client revokes these tokens, as it does the others, and removing the member does too. A block or a removal that lands while an exchange is under way refuses it, and leaves no token.
+- **What ends it:** removing the member, blocking or removing the client, or unassigning the person in Okta. Sign out everywhere revokes the tokens the app holds, but its next ID-JAG gets a new one, as a new sign-in would.
+- **The audit log** records each refusal (`id_jag_refused`, with the reason). A token given this way adds no row, as a refresh adds none. Ended tokens are deleted a day later, with the other MCP tokens.
 
-The server's token endpoint is its own (since S2b), so this doesn't go through the SDK's `exchange_identity_assertion`. It follows the same rules: confidential clients only, `unauthorized_client` for any other, and no refresh token.
+The server's token endpoint is its own (since S2b), so this doesn't go through the SDK's `exchange_identity_assertion`. It follows the same rules: confidential clients only, `unauthorized_client` for any other, and no refresh token. Every confidential client an owner registered may use it once `AGENT_MEMORY_EMA_ISSUER` is set; there is no per-client switch.
+
+It was built against draft 06 of the ID-JAG specification and the MCP SDK's extension, and checked with ID-JAGs this repo's tests sign. It hasn't been tried with a real Okta organization yet.
 
 ## Admin panel
 

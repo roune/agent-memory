@@ -453,21 +453,39 @@ def client_of_token(store, token_id):
     return _read(store, work, None)
 
 
-def spend_assertion(store, jti, expires_at, token_id, client_id):
-    """Record an ID-JAG's jti and link the token it gave to its client. False when the jti was seen: a replay.
+def spend_assertion(store, jti, expires_at, token_id, client_id, person):
+    """Spend an ID-JAG's jti and link the token it gave to its client, in one transaction. None, or why not.
 
     jti is kept until expires_at, the assertion's own end, which the token
-    endpoint already checked; older ones are dropped here.
+    endpoint already checked; older ones are dropped here, and MCP tokens
+    swept as issue sweeps them. In the time since the request's checks, the
+    client may have been blocked or removed, or the person signed out
+    everywhere or removed. Then token_id is revoked, and the answer is
+    "replay", "client" or "revoked".
     """
-    now = _now()
+    moment = _now()
+    now = auth.stamp(moment)
 
     def work(connection):
-        connection.execute("DELETE FROM assertion_seen WHERE expires_at < ?", (auth.stamp(now - timedelta(minutes=5)),))
+        _sweep(store, connection, moment)
+        connection.execute("DELETE FROM assertion_seen WHERE expires_at < ?", (auth.stamp(moment - timedelta(minutes=5)),))
+        reason = None
         if connection.execute("SELECT 1 FROM assertion_seen WHERE jti = ?", (jti,)).fetchone() is not None:
-            return False
-        connection.execute("INSERT INTO assertion_seen (jti, expires_at) VALUES (?, ?)", (jti, expires_at))
+            reason = "replay"
+        else:
+            connection.execute("INSERT INTO assertion_seen (jti, expires_at) VALUES (?, ?)", (jti, expires_at))
+            client = connection.execute("SELECT status FROM oauth_client WHERE client_id = ?", (client_id,)).fetchone()
+            member = connection.execute("SELECT status FROM member WHERE person = ?", (person,)).fetchone()
+            made = connection.execute("SELECT 1 FROM token WHERE id = ? AND revoked_at IS NULL", (token_id,)).fetchone()
+            if client is None or client["status"] == "blocked":
+                reason = "client"
+            elif member is None or member["status"] != "active" or made is None:
+                reason = "revoked"
+        if reason is not None:
+            store._revoke_ids(connection, [token_id], now)
+            return reason
         connection.execute("INSERT INTO assertion_token (token_id, client_id) VALUES (?, ?)", (token_id, client_id))
-        return True
+        return None
 
     return store._transaction(work, "could not record the assertion")
 
