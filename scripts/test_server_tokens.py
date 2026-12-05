@@ -254,7 +254,7 @@ class ExpiryTest(TokenCase):
         path = self.data / "v3.sqlite"
         path.parent.mkdir(parents=True, exist_ok=True)
         old_schema = store_core.SCHEMA
-        for name, _ in store_core.TOKEN_COLUMNS_V4:
+        for name, _ in store_core.TOKEN_COLUMNS_V5:
             old_schema = re.sub(rf",\n  {name} [^\n]*?(?=,?\n)", "", old_schema)
         self.assertNotIn("expires_at", old_schema)
         connection = sqlite3.connect(path)
@@ -282,7 +282,7 @@ class ExpiryTest(TokenCase):
         auth.check_resource(child, "/v1/memories")
         connection = sqlite3.connect(path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
         finally:
             connection.close()
 
