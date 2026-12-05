@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS oauth_pending (
   resource TEXT NOT NULL,
   scopes TEXT NOT NULL,
   lifetime TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'login',
   confirm_hash TEXT NOT NULL,
   state_hash TEXT UNIQUE,
   cookie_hash TEXT,
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS oauth_code (
   resource TEXT NOT NULL,
   scopes TEXT NOT NULL,
   lifetime TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'login',
   person TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
@@ -111,8 +113,11 @@ def _sweep(connection, now):
     connection.execute("DELETE FROM oauth_code WHERE expires_at < ?", (cutoff,))
 
 
-def start(store, client_id, redirect_uri, client_state, code_challenge, resource, scopes, lifetime):
-    """Record a checked authorization request. Returns (pending id, the form's one-time value)."""
+def start(store, client_id, redirect_uri, client_state, code_challenge, resource, scopes, lifetime, purpose="login"):
+    """Record a checked authorization request. Returns (pending id, the form's one-time value).
+
+    purpose: login, or setup for agent-memory setup-token, whose token is a setup token.
+    """
     pending_id = secrets.token_urlsafe(18)
     value = secrets.token_urlsafe(32)
     now = _now()
@@ -122,8 +127,8 @@ def start(store, client_id, redirect_uri, client_state, code_challenge, resource
         connection.execute(
             """
             INSERT INTO oauth_pending (id, client_id, redirect_uri, client_state, code_challenge, resource, scopes,
-                                       lifetime, confirm_hash, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       lifetime, purpose, confirm_hash, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pending_id,
@@ -134,6 +139,7 @@ def start(store, client_id, redirect_uri, client_state, code_challenge, resource
                 resource,
                 json.dumps(list(scopes)),
                 lifetime,
+                purpose,
                 auth.hash_secret(value),
                 auth.stamp(now),
                 auth.stamp(now + PENDING_FOR),
@@ -288,8 +294,8 @@ def issue_code(store, row, person, scopes):
         connection.execute(
             """
             INSERT INTO oauth_code (hash, client_id, redirect_uri, code_challenge, resource, scopes, lifetime,
-                                    person, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    purpose, person, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 auth.hash_secret(code),
@@ -299,6 +305,7 @@ def issue_code(store, row, person, scopes):
                 row["resource"],
                 json.dumps(list(scopes)),
                 row["lifetime"],
+                row.get("purpose") or "login",
                 person,
                 auth.stamp(now),
                 auth.stamp(now + CODE_FOR),

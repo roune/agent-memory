@@ -659,7 +659,7 @@ class ServerCommandsTest(HomeCase):
         self.assertEqual((rows["old"]["answers"], rows["old"]["routes"]), (False, [{"repo": "github.com/acme/*", "as": "read"}]))
         self.assertIn("did not answer", rows["old"]["error"])
         code, out = server_cmd(agent_memory.server_list, json=False)
-        self.assertIn(f"acme  {acme.url}\n  as tester in Org/Team, scopes: read, write, admin; version 0.3.0\n  routes: github.com/acme/* (home)", out)
+        self.assertIn(f"acme  {acme.url}\n  as tester in Org/Team, scopes: read, write, admin; token with no end date; version 0.3.0\n  routes: github.com/acme/* (home)", out)
         self.assertIn(f"old  {down.url}\n  not answering:", out)
 
     def test_remove_refuses_while_a_route_or_the_outbox_needs_it(self):

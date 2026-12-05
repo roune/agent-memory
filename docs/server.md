@@ -46,11 +46,32 @@ The local `compose.yaml` turns auth off (`AGENT_MEMORY_AUTH=off`). That is safe 
 ```
 agent-memory connect --url http://127.0.0.1:8765               # local, auth off
 agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt
+agent-memory connect --url https://memory.acme.internal --sign-in  # with sign-in on
 agent-memory migrate --dry-run
 agent-memory migrate
 ```
 
-`connect` calls `/v1/whoami` first, and writes nothing if that fails: a server that doesn't answer, a missing token (401), or an unknown one. It then writes `~/.config/agent-memory/servers.toml` and prints who you are connected as. The token is read from stdin, so it never shows up in your shell history or `ps`.
+`connect` calls `/v1/whoami` first, and writes nothing if that fails: a server that doesn't answer, a missing token (401), or an unknown one. It then writes `~/.config/agent-memory/servers.toml` and prints who you are connected as. The token is read from stdin, so it never shows up in your shell history or `ps`. When a server answers 401 and has [sign-in](#sign-in), `connect` says to add `--sign-in`.
+
+### Signing in: `login`, `logout` and `setup-token`
+
+With sign-in on, the CLI gets its token by signing in with the organization's account, instead of a token an admin made:
+
+```
+agent-memory connect --url https://memory.acme.internal --sign-in [--lifetime 30d] [--no-browser]
+agent-memory server add acme --url https://memory.acme.internal --sign-in
+agent-memory login [<server>] [--lifetime <n>h|<n>d|never] [--no-browser]
+agent-memory logout [<server>]
+agent-memory setup-token [<server or URL>] [--lifetime …] [--write]
+```
+
+- **`login`** signs in again to a server already added (the default server, or the one named by name or URL). It reads the server's metadata and refuses an issuer or an endpoint on another origin, or one without PKCE S256. It opens the browser at the server's confirmation page; the browser comes back to a listener on `127.0.0.1` at a random port, and the CLI checks the `state` and the `iss` before it trades the code for a token. The listener answers a callback with another `state`, such as one from a page that tries ports, with a 400, and keeps waiting, for five minutes at most. With `--no-browser`, or when no browser can open (over SSH, or on Linux without a display, unless `BROWSER` names one), it prints the address instead, and you paste the code the last page shows. The token never travels in a URL.
+- **What it saves:** the token in `tokens`, as `connect --token-stdin` would. It revokes the sign-in token it replaces. A hand-made token it replaces isn't revoked; it says that one still works until it is. When `read-tokens.json` held a read-only child for `agent-memory mcp`, it revokes it and mints a new one from the new token.
+- **`--lifetime`** is how long the token lasts: `12h`, `90d` or `never`. The CLI remembers the choice for that server, and the next `login` asks for it again. Without one, the server's default lifetime applies.
+- **`connect --sign-in`** and **`server add … --sign-in`** add the server and sign in, in place of `--token-stdin`. Their other arguments are checked before the browser opens. If saving fails after the sign-in, the new token is revoked.
+- **`setup-token`** signs in the same way and prints a token on stdout, for CI (`AGENT_MEMORY_TOKEN`). It saves nothing. Everything else goes to stderr, the code prompt and anything the browser prints included, so `TOKEN=$(agent-memory setup-token)` holds the token alone. The token is `read`, or `read` and `write` with `--write` when your role allows; it lasts a year unless you pass `--lifetime`. Its source is `setup`.
+- **`logout`** revokes the server's sign-in token and its read-only child, and removes both. A hand-made or panel token is removed here but not revoked, since it may be in use elsewhere; it says so. The lifetime chosen stays remembered.
+- **Before the end.** In the week before a sign-in token ends, `review`, `sync` and `server list` say so, with the `login` command that renews it; once it has ended, they say that. They warn only while `tokens` holds the token that sign-in gave: one saved since with `--token-stdin` has an end of its own. The warning never blocks anything. `server list` shows each token's end date. An expired token answers 401 with `"code": "expired"`, and the server's message names `agent-memory login`; the CLI adds the server's name when it isn't `default`.
 
 `connect --url` is the shorthand for one server: it makes it the server named `default`, and adds a `*` route to it when there is none. `connect --url … --repo <remote id>` adds a server named after the URL's host, and a route for that remote id. `--mode` is accepted and ignored: routes replace modes.
 
@@ -83,6 +104,7 @@ agent-memory route show            # the route this folder's repo takes: its hom
 | --- | --- |
 | `servers.toml` | `[servers.<name>] url` and `[[routes]] repo, home, read`. Mode 0600. The CLI writes it; change it with `server` and `route`. |
 | `tokens` | `<server url> = <token>`. Mode 0600. The outbox finds a token here by its item's URL. |
+| `sign-in.json` | For each server signed in to: the lifetime chosen, and the token's id, person and end, so the warning before the end needs no server. Mode 0600. `logout` keeps only the lifetime. |
 | `server`, `servers` | The old config: a default server, with `url`, `mode` and `token`, and per-repo `<remote id> = <server url>` lines. Read only while `servers.toml` is missing, as a `default` server with a `*` route, plus a server named after each host and an exact route. The first `server`, `route` or `connect` that writes moves them into `servers.toml`, and the default server's token into `tokens`: in shared mode the `server` file's own (a `tokens` line for that URL, which shared mode never read, is replaced or removed), in per-repo mode a `tokens` line for that URL wins. A command that fails writes nothing. With auth off, `connect` and `server add` remove a token saved for that URL. Nothing else is deleted; from then on they are no longer read, and `review`, `land`, `list` and `sync` say so once. |
 | `database`, `databases` | Legacy. `connect` and `migrate` read the mode from `database`. |
 
@@ -336,7 +358,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel, the account page, and MCP clients that sign in by themselves, with refresh tokens. The CLI's own commands come with the plan's next PR.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the CLI's sign-in (`agent-memory login`, `logout` and `setup-token`), the admin panel, the account page, and MCP clients that sign in by themselves, with refresh tokens.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -401,7 +423,7 @@ Every sign-in, every refusal with its reason, every token created or revoked, an
 
 ### Signing in from the CLI
 
-With sign-in on, the server is an OAuth 2.1 authorization server for itself. It sends a person to the provider to sign in, applies the checks above, and issues its own `am_` token. Its only client so far is `agent-memory-cli`, the built-in public client `agent-memory login` will use.
+With sign-in on, the server is an OAuth 2.1 authorization server for itself. It sends a person to the provider to sign in, applies the checks above, and issues its own `am_` token. Its built-in public client is `agent-memory-cli`, which `agent-memory login`, `setup-token`, and `connect` or `server add` with `--sign-in` use ([Signing in](#signing-in-login-logout-and-setup-token)).
 
 | Route | |
 | --- | --- |
@@ -421,11 +443,12 @@ With sign-in on, the server is an OAuth 2.1 authorization server for itself. It 
    - PKCE S256;
    - the whole server as the `resource`;
    - `read` and `write`;
-   - optionally a `lifetime` (`<n>h`, `<n>d` or `never`). Without one, it gets the default lifetime.
+   - optionally a `lifetime` (`<n>h`, `<n>d` or `never`). Without one, it gets the default lifetime;
+   - optionally `purpose=setup`, for `setup-token`: the confirmation page names that command and says it keeps no copy, the lifetime is a year without one, and the token's source is `setup`, labelled `agent-memory setup-token`.
    Anything else is refused. Before the redirect URI is known to be good, the refusal is a page; after, it goes back to the client with `error`, `state` and `iss`.
 2. **The confirmation page** is shown at every sign-in. It says what asks, for which scopes, and until when. Its form carries a one-time value, and its POST must come from the public URL's `Origin`.
 3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie. Two sign-ins started at once in one browser share that cookie, so only the later one can finish. When this browser signed in at the provider less than an hour ago, the page names that person and Continue skips the provider; Use another account ends that browser session and goes to the provider.
-4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes after Continue. It checks the provider's `iss` (which must be there when the provider's discovery says it sends one), exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`. For `login --no-browser`, the callback's page shows the code and state to paste instead.
+4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes after Continue. It checks the provider's `iss` (which must be there when the provider's discovery says it sends one), exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`. For `login --no-browser`, the callback's page shows the code and state to paste instead, and names the command that asked.
 5. **The token request.** The code works once, for five minutes, with the verifier, the same redirect URI, and the same resource. A wrong verifier spends nothing. A code presented again with its verifier, within its five minutes, revokes the token its first use gave, even when the two arrive together. The token is a `signin` token for the whole server, with the scopes the role allows now and the chosen lifetime. The answer also gives the person, org, team, role and `expires_at`.
 
 Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'`, plus `Referrer-Policy: same-origin`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Not `no-referrer`: with it, a browser sends `Origin: null` on the form's POST. Continue and Cancel answer with a page that moves on by meta refresh, not a redirect, because Chrome checks `form-action` on every redirect after a form's POST, and providers that hand off to another sign-in service redirect through other origins. Redirects send `no-referrer`. A page has no script, and every value on it is escaped. A server without `AGENT_MEMORY_OIDC_ISSUER` has none of these routes.

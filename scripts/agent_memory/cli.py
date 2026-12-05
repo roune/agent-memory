@@ -10,7 +10,7 @@ import sys
 import server_client
 
 from agent_memory import approval, inbox, runtime, session_capture
-from agent_memory.commands import land as land_cmd, misc as misc_cmd, routing as routing_cmd
+from agent_memory.commands import land as land_cmd, login as login_cmd, misc as misc_cmd, routing as routing_cmd
 from agent_memory.hooks import editors as editor_hooks
 from agent_memory.review_ui import server as review_server
 
@@ -22,6 +22,34 @@ class VersionAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         print(f"agent-memory {runtime.cli_version()}")
         parser.exit()
+
+
+def add_lifetime_arguments(parser, default_help="the last one chosen for this server, else the server's default"):
+    parser.add_argument("--lifetime", help=f"how long the token lasts: <n>h, <n>d or never (default: {default_help})")
+    parser.add_argument(
+        "--no-browser", action="store_true", help="sign in in a browser elsewhere and paste the code it shows here"
+    )
+
+
+def add_sign_in_arguments(parser):
+    parser.add_argument("--sign-in", action="store_true", help="sign in with your organization's account instead of --token-stdin")
+    add_lifetime_arguments(parser)
+
+
+def connect_or_sign_in(args):
+    if args.sign_in:
+        return login_cmd.connect_sign_in(args)
+    if args.lifetime or args.no_browser:
+        raise SystemExit("--lifetime and --no-browser go with --sign-in")
+    return routing_cmd.connect_cmd(args)
+
+
+def server_add_or_sign_in(args):
+    if args.sign_in:
+        return login_cmd.server_add_sign_in(args)
+    if args.lifetime or args.no_browser:
+        raise SystemExit("--lifetime and --no-browser go with --sign-in")
+    return routing_cmd.server_add(args)
 
 
 def build_parser():
@@ -162,7 +190,23 @@ def build_parser():
         "--print", action="store_true", help="with --editor: save the read tokens and print the entries; no editor file is written"
     )
     shown.add_argument("--yes", action="store_true", help="with --editor: write without prompting")
-    connect_parser.set_defaults(func=routing_cmd.connect_cmd)
+    add_sign_in_arguments(connect_parser)
+    connect_parser.set_defaults(func=connect_or_sign_in)
+
+    login_parser = sub.add_parser("login", help="sign in to a server with your organization's account, and save its token")
+    login_parser.add_argument("server", nargs="?", help="a server name or URL (default: the default server)")
+    add_lifetime_arguments(login_parser)
+    login_parser.set_defaults(func=login_cmd.login_cmd)
+    logout_parser = sub.add_parser("logout", help="revoke a server's token and its read-only child, and remove both")
+    logout_parser.add_argument("server", nargs="?", help="a server name or URL (default: the default server)")
+    logout_parser.set_defaults(func=login_cmd.logout_cmd)
+    setup_token_parser = sub.add_parser(
+        "setup-token", help="sign in and print a token for CI, one year by default; nothing is saved"
+    )
+    setup_token_parser.add_argument("server", nargs="?", help="a server name or URL (default: the default server)")
+    add_lifetime_arguments(setup_token_parser, default_help="one year")
+    setup_token_parser.add_argument("--write", action="store_true", help="read and write, when your role may; read only without it")
+    setup_token_parser.set_defaults(func=login_cmd.setup_token_cmd)
 
     mcp_parser = sub.add_parser(
         "mcp",
@@ -182,7 +226,8 @@ def build_parser():
     add_parser.add_argument("name", help="a short name: lower-case letters, digits and -")
     add_parser.add_argument("--url", required=True, help="the server's URL, for example https://memory.acme.internal")
     add_parser.add_argument("--token-stdin", action="store_true", help="read its bearer token from the first line of stdin")
-    add_parser.set_defaults(func=routing_cmd.server_add)
+    add_sign_in_arguments(add_parser)
+    add_parser.set_defaults(func=server_add_or_sign_in)
     listed = server_actions.add_parser("list", help="each server, whether it answers, and the routes that use it")
     listed.add_argument("--json", action="store_true")
     listed.set_defaults(func=routing_cmd.server_list)

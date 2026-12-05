@@ -74,6 +74,10 @@ PROVIDER_SCOPES = "openid email profile"
 CALLBACK_PATH = "/oauth/callback"
 CODE_PATH = "/oauth/code"
 LOGIN_LABEL = "agent-memory login"
+SETUP_LABEL = "agent-memory setup-token"
+# agent-memory setup-token's tokens last a year unless the person chooses, as Claude's do.
+SETUP_LIFETIME = "365d"
+PURPOSES = ("login", "setup")
 MCP_PATH = "/mcp"
 MCP_SCOPES = ("read",)
 # An MCP client's access token. Refresh tokens come with S3b; until then the client signs in again.
@@ -105,6 +109,7 @@ _ONE_OF_EACH = (
     "scope",
     "resource",
     "lifetime",
+    "purpose",
 )
 
 # For BrowserRules: these take any Origin (they use no cookie), and these take form posts.
@@ -248,34 +253,39 @@ def routes(settings, store, provider, documents=None):
             raise clients.ClientError("this server doesn't know this client ID")
         return clients.from_row(row)
 
-    def back_to_client(redirect_uri, client_state, after_form=False, **values):
+    def command_of(row):
+        """The CLI command a pending sign-in came from."""
+        return SETUP_LABEL if row.get("purpose") == "setup" else LOGIN_LABEL
+
+    def back_to_client(redirect_uri, client_state, after_form=False, command=LOGIN_LABEL, **values):
         """The answer to the client: a code, or error and error_description, with state and iss.
 
         For login --no-browser, this server shows it, so a code never sits in
         a URL and no link can make the paste page show its own text. After
-        the consent form, a forward page rather than a redirect.
+        the consent form, a forward page rather than a redirect. command:
+        what the paste page names, agent-memory login or setup-token.
         """
         if redirect_uri == issuer + CODE_PATH:
-            return paste_page(values, client_state)
+            return paste_page(values, client_state, command)
         url = with_query(redirect_uri, {**values, "state": client_state, "iss": issuer})
         if after_form:
             return pages.forward(url, note="Going back to the app that asked you to sign in.")
         return pages.redirect(url)
 
-    def paste_page(values, client_state):
+    def paste_page(values, client_state, command):
         if values.get("error"):
             return pages.page(
                 "The sign-in didn't finish",
                 f"<p>{pages.escape(values.get('error_description') or values['error'])}</p>"
-                "<p>Run agent-memory login --no-browser again.</p>",
+                f"<p>Run {pages.escape(command)} --no-browser again.</p>",
                 status=400,
             )
         pasted = f"{values['code']}#{client_state}" if client_state else values["code"]
         body = (
-            "<p>Paste this into the terminal where you just ran <code>agent-memory login</code>, "
+            f"<p>Paste this into the terminal where you just ran <code>{pages.escape(command)}</code>, "
             "and nowhere else. It works once, for five minutes.</p>"
             f"<p class=\"code\">{pages.escape(pasted)}</p>"
-            "<p class=\"note\">If you didn't just run agent-memory login, close this page: someone may be "
+            f"<p class=\"note\">If you didn't just run {pages.escape(command)}, close this page: someone may be "
             "trying to sign in as you.</p>"
         )
         return pages.page("Your sign-in code", body)
@@ -296,7 +306,12 @@ def routes(settings, store, provider, documents=None):
             body = f'<p>{pages.escape(description)}</p><p><a href="{pages.escape(path)}">Back to {place}</a></p>'
             return pages.page(f"Can't sign in to {place}", body, status=403)
         return back_to_client(
-            row["redirect_uri"], row["client_state"], after_form=after_form, error=error, error_description=description
+            row["redirect_uri"],
+            row["client_state"],
+            after_form=after_form,
+            command=command_of(row),
+            error=error,
+            error_description=description,
         )
 
     async def signed_in(request):
@@ -347,7 +362,9 @@ def routes(settings, store, provider, documents=None):
             if not scopes:
                 return refuse(row, "access_denied", f"a {member.role} can't {' or '.join(row['scopes'])}", after_form)
             code = await run_in_threadpool(oauth_store.issue_code, store, row, member.person, scopes)
-            response = back_to_client(row["redirect_uri"], row["client_state"], after_form=after_form, code=code)
+            response = back_to_client(
+                row["redirect_uri"], row["client_state"], after_form=after_form, command=command_of(row), code=code
+            )
         if remember:
             value = await run_in_threadpool(grants.new_cookie, store, member.person)
             pages.set_cookie(response, CONSENT_COOKIE, value, grants.COOKIE_FOR)
@@ -486,7 +503,11 @@ def routes(settings, store, provider, documents=None):
             requested = tuple(dict.fromkeys((params.get("scope") or " ".join(CLI_SCOPES)).split()))
             if not requested or set(requested) - set(CLI_SCOPES):
                 return fail("invalid_scope", "agent-memory-cli may ask for read and write")
-            lifetime = (params.get("lifetime") or current["default_lifetime"]).strip().lower()
+            purpose = params.get("purpose") or "login"
+            if purpose not in PURPOSES:
+                return fail("invalid_request", "purpose is login or setup")
+            default = SETUP_LIFETIME if purpose == "setup" else current["default_lifetime"]
+            lifetime = (params.get("lifetime") or default).strip().lower()
         else:
             # An MCP client reads: whatever it asks for, it gets read (RFC 6749 3.3).
             requested = MCP_SCOPES
@@ -503,8 +524,9 @@ def routes(settings, store, provider, documents=None):
         if client is not None:
             return await authorize_mcp(request, client, redirect_uri, client_state, challenge, resource, lifetime)
         pending_id, value = await run_in_threadpool(
-            oauth_store.start, store, CLI_CLIENT, redirect_uri, client_state, challenge, resource, requested, lifetime
+            oauth_store.start, store, CLI_CLIENT, redirect_uri, client_state, challenge, resource, requested, lifetime, purpose
         )
+        command = SETUP_LABEL if purpose == "setup" else LOGIN_LABEL
         what = " and ".join(requested)
         member = await signed_in(request)
         who = member.person if member is not None else "the person who signs in next"
@@ -514,10 +536,11 @@ def routes(settings, store, provider, documents=None):
         else:
             handoff = f"It hands the sign-in back to the terminal on this computer (port {urlsplit(redirect_uri).port or 80})."
         body = (
-            f"<p><strong>agent-memory login</strong>, on a terminal, asks to <strong>{pages.escape(what)}</strong> "
+            f"<p><strong>{pages.escape(command)}</strong>, on a terminal, asks to <strong>{pages.escape(what)}</strong> "
             f"the memories on this server as {pages.escape(who)}, {pages.escape(until)}.</p>"
-            f"<p>{pages.escape(handoff)}</p>"
-            "<p class=\"note\">If you didn't just run agent-memory login, close this page.</p>"
+            + ("<p>It prints the token, for CI, and keeps no copy.</p>" if purpose == "setup" else "")
+            + f"<p>{pages.escape(handoff)}</p>"
+            f"<p class=\"note\">If you didn't just run {pages.escape(command)}, close this page.</p>"
             "<form method=\"post\" action=\"/oauth/consent\">"
             f"<input type=\"hidden\" name=\"pending\" value=\"{pages.escape(pending_id)}\">"
             f"<input type=\"hidden\" name=\"value\" value=\"{pages.escape(value)}\">"
@@ -735,7 +758,10 @@ def routes(settings, store, provider, documents=None):
         grant = family_ends = None
         if client is None:
             expires_at = auth.expires_after(auth.parse_lifetime(row["lifetime"]))
-            label, resource, source = LOGIN_LABEL, "/", "signin"
+            if row.get("purpose") == "setup":
+                label, resource, source = SETUP_LABEL, "/", "setup"
+            else:
+                label, resource, source = LOGIN_LABEL, "/", "signin"
         else:
             grant = await run_in_threadpool(
                 grants.find, store, member.person, client.client_id, row["redirect_uri"], client.fingerprint

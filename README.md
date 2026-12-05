@@ -148,7 +148,7 @@ What the server answers decides what happens to the bundle:
 
 - **Stored** (201, or 200 for an identical resend): the bundle is deleted.
 - **No answer, or a 5xx:** the request waits in the outbox, the bundle is deleted, and the page says it is queued.
-- **A 4xx:** the page shows the error and keeps the bundle. A 409 means that id is already kept with other text; the page shows that text, and a newer note replaces it through Supersedes. A 401 or 403 means the token needs `agent-memory connect` again.
+- **A 4xx:** the page shows the error and keeps the bundle. A 409 means that id is already kept with other text; the page shows that text, and a newer note replaces it through Supersedes. A 401 or 403 means the token needs `agent-memory login` (on a server with sign-in) or `agent-memory connect` again.
 
 ```
 agent-memory sync                  # send the outbox now

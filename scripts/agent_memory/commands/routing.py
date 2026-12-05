@@ -11,6 +11,7 @@ import sys
 
 import editors
 import outbox
+import signin_client
 import server_client
 
 from agent_memory import delivery, repo, runtime
@@ -124,6 +125,8 @@ def sync_cmd(args):
             return 1
         raise SystemExit(f"sync failed: {error}") from None
     lines = report.lines(root)
+    if not args.quiet:
+        delivery.warn_ending()
     if args.quiet:
         if report.sent or report.failed or report.stopped:
             for line in lines:
@@ -388,11 +391,21 @@ def read_token_stdin(args):
 
 
 def check_server(url, token, timeout=server_client.TIMEOUT):
-    """/v1/whoami on url, or SystemExit saying what to do. Nothing is written before it answers."""
+    """/v1/whoami on url, or SystemExit saying what to do. Nothing is written before it answers.
+
+    A 401 from a server with sign-in names --sign-in."""
     try:
         return server_client.Client(url, token, timeout).whoami()
     except (server_client.ServerError, server_client.ServerUnreachable) as error:
-        raise SystemExit(server_client.explain(error)) from None
+        message = server_client.explain(error)
+        if isinstance(error, server_client.ServerError) and error.status == 401:
+            try:
+                signin_client.metadata(url, timeout=min(timeout, 5.0))
+            except signin_client.SignInError:
+                pass
+            else:
+                message = f"{error.message}. {url} has sign-in: add --sign-in to sign in with your organization's account."
+        raise SystemExit(message) from None
 
 
 def save_routing(routing, moved, url=None, token=None, who=None):
@@ -432,8 +445,10 @@ def routing_or_exit():
     return routing
 
 
-def connect_cmd(args):
-    """Check the server with /v1/whoami, then write the config. Nothing is written when the check fails."""
+def connect_cmd(args, token=None):
+    """Check the server with /v1/whoami, then write the config. Nothing is written when the check fails.
+
+    token: one --sign-in just got, in place of --token-stdin."""
     if getattr(args, "editor", ""):
         return connect_editors(args)
     if getattr(args, "print", False) or getattr(args, "yes", False):
@@ -442,7 +457,7 @@ def connect_cmd(args):
         raise SystemExit("connect needs --url <server>, or --editor <tools>")
     try:
         url = server_client.clean_url(args.url)
-        token = read_token_stdin(args)
+        token = token or read_token_stdin(args)
         remote = (args.repo or "").strip()
         if remote:
             server_client.routing_pattern(remote)
@@ -479,13 +494,15 @@ def connect_cmd(args):
     return 0
 
 
-def server_add(args):
+def server_add(args, token=None):
+    """token: one --sign-in just got, in place of --token-stdin."""
+    signed_in = token is not None
     name = (args.name or "").strip()
     if not server_client.SERVER_NAME.fullmatch(name):
         raise SystemExit(f"{name!r} can't name a server: use lower-case letters, digits and -, at most 32 characters")
     try:
         url = server_client.clean_url(args.url)
-        token = read_token_stdin(args)
+        token = token or read_token_stdin(args)
         if token is None:
             # A token already saved for that URL, the old server file's included.
             token = server_client.token_for(url)
@@ -493,14 +510,15 @@ def server_add(args):
         raise SystemExit(str(error)) from None
     routing, moved = editable()
     who = check_server(url, token)
-    if args.token_stdin and who.get("auth") == "off":
+    given = args.token_stdin or signed_in
+    if given and who.get("auth") == "off":
         print("the server has auth off, so the token is not saved")
     before = routing.servers.get(name)
     routing.servers[name] = url
-    if who.get("auth") != "off" and not args.token_stdin and token and url not in server_client.read_tokens():
+    if who.get("auth") != "off" and not given and token and url not in server_client.read_tokens():
         # The old server file's token: servers.toml finds a token in tokens alone.
         routing.tokens[url] = token
-    save_routing(routing, moved, url, token if args.token_stdin else None, who)
+    save_routing(routing, moved, url, token if given else None, who)
     if before is None:
         print(f"added the server {name}: {url}")
     elif before != url:
@@ -521,7 +539,7 @@ def describe_server(name, url, routing, instances):
     try:
         client = server_client.Client(url, token, timeout=2.0)
         who = client.whoami()
-        found.update(answers=True, auth=who.get("auth"), who=delivery.describe_caller(who))
+        found.update(answers=True, auth=who.get("auth"), who=delivery.describe_caller(who), ends=who.get("expires_at"))
         found["version"] = (client.health() or {}).get("version")
     except (server_client.ServerError, server_client.ServerUnreachable) as error:
         found["error"] = server_client.explain(error)
@@ -551,6 +569,8 @@ def server_list(args):
         print(f"{row['name']}  {row['url']}")
         if row["answers"]:
             parts = [f"as {row['who']}" if row["auth"] == "on" else row["who"]]
+            if row["auth"] == "on":
+                parts.append(f"token {signin_client.describe_end(row.get('ends'))}")
             if row["version"]:
                 parts.append(f"version {row['version']}")
         else:
@@ -560,6 +580,7 @@ def server_list(args):
         print("  " + "; ".join(parts))
         routes = ", ".join(f"{route['repo']} ({route['as']})" for route in row["routes"]) or "none"
         print(f"  routes: {routes}")
+    delivery.warn_ending(routing)
     return 0
 
 
