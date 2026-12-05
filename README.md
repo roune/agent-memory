@@ -230,4 +230,5 @@ The review page's stylesheet, [Pico CSS](https://picocss.com) 2.1.1, is vendored
 - [docs/server-plan.md](docs/server-plan.md) — the approved plan for moving to one server in Docker, in ordered PRs.
 - [docs/distribution-plan.md](docs/distribution-plan.md) — the plan for installing without a clone: `agent-memory setup`, PyPI, and a Homebrew tap.
 - [docs/multi-server-plan.md](docs/multi-server-plan.md) — the plan for several servers on one machine, and repos that read more than one server.
+- [docs/sso-plan.md](docs/sso-plan.md) — the plan for signing in with Google, Okta or any OIDC provider, for an admin panel on the team server, and for MCP authorization on `/mcp`.
 - [docs/server.md](docs/server.md) — the server: routes, auth, browser rules, the outbox, and `reindex`.

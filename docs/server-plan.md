@@ -596,7 +596,7 @@ These lines describe file paths and steps. They change no decision.
 ## Out of this plan
 
 - OpenAI and Bedrock adapters. Only the interface and the doc ship.
-- OIDC or JWT auth. Static tokens can be replaced later behind the same check of the `Authorization` header.
+- OIDC or JWT auth. Static tokens can be replaced later behind the same check of the `Authorization` header. [sso-plan.md](sso-plan.md) is the plan for it.
 - TLS inside the server, and any cloud deploy.
 - Editing or deleting a kept memory through the API. Supersede is the way to replace one, as today.
 - A session-start retrieval hook.
