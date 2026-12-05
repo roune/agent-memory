@@ -415,6 +415,30 @@ To set roles and teams from Okta groups:
 
 Then, on the panel's Sign-in page, set the groups claim to `groups`, and map each group to a role, a team or both. With a groups claim set, the server also asks for the `groups` scope when the provider's discovery document lists it, as the org authorization server's does.
 
+### Okta zero-touch (Cross App Access)
+
+With Okta's Cross App Access, an app your people already sign in to through Okta, such as an agent platform, can read agent-memory for them without a browser sign-in or a consent page. Okta signs an identity assertion (an ID-JAG) for the person and the app, and the app trades it with agent-memory for a one-hour read token for `/mcp`. See [server.md](server.md#okta-zero-touch) for every check.
+
+Okta describes Cross App Access as early access, so check that your Okta organization has it first. Then:
+
+1. **Sign-in with Okta** works already, as above, and each person who will use the app has signed in to agent-memory once in the browser. That first sign-in binds their Okta account to their membership.
+2. **Register the app** on the host as a confidential client. Use the client ID Okta will name in its ID-JAGs:
+
+   ```
+   docker compose -f compose.team.yaml exec server agent-memory-server client add \
+     --name "Agent Platform" --redirect-uri https://agents.acme.internal/callback --confidential --client-id agent-platform
+   ```
+
+   Give the app the client ID and the secret it prints, which is shown once.
+3. **In Okta**, connect the app to the agent-memory app for Cross App Access. Its ID-JAGs must name agent-memory's public URL as `aud` and `<public URL>/mcp` as `resource`.
+4. **Turn it on**, with the same issuer as sign-in, in `.env`, then start the server again:
+
+   ```
+   AGENT_MEMORY_EMA_ISSUER=https://acme.okta.com
+   ```
+
+The app gets no refresh token; it asks Okta for a new ID-JAG each hour. Blocking it on the panel's Clients page ends its tokens, and removing a person in the panel ends theirs.
+
 ### On each laptop
 
 ```

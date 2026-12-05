@@ -355,7 +355,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the CLI's sign-in (`agent-memory login`, `logout` and `setup-token`), the admin panel, the account page, and MCP clients that sign in by themselves, with refresh tokens.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. It covers the settings, the members and their roles, the checks every sign-in passes, the CLI's sign-in (`agent-memory login`, `logout` and `setup-token`), the admin panel, the account page, MCP clients that sign in by themselves, with refresh tokens, and Okta zero-touch.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -547,6 +547,27 @@ docker compose exec server agent-memory-server client remove --client-id cursor-
 
 A metadata document client can be allowed or blocked before it first asks. Only a registered or self-registered client can be removed; a document client would ask again, so block it instead.
 
+### Okta zero-touch
+
+With Okta's Cross App Access, an app the organization already trusts, such as an agent platform its people sign in to, gets a token for `/mcp` without a browser or a consent page. Okta signs an ID-JAG (an identity assertion authorization grant) for the person and the app, and the app trades it at `/oauth/token` with the RFC 7523 grant `urn:ietf:params:oauth:grant-type:jwt-bearer`. It is off unless `AGENT_MEMORY_EMA_ISSUER` is set, and that must equal `AGENT_MEMORY_OIDC_ISSUER`, so the ID-JAG's `(iss, sub)` is the provider account a sign-in bound. Otherwise the server refuses to start.
+
+- **The metadata** then lists the grant in `grant_types_supported`, and `urn:ietf:params:oauth:grant-profile:id-jag` in `authorization_grant_profiles_supported`.
+- **Only a confidential client an owner registered** may present one (`client add --confidential`, with `--client-id` set to the client ID Okta puts in the ID-JAG). A public, self-registered or metadata-document client gets `unauthorized_client`; a blocked one, `invalid_client`.
+- **The server checks the ID-JAG:**
+  - its signature, against the provider's JWKS, as for an ID token;
+  - `typ` `oauth-id-jag+jwt`;
+  - `iss`, and a `sub`;
+  - `aud`, this server's issuer alone, and `resource`, its `/mcp`;
+  - `client_id`, the client that presents it and authenticated;
+  - `exp`, at most ten minutes ahead, and `iat`, within two minutes;
+  - a `jti` it hasn't seen, kept until the assertion ends;
+  - a `scope` claim, when there is one, that includes `read`.
+- **The person must have signed in once** in the browser, which bound their provider account to a member. An ID-JAG for an unbound `sub` is refused, with a message to sign in once; so is one for a removed member, or for an account a rebind replaced.
+- **The result** is a one-hour `read` token for `/mcp` with source `oauth`, and no refresh token: the app asks Okta for a new ID-JAG instead. Blocking the client revokes these tokens, as it does the others, and removing the member does too.
+- **The audit log** records each refusal (`id_jag_refused`, with the reason). A token given this way adds no row, as a refresh adds none.
+
+The server's token endpoint is its own (since S2b), so this doesn't go through the SDK's `exchange_identity_assertion`. It follows the same rules: confidential clients only, `unauthorized_client` for any other, and no refresh token.
+
 ## Admin panel
 
 With sign-in on, `/admin` is the admin panel, for admins and owners, and `/account` is the [account page](#account-page), for every member. Their pages are plain HTML forms built on the server, with no script, on one small stylesheet the server serves.
@@ -717,6 +738,7 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 | `AGENT_MEMORY_ALLOWED_ORIGINS` | none | See the browser rules. |
 | `AGENT_MEMORY_MODELS_DIR` | `/opt/agent-memory/models` in the image | Where the baked checkpoint is. The image sets `HF_HUB_OFFLINE=1`, so the server never downloads a model. |
 | `AGENT_MEMORY_OIDC_ISSUER`, `AGENT_MEMORY_PUBLIC_URL`, `AGENT_MEMORY_OIDC_CLIENT_ID`, `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | none | Sign-in; see [Sign-in](#sign-in). `compose.team.yaml` passes the first three from `.env`, and sets the last to its compose secret. |
+| `AGENT_MEMORY_EMA_ISSUER` | none | Turns on [Okta zero-touch](#okta-zero-touch). Must equal `AGENT_MEMORY_OIDC_ISSUER`. |
 | `AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH` | `/dev/null` | Read by `compose.team.yaml`, not by the server: the file on the host that holds the provider app's secret, mounted as a compose secret at `/run/secrets/oidc_client_secret`. See [deploy.md](deploy.md#sign-in-with-the-organizations-provider). |
 | `AGENT_MEMORY_EMBEDDER`, `AGENT_MEMORY_EMBED_MODEL` | `fastembed`, `BAAI/bge-small-en-v1.5` | See [embedding-model.md](embedding-model.md). |
 

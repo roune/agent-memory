@@ -693,7 +693,7 @@ class ComposeFilesTest(unittest.TestCase):
     def test_compose_team_yaml_passes_sign_in_and_reads_the_secret_from_a_file(self):
         text = (ROOT / "compose.team.yaml").read_text()
         server = self.service("compose.team.yaml", "server")
-        for name in ("AGENT_MEMORY_PUBLIC_URL", "AGENT_MEMORY_OIDC_ISSUER", "AGENT_MEMORY_OIDC_CLIENT_ID"):
+        for name in ("AGENT_MEMORY_PUBLIC_URL", "AGENT_MEMORY_OIDC_ISSUER", "AGENT_MEMORY_OIDC_CLIENT_ID", "AGENT_MEMORY_EMA_ISSUER"):
             self.assertIn(f"{name}: ${{{name}:-}}", server)
         self.assertIn("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret", server)
         self.assertIn("    secrets:\n      - oidc_client_secret\n", server)

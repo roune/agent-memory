@@ -308,6 +308,22 @@ def member_by_person(store, person):
     return _read(store, lambda connection: _member(connection, "person", person), None)
 
 
+def member_by_identity(store, issuer, sub):
+    """(Member or None, why) for the provider account a sign-in bound; why is "unbound", "retired" or ""."""
+
+    def work(connection):
+        bound = connection.execute(
+            "SELECT person, retired_at FROM signin_identity WHERE iss = ? AND sub = ?", (issuer, sub)
+        ).fetchone()
+        if bound is None:
+            return None, "unbound"
+        if bound["retired_at"] is not None:
+            return None, "retired"
+        return _member(connection, "person", bound["person"]), ""
+
+    return _read(store, work, (None, "unbound"))
+
+
 def member_by_email(store, email):
     return _read(store, lambda connection: _member(connection, "email", clean_email(email)), None)
 

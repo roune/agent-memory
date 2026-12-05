@@ -53,6 +53,8 @@ services:
       AGENT_MEMORY_OIDC_ISSUER: ${AGENT_MEMORY_OIDC_ISSUER:-}
       AGENT_MEMORY_OIDC_CLIENT_ID: ${AGENT_MEMORY_OIDC_CLIENT_ID:-}
       AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      # Okta zero-touch: equal to AGENT_MEMORY_OIDC_ISSUER, or empty (off).
+      AGENT_MEMORY_EMA_ISSUER: ${AGENT_MEMORY_EMA_ISSUER:-}
     secrets:
       - oidc_client_secret
     ports:
