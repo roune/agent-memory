@@ -527,6 +527,18 @@ sequenceDiagram
 6. **Refresh.** `grant_type=refresh_token` gives a new one-hour access token and a new refresh token in the same family; an access token never outlives its family. Each refresh checks again that the person is an active member, the client isn't blocked, and the grant hasn't been withdrawn. A refresh token works once: one used again revokes its whole family and the access tokens it gave, and the audit log records `refresh_reused`. A wrong `scope` or `resource` is refused before the token is spent. The token is spent last, in the same transaction that checks once more that nothing ended the sign-in meanwhile (a withdrawal, a sign-out, a block, another request with the same token) and makes its successor; so a refresh that fails on the way leaves the token for the client to try again, and a revocation that lands during a refresh ends it too. Revoking a refresh token at `/oauth/revoke` ends its family; a token issued to an MCP client is revoked only by that client, and a confidential client's only with its credentials. Signing out everywhere, and `agent-memory-server token revoke --person`, end a person's refresh tokens. Refreshes write no audit row each; the sign-in's first token does.
 7. **Cleanup.** Access tokens and refresh tokens are deleted a day after they end; a used refresh token is kept a week. A reuse after that is still caught: a refresh token (`amr_<family>_<random>`) names its family, and a family still alive means the token was used before.
 
+### Editors, checked by hand
+
+Each editor below was connected straight to a test server's `/mcp`, with sign-in through a stand-in provider, on 5 December 2026. Connected means it signed in, got a token, and listed `search`, `get` and `list`; the tools weren't called from a model session, but a call takes the same token check as the listing.
+
+| Client | Version | How it names itself | What to do | Result |
+| --- | --- | --- | --- | --- |
+| Claude Code | 2.1.332 | A client ID metadata document, `https://claude.ai/oauth/claude-code-client-metadata` | `claude mcp add --transport http agent-memory https://memory.acme.internal/mcp`, then `/mcp` in a session, or `claude mcp login agent-memory`. On a machine without a browser, `claude mcp login --no-browser agent-memory` prints the address, and asks in the terminal for the address the browser ends at. | Connected with dynamic registration off. A one-hour read token and a refresh token. With the MCP clients setting on allowed, an owner allows that client ID first. |
+| Cursor CLI (`cursor-agent`) | 2026.03.18 | Dynamic registration, or a client ID set in its `mcp.json`. It has no metadata document: with registration off and no client ID, it stops with "Incompatible auth server: does not support dynamic client registration". | Either an owner turns dynamic registration on, or registers it on the host, `client add --name Cursor --redirect-uri http://localhost:8787/callback`, and each person puts the client ID it prints in `.cursor/mcp.json` or `~/.cursor/mcp.json`: `{"mcpServers": {"agent-memory": {"url": "https://memory.acme.internal/mcp", "auth": {"CLIENT_ID": "amc_…"}}}}`. Then `cursor-agent mcp login agent-memory`. | Connected both ways. Its callback is always `http://localhost:8787/callback`, and it sends no `state`; PKCE binds the code instead. |
+| Cursor (the editor), VS Code, Codex, a claude.ai custom connector | | | | Not checked yet. `agent-memory mcp`, which `connect --editor` writes, works in each of them. A claude.ai connector needs the server on a public https address, since claude.ai calls it from Anthropic's side. |
+
+Neither needed a change to the server.
+
 ### Clients
 
 | Kind | Client ID | How it gets here |
