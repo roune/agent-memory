@@ -1,4 +1,4 @@
-"""agent-memory-server serve | reindex | token.
+"""agent-memory-server serve | reindex | token | owner | member.
 
   serve    take the server lock, check the embedder, and answer on 0.0.0.0:8765
   reindex  with the server stopped: build the configured embedder's collection
@@ -6,6 +6,9 @@
   token    create, list and revoke bearer tokens (see auth.py). Run it next to
            the server: docker compose exec server agent-memory-server token …
            create --expires 90d sets an end; revoke --person revokes them all.
+  owner    add, list and remove the owners of a server with sign-in
+  member   list the members, and rebind one whose provider account was
+           created again (see member_cli.py)
 
 Settings come from environment variables (see settings.py).
 """
@@ -19,7 +22,7 @@ from datetime import datetime, timezone
 import embedder as embedders
 import memory_rules
 
-from agent_memory_server import auth
+from agent_memory_server import auth, member_cli
 from agent_memory_server.embedding import Embedding, EmbeddingMismatch
 from agent_memory_server.lock import ServerLock
 from agent_memory_server.qdrant import Qdrant, QdrantError
@@ -62,6 +65,7 @@ def _parser():
     revoke = actions.add_parser("revoke", help="revoke a token and the tokens minted from it")
     revoke.add_argument("token_id", nargs="?", help="the token to revoke")
     revoke.add_argument("--person", help="instead, revoke every active token of this person")
+    member_cli.add_parsers(commands)
     return parser
 
 
@@ -100,6 +104,11 @@ def _create_app(settings, store, embedding):
 
 
 def serve(settings, store, model, qdrant, host, port, start=_uvicorn, build=_create_app, err=sys.stderr):
+    problems = settings.signin_problems()
+    if problems:
+        for problem in problems:
+            print(f"agent-memory-server: {problem}", file=err)
+        return 1
     lock = ServerLock(settings.lock_path)
     if not lock.acquire():
         print(f"agent-memory-server: another server or a reindex holds {settings.lock_path}", file=err)
@@ -269,6 +278,8 @@ def run(
     store = ServerStore(settings.db_path)
     if args.command == "token":
         return run_token(store, args, out=out, err=err)
+    if args.command in ("owner", "member"):
+        return member_cli.run(store, args, out=out, err=err)
     try:
         model = _embedder(settings, environ, model)
     except embedders.EmbedderError as error:

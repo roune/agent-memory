@@ -11,13 +11,24 @@ AGENT_MEMORY_ALLOWED_HOSTS    Host headers to answer (127.0.0.1:8765,localhost:8
 AGENT_MEMORY_ALLOWED_ORIGINS  browser Origins to answer (none)
 AGENT_MEMORY_EMBED_RETRY      seconds between embed retries (30)
 
+Sign-in with the organization's own provider (docs/sso-plan.md). Setting
+AGENT_MEMORY_OIDC_ISSUER turns it on, and then the others are required:
+
+AGENT_MEMORY_PUBLIC_URL               the server's https origin, no path; its
+                                      host and origin join the allowed ones
+AGENT_MEMORY_OIDC_ISSUER              e.g. https://accounts.google.com
+AGENT_MEMORY_OIDC_CLIENT_ID           the app the admin registered
+AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE  a file holding its secret, never the secret
+
 The embedder comes from AGENT_MEMORY_EMBEDDER and AGENT_MEMORY_EMBED_MODEL,
 read by embedder.config_from_env().
 """
 
+import ipaddress
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_HOSTS = ("127.0.0.1:8765", "localhost:8765")
 
@@ -38,6 +49,10 @@ class Settings:
     allowed_hosts: tuple = DEFAULT_HOSTS
     allowed_origins: tuple = ()
     retry_seconds: float = 30.0
+    public_url: str = ""
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret_file: str = ""
 
     @property
     def db_path(self):
@@ -51,19 +66,105 @@ class Settings:
     def auth_off(self):
         return self.auth == "off"
 
+    @property
+    def signin_on(self):
+        return bool(self.oidc_issuer)
+
+    def client_secret(self):
+        """The provider app's secret, read from its file each time, never kept in the environment."""
+        return Path(self.oidc_client_secret_file).read_text(encoding="utf-8").strip()
+
+    def signin_problems(self):
+        """What stops sign-in from starting, one line each; empty when it can start or is off."""
+        if not self.signin_on:
+            return []
+        problems = []
+        if self.auth_off:
+            problems.append("AGENT_MEMORY_OIDC_ISSUER needs auth on; unset AGENT_MEMORY_AUTH=off")
+        problems.extend(url_problems("AGENT_MEMORY_OIDC_ISSUER", self.oidc_issuer, path_ok=True))
+        if not self.public_url:
+            problems.append("AGENT_MEMORY_PUBLIC_URL is required for sign-in")
+        else:
+            problems.extend(url_problems("AGENT_MEMORY_PUBLIC_URL", self.public_url, path_ok=False))
+        if not self.oidc_client_id:
+            problems.append("AGENT_MEMORY_OIDC_CLIENT_ID is required for sign-in")
+        if not self.oidc_client_secret_file:
+            problems.append("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE is required for sign-in")
+        else:
+            try:
+                if not self.client_secret():
+                    problems.append(f"{self.oidc_client_secret_file} is empty")
+            except OSError as error:
+                problems.append(f"can't read AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: {error.strerror or error}")
+        return problems
+
     @classmethod
     def from_env(cls, environ=None):
         environ = os.environ if environ is None else environ
         data_dir = Path(environ.get("AGENT_MEMORY_SERVER_DATA") or "/data")
         models = environ.get("AGENT_MEMORY_MODELS_DIR")
         retry = environ.get("AGENT_MEMORY_EMBED_RETRY")
+        public_url = (environ.get("AGENT_MEMORY_PUBLIC_URL") or "").strip()
+        hosts = _csv(environ.get("AGENT_MEMORY_ALLOWED_HOSTS"), DEFAULT_HOSTS)
+        origins = _csv(environ.get("AGENT_MEMORY_ALLOWED_ORIGINS"))
+        if public_url and not url_problems("AGENT_MEMORY_PUBLIC_URL", public_url, path_ok=False):
+            public_url = public_url.rstrip("/")
+            parts = urlsplit(public_url)
+            hosts = _join(hosts, _host_with_port(parts))
+            origins = _join(origins, f"{parts.scheme}://{parts.netloc}".lower())
         return cls(
             data_dir=data_dir,
             models_dir=Path(models) if models else data_dir / "models",
             qdrant_url=(environ.get("AGENT_MEMORY_QDRANT_URL") or "http://qdrant:6333").rstrip("/"),
             qdrant_api_key=environ.get("AGENT_MEMORY_QDRANT_API_KEY") or "",
             auth=(environ.get("AGENT_MEMORY_AUTH") or "on").strip().lower(),
-            allowed_hosts=_csv(environ.get("AGENT_MEMORY_ALLOWED_HOSTS"), DEFAULT_HOSTS),
-            allowed_origins=_csv(environ.get("AGENT_MEMORY_ALLOWED_ORIGINS")),
+            allowed_hosts=hosts,
+            allowed_origins=origins,
             retry_seconds=float(retry) if retry else 30.0,
+            public_url=public_url,
+            # Kept as given: the discovery document must name this issuer
+            # exactly, and some providers' issuers end in "/".
+            oidc_issuer=(environ.get("AGENT_MEMORY_OIDC_ISSUER") or "").strip(),
+            oidc_client_id=(environ.get("AGENT_MEMORY_OIDC_CLIENT_ID") or "").strip(),
+            oidc_client_secret_file=(environ.get("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE") or "").strip(),
         )
+
+
+def _join(values, value):
+    return values if value in values else (*values, value)
+
+
+def _host_with_port(parts):
+    """The Host header a browser sends for this URL: the port only when it isn't the scheme's default."""
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    default = {"https": 443, "http": 80}.get(parts.scheme)
+    return f"{host}:{parts.port}" if parts.port and parts.port != default else host
+
+
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def url_problems(name, value, path_ok):
+    """Why an issuer or public URL can't be used: https (http only on loopback, for tests), and no query."""
+    try:
+        parts = urlsplit(value)
+        parts.port
+    except ValueError:
+        return [f"{name} is not a URL: {value!r}"]
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        return [f"{name} must be an https URL, not {value!r}"]
+    if parts.scheme == "http" and not is_loopback(parts.hostname):
+        return [f"{name} must be https (http only on a loopback address, for tests): {value!r}"]
+    if parts.query or parts.fragment or parts.username or parts.password:
+        return [f"{name} can't have a query, fragment or user: {value!r}"]
+    if not path_ok and parts.path not in ("", "/"):
+        return [f"{name} must be an origin with no path, such as https://memory.acme.internal: {value!r}"]
+    return []

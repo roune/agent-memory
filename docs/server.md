@@ -292,7 +292,9 @@ flowchart TD
   live -- no --> r401c["401<br/>code: expired"]
   live -- yes --> bound{"the path is under<br/>its resource, if any?"}
   bound -- no --> r401d["401<br/>code: resource"]
-  bound -- yes --> scope{"has the route's scope?<br/>read · write · admin"}
+  bound -- yes --> member{"from sign-in, and its person<br/>not an active member?"}
+  member -- yes --> r401e["401<br/>code: removed"]
+  member -- no --> scope{"has the route's scope?<br/>read · write · admin<br/>(from sign-in: what the role allows now)"}
   scope -- no --> r403a["403"]
   scope -- yes --> write{"POST /v1/memories?"}
   write -- no --> answer
@@ -309,7 +311,7 @@ flowchart TD
 - **Children:** a child token belongs to the same person, with `read` only, and the parent's resource. Revoking a token revokes every token minted from it, and a child stops working when its parent expires.
 - **Expiry:** a token made with `--expires 90d` (or `12h`) stops working at that time; without it, it never expires. An expired token gets 401 with `"code": "expired"`, and an unknown or revoked one `"code": "invalid"`, both with `WWW-Authenticate: Bearer error="invalid_token"`, so a client can tell them apart and from a request that sent no token. An expired token no longer holds its person's name for `token create`. The CLI's outbox keeps its queue on any 401, as before.
 - **Resource:** a token bound to a path, such as `/mcp`, works on that path and below it, on a path-segment boundary (`/mcp/x`, not `/mcpx`), and gets 401 with `"code": "resource"` anywhere else. Hand-made tokens have none and work everywhere. Sign-in sets it ([sso-plan.md](sso-plan.md)).
-- **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, and `signin`, `setup` and `oauth` once sign-in lands) and when it was last used, written at most once an hour so a read rarely becomes a write.
+- **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, and `signin`, `setup` and `oauth` from [sign-in](#sign-in)) and when it was last used, written at most once an hour so a read rarely becomes a write.
 - **Import keeps people:** `/v1/admin/import` keeps each row's own `person`, because it moves memories that are already kept. That is why it needs `admin`.
 - **Supersede crosses orgs.** A write may supersede a memory in any org, not only the token's own. The stamp links the old row to the new one (`superseded_by`); the old text never changes, and every read token still sees both. This is intended: each person answers for what they write. Controls on it can come later.
 
@@ -328,6 +330,83 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 ```
 
 `token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, and their children. With auth on and no tokens yet, `serve` logs the command to create the first one.
+
+## Sign-in
+
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, and the checks every sign-in passes. The routes that use them come with the plan's next PRs.
+
+Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
+
+| Variable | |
+| --- | --- |
+| `AGENT_MEMORY_OIDC_ISSUER` | `https://accounts.google.com`, or `https://acme.okta.com`, exactly as the provider's discovery document names it. Setting it turns sign-in on. |
+| `AGENT_MEMORY_PUBLIC_URL` | The server's https origin with no path, such as `https://memory.acme.internal`. Its host and origin join the allowed hosts and origins. http only on a loopback address, for tests. |
+| `AGENT_MEMORY_OIDC_CLIENT_ID` | The app's client ID. |
+| `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | A file holding the app's secret, such as a compose secret, read when it is needed. The secret itself never goes in the environment. |
+
+With the issuer set, `serve` refuses to start, and names each problem, when another of them is missing, a URL isn't https, the secret file is empty or unreadable, or `AGENT_MEMORY_AUTH=off`.
+
+### Owners, members and roles
+
+Add the first owner on the host, before anyone signs in:
+
+```
+docker compose exec server agent-memory-server owner add --email miguel@acme.com --person miguel --org acme --team platform
+```
+
+The first owner sets the server's org, which every member writes as, and its default team. Their first sign-in completes it. Each member has a person name, an email, a role, a team, and the other teams they may write as.
+
+| Role | Memories | Admin panel (coming) |
+| --- | --- | --- |
+| Reader | read | none |
+| Member | read, write | none |
+| Admin | read, write | members other than owners and admins, their tokens, MCP clients, the audit log |
+| Owner | read, write | everything |
+| First owner | as Owner | as Owner; only the host can demote them (`owner remove`) |
+
+- **No role gives `admin`.** A token from sign-in never carries it, whatever scopes it was minted with.
+- **Roles reach tokens already issued.** A token from sign-in (and its children) takes its member's role and team at every request. A Member made a Reader can't write with the token they hold, and a removed member's tokens get 401 with `"code": "removed"`.
+- **More than one sign-in token is fine.** Sign-in tokens skip `token create`'s one-token-per-person check, since a member signs in from several machines. A hand-made token for a member's name still needs `--same-person`.
+
+### Sign-in settings
+
+They live in `memories.sqlite` and apply at the next sign-in. The admin panel will change them. The defaults let nobody in but the owners:
+
+| Setting | Default |
+| --- | --- |
+| Provisioning | Invite only: the verified email must be a member's. Automatic: anyone who passes the checks joins. |
+| Domains | none. Required for Automatic. |
+| Default role and team | Member, and the first owner's team |
+| Groups claim and group mappings | off |
+| Person name | the email's local part; or the whole email, or a named claim |
+| Default lifetime | 30 days |
+| MCP clients | any client with a metadata document |
+| Dynamic registration | off |
+
+### What every sign-in checks
+
+- **Discovery:** the provider's discovery document names `AGENT_MEMORY_OIDC_ISSUER` exactly, and its endpoints are https.
+- **The ID token:** signed with RS256 or ES256 (never `none` or HS256) by a key in the provider's JWKS, which is cached and fetched again for an unknown `kid` at most once a minute; `iss` exactly; the client ID in `aud`; `azp` equal to it whenever present, and required when `aud` names several clients; `exp`, and `iat` not in the future, within two minutes; and the `nonce`.
+- **`email_verified` is true.** Emails are compared without regard to case.
+- **The domain:** for Google, the `hd` claim must be one of the domains, since an email suffix alone doesn't prove a Workspace account. For other providers, the email's domain. Only when domains are set.
+- **Membership:** under Invite only, the email must be a member's. Under Automatic, a newcomer joins with the default role and team. A removed member is refused under both, until they are invited again.
+- **Groups:** with a groups claim and mappings set, each sign-in sets the person's role and team from their groups. The highest role wins; the first mapping that names a team, in the order the mappings are listed, gives the team, and the others are teams they may also write as. A person in no mapped group is refused, except the first owner.
+- **The person name:** one path segment, at most 64 of `A-Z a-z 0-9 . _ @ + -`. A name another member has, or one with hand-made tokens, is refused until an admin invites this email under a name.
+- **The binding:** the provider's `(iss, sub)` is bound to the member at their first sign-in, so a later sign-in with the same `sub` is the same person even after an email change.
+
+Every sign-in, every refusal with its reason, every token created or revoked, and every setting changed goes to the `audit` table.
+
+### A recreated account
+
+When an organization deletes someone's account at the provider and creates it again, the new account has a new `sub`, and its sign-in is refused even with the same email. Rebind it on the host:
+
+```
+docker compose exec server agent-memory-server member rebind --email miguel@acme.com
+```
+
+The next verified sign-in with that email binds the new account to the same person, role, team and tokens, and the old `sub` is refused from then on. Rebind is for the same person only: when an email has passed to someone else, remove the old member and invite the new person under another name.
+
+`owner add`, `owner list`, `owner remove`, `member list` and `member rebind` work while the provider is down, so a server whose sign-in is broken can still be fixed.
 
 ## A write, step by step
 
@@ -410,6 +489,8 @@ In compose, the variables in the settings table below come from `.env`. To switc
 agent-memory-server serve [--host 0.0.0.0] [--port 8765]
 agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
 agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
+agent-memory-server owner add --email <e> --person <name> --org <org> --team <team> | list | remove --email <e>
+agent-memory-server member list | rebind --email <e>
 ```
 
 `serve` holds `/data/server.lock`. `reindex` takes the same lock, so stop the server first:
@@ -444,6 +525,7 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 | `AGENT_MEMORY_ALLOWED_HOSTS` | `127.0.0.1:8765,localhost:8765` | See the browser rules. `compose.yaml`'s default is `127.0.0.1:8765` plus `127.0.0.1` and `localhost` on `AGENT_MEMORY_PORT`. `compose.team.yaml` has no default: it puts `127.0.0.1:8765` in front of the names you set. If you set it yourself, keep `127.0.0.1:8765`, which the image's health check sends. |
 | `AGENT_MEMORY_ALLOWED_ORIGINS` | none | See the browser rules. |
 | `AGENT_MEMORY_MODELS_DIR` | `/opt/agent-memory/models` in the image | Where the baked checkpoint is. The image sets `HF_HUB_OFFLINE=1`, so the server never downloads a model. |
+| `AGENT_MEMORY_OIDC_ISSUER`, `AGENT_MEMORY_PUBLIC_URL`, `AGENT_MEMORY_OIDC_CLIENT_ID`, `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | none | Sign-in; see [Sign-in](#sign-in). |
 | `AGENT_MEMORY_EMBEDDER`, `AGENT_MEMORY_EMBED_MODEL` | `fastembed`, `BAAI/bge-small-en-v1.5` | See [embedding-model.md](embedding-model.md). |
 
 ## Tests

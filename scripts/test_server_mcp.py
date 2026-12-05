@@ -25,7 +25,7 @@ from agent_memory_server.mcp_tools import QueryError
 from agent_memory_server.qdrant import Qdrant
 from agent_memory_server.settings import Settings
 from agent_memory_server.store import ServerStore
-from server_doubles import FakeQdrant, HashEmbedder
+from server_doubles import FakeQdrant, HashEmbedder, active_member
 
 if HAVE_SERVER:
     from starlette.testclient import TestClient
@@ -375,6 +375,7 @@ class McpAuthTest(McpCase):
                 self.assertEqual(response.headers["www-authenticate"], 'Bearer error="invalid_token"')
 
     def test_a_token_bound_to_mcp_works_only_there(self):
+        active_member(self.store, "eve")
         _, bound = self.store.create_token("eve", "Acme", "Platform", ("read",), resource="/mcp", source="oauth")
         self.assertEqual(self.initialize(bound).status_code, 200)
         refused = self.client.get("/v1/memories", headers={"Authorization": f"Bearer {bound}"})

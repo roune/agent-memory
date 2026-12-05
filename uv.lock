@@ -1476,12 +1476,14 @@ source = { editable = "." }
 server = [
     { name = "fastembed" },
     { name = "mcp" },
+    { name = "pyjwt", extra = ["crypto"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "fastembed", marker = "extra == 'server'", specifier = "==0.9.1" },
     { name = "mcp", marker = "extra == 'server'", specifier = "==2.3.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'server'", specifier = "==2.15.1" },
 ]
 provides-extras = ["server"]
 

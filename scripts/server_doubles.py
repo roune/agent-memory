@@ -148,3 +148,125 @@ class FakeQdrant:
 
     def payloads(self, name):
         return {point["payload"]["document_id"]: point["payload"] for point in self.collections[name]["points"].values()}
+
+
+ISSUER = "https://idp.acme.test"
+CLIENT_ID = "agent-memory-test"
+CLIENT_SECRET = "s3cret-from-the-provider"
+
+
+def active_member(store, person, role="member", team="Platform", email=None, sub=None):
+    """Invite a member and sign them in once, so their sign-in tokens work. Standard library only."""
+    from agent_memory_server import members
+
+    email = email or f"{person}@acme.test"
+    members.invite(store, email, person, role, team)
+    return members.admit(store, {"sub": sub or f"sub-{person}", "email": email, "email_verified": True}, ISSUER)
+
+
+class FakeProvider:
+    """An OpenID provider in process: discovery, JWKS and a token endpoint, as Provider's fetch.
+
+    Signs with an RSA and an EC key generated per instance. Needs pyjwt[crypto].
+    """
+
+    def __init__(self, issuer=ISSUER, client_id=CLIENT_ID, client_secret=CLIENT_SECRET):
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+        self.jwt = jwt
+        self.issuer = issuer
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.private = {
+            "k1": (rsa.generate_private_key(public_exponent=65537, key_size=2048), "RS256"),
+            "e1": (ec.generate_private_key(ec.SECP256R1()), "ES256"),
+        }
+        self.published = ["k1", "e1"]
+        self.discovery_issuer = issuer
+        self.auth_methods = ["client_secret_basic", "client_secret_post"]
+        self.fetched = []
+        self.codes = {}
+        self.token_requests = []
+
+    def add_key(self, kid, algorithm="RS256"):
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if algorithm == "RS256" else ec.generate_private_key(ec.SECP256R1())
+        self.private[kid] = (key, algorithm)
+        return kid
+
+    def _jwk(self, kid):
+        key, algorithm = self.private[kid]
+        maker = self.jwt.algorithms.RSAAlgorithm if algorithm == "RS256" else self.jwt.algorithms.ECAlgorithm
+        jwk = maker.to_jwk(key.public_key(), as_dict=True)
+        return {**jwk, "kid": kid, "use": "sig", "alg": algorithm}
+
+    def fetch(self, url, data=None, headers=None):
+        from agent_memory_server.oidc import ProviderError
+
+        self.fetched.append(url)
+        if url == self.issuer.rstrip("/") + "/.well-known/openid-configuration":
+            return {
+                "issuer": self.discovery_issuer,
+                "authorization_endpoint": f"{self.issuer}/authorize",
+                "token_endpoint": f"{self.issuer}/token",
+                "jwks_uri": f"{self.issuer}/jwks",
+                "token_endpoint_auth_methods_supported": list(self.auth_methods),
+                "id_token_signing_alg_values_supported": ["RS256", "ES256"],
+            }
+        if url == f"{self.issuer}/jwks":
+            return {"keys": [self._jwk(kid) for kid in self.published]}
+        if url == f"{self.issuer}/token":
+            return self._token(data, headers or {})
+        raise ProviderError(f"{url} answered 404")
+
+    def _token(self, data, headers):
+        import base64
+        from urllib.parse import parse_qs, unquote
+
+        from agent_memory_server.oidc import ProviderError
+
+        fields = {name: values[0] for name, values in parse_qs(data.decode("ascii")).items()}
+        self.token_requests.append((fields, headers))
+        if "Authorization" in headers:
+            pair = base64.b64decode(headers["Authorization"].removeprefix("Basic ")).decode("utf-8")
+            client_id, _, secret = pair.partition(":")
+            client_id, secret = unquote(client_id), unquote(secret)
+        else:
+            client_id, secret = fields.get("client_id"), fields.get("client_secret")
+        if (client_id, secret) != (self.client_id, self.client_secret):
+            raise ProviderError(f"{self.issuer}/token answered 401: invalid_client")
+        grant = self.codes.pop(fields.get("code"), None)
+        if grant is None or grant["verifier"] != fields.get("code_verifier") or grant["redirect_uri"] != fields.get("redirect_uri"):
+            raise ProviderError(f"{self.issuer}/token answered 400: invalid_grant")
+        return {"access_token": "provider-access", "token_type": "Bearer", "id_token": grant["id_token"]}
+
+    def grant(self, code, verifier, redirect_uri, id_token):
+        """Make code redeemable once for id_token, as the provider's /authorize would."""
+        self.codes[code] = {"verifier": verifier, "redirect_uri": redirect_uri, "id_token": id_token}
+
+    def id_token(self, kid="k1", algorithm=None, signing_key=None, headers=None, **claims):
+        """A signed ID token. Claims default to a valid one for alice@acme.test with nonce n-1; None drops a claim."""
+        import time
+
+        now = int(time.time())
+        body = {
+            "iss": self.issuer,
+            "aud": self.client_id,
+            "sub": "sub-alice",
+            "email": "alice@acme.test",
+            "email_verified": True,
+            "iat": now,
+            "exp": now + 300,
+            "nonce": "n-1",
+        }
+        body.update(claims)
+        body = {name: value for name, value in body.items() if value is not None}
+        key, own_algorithm = self.private.get(kid, (None, "RS256"))
+        return self.jwt.encode(
+            body,
+            signing_key if signing_key is not None else key,
+            algorithm=algorithm or own_algorithm,
+            headers={"kid": kid, **(headers or {})},
+        )

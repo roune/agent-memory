@@ -38,7 +38,7 @@ from starlette.routing import Route
 
 from store_core import StoreError
 
-from agent_memory_server import auth, mcp_tools, package_version, rules
+from agent_memory_server import auth, mcp_tools, members, package_version, rules
 
 log = logging.getLogger("agent_memory_server")
 
@@ -136,6 +136,8 @@ def create_app(settings, store, embedding, retry_seconds=None):
 
         A valid token is known, not revoked (nor its parent), not expired (nor
         its parent: code expired), and used on its resource (code resource).
+        A token from sign-in also needs its person to be an active member
+        (code removed), and takes the member's role and team as they are now.
         """
         if settings.auth_off:
             return auth.Caller.local()
@@ -147,7 +149,7 @@ def create_app(settings, store, embedding, retry_seconds=None):
             raise auth.AuthError(401, "unknown or revoked token", code="invalid")
         auth.check_live(row)
         auth.check_resource(row, request.url.path)
-        found = auth.Caller.from_row(row)
+        found = members.live_caller(auth.Caller.from_row(row), row)
         if scope:
             found.require(scope)
         if auth.needs_touch(row.get("last_used_at")):

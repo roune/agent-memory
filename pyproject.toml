@@ -41,6 +41,9 @@ Documentation = "https://github.com/roune/agent-memory/blob/main/docs/deploy.md"
 server = [
     "mcp==2.3.0",
     "fastembed==0.9.1",
+    # Checks the sign-in provider's ID tokens (docs/sso-plan.md). The MCP SDK
+    # already depends on it; the server now imports it itself.
+    "pyjwt[crypto]==2.15.1",
 ]
 
 [project.scripts]
