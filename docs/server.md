@@ -407,7 +407,8 @@ With sign-in on, the server is an OAuth 2.1 authorization server for itself. It 
 | `GET /oauth/authorize` | Checks the request and shows the confirmation page. |
 | `POST /oauth/consent` | The confirmation page's Continue, which goes to the provider, or Cancel. |
 | `GET /oauth/callback` | The provider's answer. |
-| `GET /oauth/code` | Shows the code to paste, for `login --no-browser`. |
+| `GET /oauth/code` | The redirect URI for `login --no-browser`. The page that ends such a sign-in shows the code itself, so the code never sits in a URL, and this route shows only a note. |
+| `GET /oauth/style.css` | The pages' stylesheet. |
 | `POST /oauth/token` | Trades the code and its PKCE verifier for an `am_` token. |
 | `POST /oauth/revoke` | Revokes a token (RFC 7009). A public client sends no secret. |
 
@@ -419,11 +420,11 @@ With sign-in on, the server is an OAuth 2.1 authorization server for itself. It 
    - optionally a `lifetime` (`<n>h`, `<n>d` or `never`). Without one, it gets the default lifetime.
    Anything else is refused. Before the redirect URI is known to be good, the refusal is a page; after, it goes back to the client with `error`, `state` and `iss`.
 2. **The confirmation page** is shown at every sign-in. It says what asks, for which scopes, and until when. Its form carries a one-time value, and its POST must come from the public URL's `Origin`.
-3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie.
-4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes old. It checks the provider's `iss` when sent, exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`.
-5. **The token request.** The code works once, for five minutes, with the verifier, the same redirect URI, and the same resource. A code used twice revokes the token its first use gave. The token is a `signin` token for the whole server, with the scopes the role allows now and the chosen lifetime. The answer also gives the person, org, team, role and `expires_at`.
+3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie. Two sign-ins started at once in one browser share that cookie, so only the later one can finish.
+4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes after Continue. It checks the provider's `iss` (which must be there when the provider's discovery says it sends one), exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`. For `login --no-browser`, the callback's page shows the code and state to paste instead.
+5. **The token request.** The code works once, for five minutes, with the verifier, the same redirect URI, and the same resource. A wrong verifier spends nothing. A code presented again with its verifier, within its five minutes, revokes the token its first use gave, even when the two arrive together. The token is a `signin` token for the whole server, with the scopes the role allows now and the chosen lifetime. The answer also gives the person, org, team, role and `expires_at`.
 
-Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self' …`, plus `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. A page has no script, and every value on it is escaped. A server without `AGENT_MEMORY_OIDC_ISSUER` has none of these routes.
+Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'`, plus `Referrer-Policy: same-origin`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Not `no-referrer`: with it, a browser sends `Origin: null` on the form's POST. Continue and Cancel answer with a page that moves on by meta refresh, not a redirect, because Chrome checks `form-action` on every redirect after a form's POST, and providers that hand off to another sign-in service redirect through other origins. Redirects send `no-referrer`. A page has no script, and every value on it is escaped. A server without `AGENT_MEMORY_OIDC_ISSUER` has none of these routes.
 
 ### A recreated account
 

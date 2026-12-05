@@ -1,8 +1,16 @@
 """The server's few HTML pages and their headers (docs/sso-plan.md, "Rules for the browser pages"). Needs Starlette.
 
-Every page sends a strict Content-Security-Policy, no-referrer and no-store,
-and has no script. Every value goes through html.escape. form-action lists
-'self' and, on a page whose POST ends in a redirect elsewhere, that origin.
+Every page sends a strict Content-Security-Policy, Referrer-Policy:
+same-origin and no-store, and has no script. Every value goes through
+html.escape.
+
+- Pages send same-origin, not no-referrer: a browser sends Origin: null on a
+  form POST from a no-referrer page, and the forms' POSTs must carry this
+  server's origin. Redirects send no-referrer.
+- form-action is 'self'. A form whose answer leaves this server answers with
+  forward(): a page that moves on by meta refresh. Chrome checks form-action
+  on every redirect after a form POST, which would block a provider that
+  redirects through another origin, and can't name an [::1] redirect.
 """
 
 import html
@@ -31,27 +39,38 @@ def origin(url):
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def security_headers(form_action=()):
-    sources = " ".join(dict.fromkeys(("'self'", *form_action)))
+def security_headers():
     return {
         "Content-Security-Policy": (
-            f"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action {sources}"
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
         ),
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "same-origin",
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
     }
 
 
-def page(title, body, status=200, form_action=(), headers=None):
+def page(title, body, status=200, headers=None, head=""):
     """An HTML page. body is HTML the caller built with escape()."""
     document = (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        f"<title>{escape(title)}</title><link rel=\"stylesheet\" href=\"{STYLE_PATH}\"></head>"
+        f"{head}<title>{escape(title)}</title><link rel=\"stylesheet\" href=\"{STYLE_PATH}\"></head>"
         f"<body><main><h1>{escape(title)}</h1>{body}</main></body></html>"
     )
-    return HTMLResponse(document, status_code=status, headers={**security_headers(form_action), **(headers or {})})
+    return HTMLResponse(document, status_code=status, headers={**security_headers(), **(headers or {})})
+
+
+def forward(url, title="One moment", note="Going on to your sign-in.", headers=None):
+    """The answer to a form whose next step is another origin: a page that goes there by meta refresh.
+
+    It isn't a redirect, so the form's form-action doesn't cover where it
+    goes next. The link is there for a browser that doesn't refresh.
+    """
+    body = f'<p>{escape(note)}</p><p><a href="{escape(url)}">Continue</a></p>'
+    response = page(title, body, headers=headers, head=f'<meta http-equiv="refresh" content="0;url={escape(url)}">')
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def redirect(url, headers=None):

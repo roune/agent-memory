@@ -184,6 +184,8 @@ class FakeProvider:
         }
         self.published = ["k1", "e1"]
         self.discovery_issuer = issuer
+        # More discovery fields, for a test.
+        self.extra_discovery = {}
         self.auth_methods = ["client_secret_basic", "client_secret_post"]
         self.fetched = []
         self.codes = {}
@@ -215,6 +217,7 @@ class FakeProvider:
                 "jwks_uri": f"{self.issuer}/jwks",
                 "token_endpoint_auth_methods_supported": list(self.auth_methods),
                 "id_token_signing_alg_values_supported": ["RS256", "ES256"],
+                **self.extra_discovery,
             }
         if url == f"{self.issuer}/jwks":
             return {"keys": [self._jwk(kid) for kid in self.published]}

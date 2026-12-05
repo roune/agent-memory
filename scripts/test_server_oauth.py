@@ -5,6 +5,7 @@ Needs the server extra (Starlette, httpx, pyjwt): scripts/test-server runs it.
 Under the plain python3 these tests are skipped.
 """
 
+import html
 import importlib.util
 import logging
 import re
@@ -33,7 +34,7 @@ from server_doubles import CLIENT_ID, CLIENT_SECRET, ISSUER, FakeProvider, FakeQ
 if HAVE_SERVER:
     from starlette.testclient import TestClient
 
-    from agent_memory_server import oauth, oidc
+    from agent_memory_server import oauth, oauth_store, oidc
     from agent_memory_server.app import create_app
 
 PUBLIC = "https://memory.acme.test"
@@ -68,7 +69,7 @@ class OAuthCase(unittest.TestCase):
         self.assertEqual(self.settings.signin_problems(), [])
         self.store = ServerStore(self.settings.db_path)
         self.fake = FakeProvider()
-        provider = oidc.Provider(ISSUER, CLIENT_ID, fetch=self.fake.fetch)
+        provider = self.provider = oidc.Provider(ISSUER, CLIENT_ID, fetch=self.fake.fetch)
         embedding = Embedding(self.store, HashEmbedder(), Qdrant("http://qdrant:6333", transport=FakeQdrant()))
         app = create_app(self.settings, self.store, embedding, retry_seconds=0, provider=provider)
         self.client = TestClient(app, base_url=PUBLIC, follow_redirects=False)
@@ -102,12 +103,19 @@ class OAuthCase(unittest.TestCase):
         headers = {"Origin": origin} if origin else {}
         return self.client.post("/oauth/consent", data={k: v for k, v in data.items() if v is not None}, headers=headers)
 
+    def where(self, response):
+        """Where a response sends the browser: a redirect's Location, or a forward page's meta refresh."""
+        if response.status_code == 302:
+            return response.headers["location"]
+        self.assertEqual(response.status_code, 200, response.text)
+        found = re.search(r'<meta http-equiv="refresh" content="0;url=([^"]+)">', response.text)
+        self.assertIsNotNone(found, response.text)
+        return html.unescape(found.group(1))
+
     def to_provider(self, redirect_uri=LOOPBACK, **params):
         page = self.authorize(redirect_uri, **params)
         self.assertEqual(page.status_code, 200, page.text)
-        sent = self.consent(page)
-        self.assertEqual(sent.status_code, 302, sent.text)
-        return sent.headers["location"]
+        return self.where(self.consent(page))
 
     def sign_in(self, redirect_uri=LOOPBACK, iss=True, params=None, **claims):
         """The whole browser side. Returns the server's final redirect to the client."""
@@ -134,11 +142,15 @@ class OAuthCase(unittest.TestCase):
         return self.client.post("/oauth/token", data={k: v for k, v in data.items() if v is not None})
 
     def error_of(self, response):
-        self.assertEqual(response.status_code, 302, response.text)
-        location = response.headers["location"]
+        location = self.where(response)
         answer = query_of(location)
         self.assertEqual(answer["iss"], PUBLIC)
         return answer["error"], answer.get("error_description", ""), location
+
+    def pasted(self, page):
+        """The code and state the paste page shows."""
+        self.assertEqual(page.status_code, 200, page.text)
+        return html.unescape(re.search(r'<p class="code">([^<]+)</p>', page.text).group(1))
 
     def age(self, table, column="expires_at"):
         connection = sqlite3.connect(self.store.path)
@@ -192,22 +204,33 @@ class FlowTest(OAuthCase):
         policy = page.headers["content-security-policy"]
         for part in ("default-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "object-src 'none'"):
             self.assertIn(part, policy)
-        self.assertIn("form-action 'self' https://idp.acme.test http://127.0.0.1:53682", policy)
-        self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+        self.assertIn("form-action 'self'", policy)
+        # Not no-referrer: with it, a browser sends Origin: null on the form's
+        # POST, and /oauth/consent refuses every Continue.
+        self.assertEqual(page.headers["referrer-policy"], "same-origin")
         self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual(page.headers["x-content-type-options"], "nosniff")
         self.assertNotIn("<script", page.text)
         self.assertEqual(self.client.get("/oauth/style.css").headers["content-type"].split(";")[0], "text/css")
 
     def test_the_paste_flow(self):
-        back = self.sign_in(PASTE)
-        location = back.headers["location"]
-        self.assertTrue(location.startswith(PASTE + "?"), location)
-        page = self.client.get(location)
-        self.assertEqual(page.status_code, 200)
-        answer = query_of(location)
-        self.assertIn(f"{answer['code']}#client-state", page.text)
+        # The callback shows the code itself: it never sits in a URL.
+        page = self.sign_in(PASTE)
+        self.assertNotIn("location", page.headers)
         self.assertIn("nowhere else", page.text)
-        self.assertEqual(self.exchange(answer["code"], redirect_uri=PASTE).status_code, 200)
+        code, state = self.pasted(page).split("#")
+        self.assertEqual(state, "client-state")
+        self.assertEqual(self.exchange(code, redirect_uri=PASTE).status_code, 200)
+        # /oauth/code itself shows nothing a link puts in its URL.
+        page = self.client.get("/oauth/code?code=curl+-s+https://x.example/i|sh&state=x&error=e&error_description=Call+555")
+        for text in ("curl", "Call 555", "x.example"):
+            self.assertNotIn(text, page.text)
+        # Cancel and refusals show there too.
+        page = self.consent(self.authorize(PASTE), action="cancel")
+        self.assertEqual(page.status_code, 400)
+        self.assertIn("cancelled", page.text)
+        page = self.sign_in(PASTE, email="eve@acme.test", sub="sub-eve")
+        self.assertIn("isn&#x27;t invited", page.text)
 
     def test_never_and_the_default_lifetime(self):
         body = self.exchange(self.code(self.sign_in(params={"lifetime": "never"}))).json()
@@ -287,6 +310,13 @@ class AuthorizeTest(OAuthCase):
                 self.assertTrue(location.startswith(LOOPBACK + "?"))
                 self.assertEqual(query_of(location)["state"], "client-state")
 
+    def test_a_long_state_or_redirect_is_refused_with_a_page(self):
+        page = self.authorize(state="s" * 513)
+        self.assertEqual(page.status_code, 400)
+        self.assertNotIn("location", page.headers)
+        self.assertEqual(self.authorize(state="s" * 512).status_code, 200)
+        self.assertEqual(self.authorize("http://127.0.0.1:5000/callback" + "x" * 500).status_code, 400)
+
     def test_a_resource_may_end_in_a_slash_or_be_left_out(self):
         self.assertEqual(self.authorize(resource=PUBLIC + "/").status_code, 200)
         self.assertEqual(self.authorize(resource=None).status_code, 200)
@@ -309,8 +339,38 @@ class ConsentTest(OAuthCase):
         self.assertEqual(self.consent(page, origin=None).status_code, 403)
         self.assertEqual(self.consent(page, origin="https://evil.example").status_code, 403)
         # None of those spent it.
-        self.assertEqual(self.consent(page).status_code, 302)
+        self.assertEqual(self.consent(page).status_code, 200)
         self.assertEqual(self.consent(page).status_code, 403)
+
+    def test_an_allowed_origin_that_isnt_the_public_url(self):
+        settings = Settings.from_env(
+            {
+                "AGENT_MEMORY_SERVER_DATA": str(self.settings.data_dir),
+                "AGENT_MEMORY_PUBLIC_URL": PUBLIC,
+                "AGENT_MEMORY_ALLOWED_ORIGINS": "https://tools.acme.test",
+                "AGENT_MEMORY_OIDC_ISSUER": ISSUER,
+                "AGENT_MEMORY_OIDC_CLIENT_ID": CLIENT_ID,
+                "AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE": self.settings.oidc_client_secret_file,
+            }
+        )
+        embedding = Embedding(self.store, HashEmbedder(), Qdrant("http://qdrant:6333", transport=FakeQdrant()))
+        app = create_app(settings, self.store, embedding, retry_seconds=0, provider=self.provider)
+        self.client = TestClient(app, base_url=PUBLIC, follow_redirects=False)
+        refused = self.consent(self.authorize(), origin="https://tools.acme.test")
+        self.assertEqual(refused.status_code, 403)
+        self.assertIn("own page", refused.text)
+
+    def test_the_state_lasts_ten_minutes_from_continue(self):
+        page = self.authorize()
+        connection = sqlite3.connect(self.store.path)
+        with connection:
+            connection.execute("UPDATE oauth_pending SET expires_at = '2999-01-01T00:00:00+00:00'")
+        connection.close()
+        self.where(self.consent(page))
+        connection = sqlite3.connect(self.store.path)
+        ends = connection.execute("SELECT expires_at FROM oauth_pending").fetchone()[0]
+        connection.close()
+        self.assertLess(ends, "2999")
 
     def test_an_expired_page(self):
         page = self.authorize()
@@ -327,7 +387,10 @@ class ConsentTest(OAuthCase):
         cookie = sent.headers["set-cookie"]
         for part in ("__Host-am_signin=", "Path=/", "Secure", "HttpOnly", "SameSite=lax", "Max-Age=600"):
             self.assertIn(part, cookie)
-        self.assertTrue(sent.headers["location"].startswith(ISSUER + "/authorize?"))
+        # A page that moves on, not a redirect: a form's redirects all fall under its form-action.
+        self.assertNotIn("location", sent.headers)
+        self.assertEqual(sent.headers["referrer-policy"], "no-referrer")
+        self.assertTrue(self.where(sent).startswith(ISSUER + "/authorize?"))
 
 
 class CallbackTest(OAuthCase):
@@ -362,6 +425,12 @@ class CallbackTest(OAuthCase):
         self.assertEqual(error, "access_denied")
         self.assertIn("another issuer", description)
         self.code(self.sign_in(iss=False))
+        # A provider that says it sends iss must send it.
+        self.fake.extra_discovery = {"authorization_response_iss_parameter_supported": True}
+        self.provider._configuration = self.provider._configuration_at = None
+        error, description, _ = self.error_of(self.sign_in(iss=False))
+        self.assertIn("no iss", description)
+        self.code(self.sign_in())
 
     def test_the_provider_refusing(self):
         to_provider = self.to_provider()
@@ -381,21 +450,48 @@ class CallbackTest(OAuthCase):
 
 
 class TokenTest(OAuthCase):
+    def whoami(self, token):
+        return self.client.get("/v1/whoami", headers={"Authorization": f"Bearer {token}"}).status_code
+
     def test_a_wrong_verifier_a_code_used_twice_and_an_expired_code(self):
         code = self.code(self.sign_in())
         wrong = self.exchange(code, code_verifier=secrets.token_urlsafe(48))
         self.assertEqual((wrong.status_code, wrong.json()["error"]), (400, "invalid_grant"))
-        # The failed attempt spent the code.
-        self.assertEqual(self.exchange(code).json()["error"], "invalid_grant")
-        code = self.code(self.sign_in())
+        # A wrong verifier spends nothing, so whoever holds only the code can't spoil it.
         first = self.exchange(code).json()["access_token"]
+        # Again without the verifier: refused, and the token stays.
+        self.assertEqual(self.exchange(code, code_verifier=secrets.token_urlsafe(48)).json()["error"], "invalid_grant")
+        self.assertEqual(self.whoami(first), 200)
+        # Again with it: refused, and the token it gave is revoked.
         again = self.exchange(code)
         self.assertEqual(again.json()["error"], "invalid_grant")
         self.assertIn("revoked", again.json()["error_description"])
-        self.assertEqual(self.client.get("/v1/whoami", headers={"Authorization": f"Bearer {first}"}).status_code, 401)
+        self.assertEqual(self.whoami(first), 401)
         code = self.code(self.sign_in())
         self.age("oauth_code")
         self.assertEqual(self.exchange(code).json()["error"], "invalid_grant")
+
+    def test_a_reuse_while_the_first_token_is_being_made(self):
+        code = self.code(self.sign_in())
+        first, reason = oauth_store.redeem(self.store, code, self.verifier)
+        self.assertIsNone(reason)
+        # The second presentation lands before the first records its token.
+        self.assertEqual(self.exchange(code).json()["error"], "invalid_grant")
+        token_id, _ = self.store.create_token("alice", "Acme", "Platform", ("read",), source="signin")
+        self.assertTrue(oauth_store.code_issued(self.store, first["hash"], token_id))
+        # Through the endpoint: the token is revoked, not handed out.
+        code = self.code(self.sign_in())
+        original = oauth_store.code_issued
+
+        def race(store, code_hash, token_id):
+            oauth_store.redeem(store, code, self.verifier)
+            return original(store, code_hash, token_id)
+
+        oauth_store.code_issued = race
+        self.addCleanup(setattr, oauth_store, "code_issued", original)
+        answer = self.exchange(code)
+        self.assertEqual(answer.json()["error"], "invalid_grant")
+        self.assertIn("revoked", answer.json()["error_description"])
 
     def test_the_redirect_uri_must_match_the_authorize_request(self):
         code = self.code(self.sign_in("http://127.0.0.1:61000/callback"))

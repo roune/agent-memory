@@ -52,9 +52,12 @@ class ProviderError(Exception):
 class InvalidToken(Exception):
     """An ID token that fails a check. reason is a short code for the audit log."""
 
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, clock_note=""):
         super().__init__(message)
         self.reason = reason
+        # For the log, on a token refused for its times alone: how far the
+        # server's clock is from the token's iat, which points at clock skew.
+        self.clock_note = clock_note
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -209,12 +212,13 @@ class Provider:
         except jwt.PyJWTError as error:
             raise InvalidToken("invalid", f"the ID token can't be used: {error}") from None
         now = self._clock()
+        note = f" (the server's clock reads {now - _number(claims, 'iat'):+.0f} s from the token's iat)"
         if now > _number(claims, "exp") + LEEWAY:
-            raise InvalidToken("expired", "the ID token has expired")
+            raise InvalidToken("expired", "the ID token has expired", note)
         if _number(claims, "iat") > now + LEEWAY:
-            raise InvalidToken("iat", "the ID token was issued in the future; check the server's clock")
+            raise InvalidToken("iat", "the ID token was issued in the future; check the server's clock", note)
         if "nbf" in claims and _number(claims, "nbf") > now + LEEWAY:
-            raise InvalidToken("nbf", "the ID token is not valid yet")
+            raise InvalidToken("nbf", "the ID token is not valid yet", note)
         audiences = [claims["aud"]] if isinstance(claims["aud"], str) else list(claims["aud"])
         azp = claims.get("azp")
         if azp is not None and azp != self.client_id:

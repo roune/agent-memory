@@ -9,12 +9,17 @@ A pending sign-in starts at /oauth/authorize and lives ten minutes:
    cookie. Only hashes of the state, the form value and the cookie are kept.
 3. finish(): the provider's callback, with that state and that cookie, once.
 
-An authorization code lives five minutes and works once. A code presented a
-second time revokes the token the first use issued (OAuth 2.1, 4.1.3).
+An authorization code lives five minutes and works once, with its PKCE
+verifier. A code presented again with its verifier, within its five minutes,
+revokes the token the first use issued (OAuth 2.1, 4.1.3): at once when that
+token exists, or as soon as code_issued records it.
 """
 
+import base64
+import hashlib
 import hmac
 import json
+import re
 import secrets
 from datetime import timedelta
 
@@ -23,6 +28,7 @@ from store_core import utc_now
 from agent_memory_server import auth
 
 PENDING_FOR = timedelta(minutes=10)
+_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CODE_FOR = timedelta(minutes=5)
 # Finished and expired rows are deleted this long after they end.
 KEEP_FOR = timedelta(days=1)
@@ -59,6 +65,7 @@ CREATE TABLE IF NOT EXISTS oauth_code (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   used_at TEXT,
+  reused_at TEXT,
   token_id TEXT
 );
 CREATE INDEX IF NOT EXISTS oauth_pending_expires ON oauth_pending (expires_at);
@@ -72,6 +79,20 @@ def _now():
 
 def _same(value, stored_hash):
     return isinstance(value, str) and bool(value) and hmac.compare_digest(auth.hash_secret(value), stored_hash or "")
+
+
+def challenge_of(verifier):
+    """The S256 code challenge of a PKCE verifier."""
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def verifier_matches(verifier, challenge):
+    return (
+        isinstance(verifier, str)
+        and bool(_VERIFIER.fullmatch(verifier))
+        and hmac.compare_digest(challenge_of(verifier), challenge)
+    )
 
 
 def _sweep(connection, now):
@@ -152,7 +173,8 @@ def _confirm(store, pending_id, value, cancel):
     cookie = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(48)
-    now = auth.stamp(_now())
+    moment = _now()
+    now, ends = auth.stamp(moment), auth.stamp(moment + PENDING_FOR)
 
     def work(connection):
         row = connection.execute(
@@ -165,12 +187,14 @@ def _confirm(store, pending_id, value, cancel):
                 "UPDATE oauth_pending SET confirmed_at = ?, finished_at = ? WHERE id = ?", (now, now, pending_id)
             )
             return _row(row)
+        # The provider's ten minutes start now, as the cookie's do.
         connection.execute(
             """
-            UPDATE oauth_pending SET confirmed_at = ?, state_hash = ?, cookie_hash = ?, nonce = ?, verifier = ?
+            UPDATE oauth_pending SET confirmed_at = ?, state_hash = ?, cookie_hash = ?, nonce = ?, verifier = ?,
+                                     expires_at = ?
             WHERE id = ?
             """,
-            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, pending_id),
+            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, ends, pending_id),
         )
         return {**_row(row), "nonce": nonce, "verifier": verifier}
 
@@ -235,10 +259,13 @@ def issue_code(store, row, person, scopes):
     return code
 
 
-def redeem(store, code):
-    """Spend a code. Returns (row, None), or (row or None, reason): unknown, expired or reused.
+def redeem(store, code, verifier):
+    """Spend a code with its PKCE verifier. Returns (row, None), or (row or None, reason).
 
-    A reused code's row carries token_id, the token its first use issued.
+    reason is unknown, verifier, expired or reused. A wrong verifier spends
+    nothing. A reuse with the right verifier, within the code's five
+    minutes, is recorded, and its row carries token_id, the token the first
+    use issued, when there is one yet; an expired code is only expired.
     """
     if not isinstance(code, str) or not code:
         return None, "unknown"
@@ -248,19 +275,30 @@ def redeem(store, code):
         row = connection.execute("SELECT * FROM oauth_code WHERE hash = ?", (auth.hash_secret(code),)).fetchone()
         if row is None:
             return None, "unknown"
+        if not verifier_matches(verifier, row["code_challenge"]):
+            return _row(row), "verifier"
+        if row["expires_at"] <= now:
+            connection.execute("UPDATE oauth_code SET used_at = coalesce(used_at, ?) WHERE hash = ?", (now, row["hash"]))
+            return _row(row), "expired"
         if row["used_at"] is not None:
+            connection.execute("UPDATE oauth_code SET reused_at = ? WHERE hash = ?", (now, row["hash"]))
             return _row(row), "reused"
         connection.execute("UPDATE oauth_code SET used_at = ? WHERE hash = ?", (now, row["hash"]))
-        if row["expires_at"] <= now:
-            return _row(row), "expired"
         return _row(row), None
 
     return store._transaction(work, "could not redeem the code")
 
 
 def code_issued(store, code_hash, token_id):
-    """Record the token a code's use issued, so a second use can revoke it."""
-    store._transaction(
-        lambda connection: connection.execute("UPDATE oauth_code SET token_id = ? WHERE hash = ?", (token_id, code_hash)),
-        "could not record the code's token",
-    )
+    """Record the token a code's first use issued. True when the code was presented again meanwhile.
+
+    Then the caller revokes that token: the reuse came before the token
+    existed, so it couldn't.
+    """
+
+    def work(connection):
+        connection.execute("UPDATE oauth_code SET token_id = ? WHERE hash = ?", (token_id, code_hash))
+        row = connection.execute("SELECT reused_at FROM oauth_code WHERE hash = ?", (code_hash,)).fetchone()
+        return row is not None and row["reused_at"] is not None
+
+    return store._transaction(work, "could not record the code's token")

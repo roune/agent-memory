@@ -440,8 +440,8 @@ The confirmation and consent pages, `/oauth/code`, the panel and the account pag
 - **No GET changes anything.**
 - **Every POST** must come from the public URL's `Origin`, and carry a one-time value tied to the session or the pending authorization. These pages are the only ones besides `/oauth/token` and `/oauth/revoke` that take form-encoded POSTs.
 - **Headers.**
-  - Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`, plus `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
-  - The panel and the account page add `form-action 'self'`. The confirmation and consent pages add `form-action 'self'` and the origin of that request's redirect URI, because their POST ends in a redirect there.
+  - Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'`, plus `Referrer-Policy: same-origin` and `Cache-Control: no-store`. Not `no-referrer`: with it, a browser sends `Origin: null` on a form's POST, which the `Origin` rule below refuses. Redirects send `no-referrer`.
+  - A form whose answer leaves the server, such as Continue to the provider, answers with a page that moves on by meta refresh, not a redirect. Chrome checks `form-action` on every redirect after a form's POST, so a redirect would block a provider that redirects through another origin, and CSP can't name an `[::1]` redirect.
   - No page has inline script. Every value is escaped.
 - **Secrets stay hidden.** No page shows a token, a hash, or the provider's client secret. A token or client secret created in the panel is shown once, at creation.
 - **Owners keep control.** Only owners can change owners, admins and sign-in settings. Nobody can demote or remove the first owner from the panel.

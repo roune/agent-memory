@@ -10,7 +10,8 @@ client `agent-memory login` uses; S3a adds MCP clients.
   GET  /oauth/authorize   checks the request, shows the confirmation page
   POST /oauth/consent     Continue: to the provider, with __Host-am_signin
   GET  /oauth/callback    the provider's answer: checks, admit, a code to the client
-  GET  /oauth/code        shows the code, for login --no-browser
+  GET  /oauth/code        the redirect URI for login --no-browser; the code
+                          itself is shown by the page that ends the sign-in
   POST /oauth/token       the code and its PKCE verifier, for an am_ token
   POST /oauth/revoke      RFC 7009, from a public client with no secret
 
@@ -20,12 +21,10 @@ request's resource, has no iss on its redirects, and asks a revoke for a
 client secret.
 
 Every redirect back to the client carries iss (RFC 9207). Errors before the
-redirect URI is known are an HTML page, never a redirect.
+redirect URI is known are an HTML page, never a redirect. The consent form's
+answers move on by pages.forward(), not a redirect (see pages.py).
 """
 
-import base64
-import hashlib
-import hmac
 import logging
 import re
 from datetime import datetime, timezone
@@ -49,6 +48,9 @@ CALLBACK_PATH = "/oauth/callback"
 CODE_PATH = "/oauth/code"
 LOGIN_LABEL = "agent-memory login"
 MAX_FORM = 16 * 1024
+# The longest client state and redirect URI /oauth/authorize keeps.
+MAX_STATE = 512
+MAX_REDIRECT = 512
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _ONE_OF_EACH = (
     "client_id",
@@ -83,10 +85,7 @@ class OAuthError(Exception):
         self.status = status
 
 
-def challenge_of(verifier):
-    """The S256 code challenge of a PKCE verifier."""
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+challenge_of = oauth_store.challenge_of
 
 
 def is_loopback_redirect(uri):
@@ -150,8 +149,37 @@ def routes(settings, store, provider):
     def redirect_ok(uri):
         return uri == issuer + CODE_PATH or is_loopback_redirect(uri)
 
-    def back_to_client(redirect_uri, client_state, **values):
-        return pages.redirect(with_query(redirect_uri, {**values, "state": client_state, "iss": issuer}))
+    def back_to_client(redirect_uri, client_state, after_form=False, **values):
+        """The answer to the client: a code, or error and error_description, with state and iss.
+
+        For login --no-browser, this server shows it, so a code never sits in
+        a URL and no link can make the paste page show its own text. After
+        the consent form, a forward page rather than a redirect.
+        """
+        if redirect_uri == issuer + CODE_PATH:
+            return paste_page(values, client_state)
+        url = with_query(redirect_uri, {**values, "state": client_state, "iss": issuer})
+        if after_form:
+            return pages.forward(url, note="Going back to agent-memory login.")
+        return pages.redirect(url)
+
+    def paste_page(values, client_state):
+        if values.get("error"):
+            return pages.page(
+                "The sign-in didn't finish",
+                f"<p>{pages.escape(values.get('error_description') or values['error'])}</p>"
+                "<p>Run agent-memory login --no-browser again.</p>",
+                status=400,
+            )
+        pasted = f"{values['code']}#{client_state}" if client_state else values["code"]
+        body = (
+            "<p>Paste this into the terminal where you just ran <code>agent-memory login</code>, "
+            "and nowhere else. It works once, for five minutes.</p>"
+            f"<p class=\"code\">{pages.escape(pasted)}</p>"
+            "<p class=\"note\">If you didn't just run agent-memory login, close this page: someone may be "
+            "trying to sign in as you.</p>"
+        )
+        return pages.page("Your sign-in code", body)
 
     def no_redirect(title, message, status=400):
         return pages.page(title, f"<p>{pages.escape(message)}</p>", status=status)
@@ -163,9 +191,11 @@ def routes(settings, store, provider):
         if params.get("client_id") != CLI_CLIENT:
             return no_redirect("Unknown app", "This server doesn't know the app that sent you here.")
         redirect_uri = params.get("redirect_uri")
-        if not redirect_uri or not redirect_ok(redirect_uri):
+        if not redirect_uri or len(redirect_uri) > MAX_REDIRECT or not redirect_ok(redirect_uri):
             return no_redirect("This sign-in can't start", "Its redirect address isn't one agent-memory login uses.")
         client_state = params.get("state")
+        if client_state is not None and len(client_state) > MAX_STATE:
+            return no_redirect("This sign-in can't start", f"Its state is longer than {MAX_STATE} characters.")
 
         def fail(error, description):
             return back_to_client(redirect_uri, client_state, error=error, error_description=description)
@@ -188,7 +218,7 @@ def routes(settings, store, provider):
         except ValueError as error:
             return fail("invalid_request", str(error))
         try:
-            configuration = await run_in_threadpool(provider.configuration)
+            await run_in_threadpool(provider.configuration)
         except oidc.ProviderError as error:
             log.warning("sign-in: %s", error)
             return fail("temporarily_unavailable", "the sign-in provider can't be reached")
@@ -213,9 +243,7 @@ def routes(settings, store, provider):
             "<button name=\"action\" value=\"cancel\">Cancel</button>"
             "</form>"
         )
-        # Continue ends in a redirect to the provider, and Cancel in one to the client.
-        targets = (pages.origin(configuration["authorization_endpoint"]), pages.origin(redirect_uri))
-        return pages.page("Sign in to agent-memory", body, form_action=targets)
+        return pages.page("Sign in to agent-memory", body)
 
     async def consent(request):
         if (request.headers.get("origin") or "").lower() != pages.origin(issuer).lower():
@@ -230,7 +258,11 @@ def routes(settings, store, provider):
             if row is None:
                 return no_redirect("This page has expired", "Run agent-memory login again.", status=403)
             return back_to_client(
-                row["redirect_uri"], row["client_state"], error="access_denied", error_description="the sign-in was cancelled"
+                row["redirect_uri"],
+                row["client_state"],
+                after_form=True,
+                error="access_denied",
+                error_description="the sign-in was cancelled",
             )
         if action != "continue":
             return no_redirect("Refused", "Choose Continue or Cancel.", status=400)
@@ -247,6 +279,7 @@ def routes(settings, store, provider):
             return back_to_client(
                 row["redirect_uri"],
                 row["client_state"],
+                after_form=True,
                 error="temporarily_unavailable",
                 error_description="the sign-in provider can't be reached",
             )
@@ -263,7 +296,7 @@ def routes(settings, store, provider):
                 "code_challenge_method": "S256",
             },
         )
-        response = pages.redirect(target)
+        response = pages.forward(target)
         response.set_cookie(
             SIGNIN_COOKIE,
             cookie,
@@ -322,7 +355,7 @@ def routes(settings, store, provider):
             log.warning("sign-in: %s", error)
             return fail("temporarily_unavailable", "the sign-in provider couldn't finish the sign-in; try again")
         except oidc.InvalidToken as error:
-            log.warning("sign-in refused: %s", error)
+            log.warning("sign-in refused: %s%s", error, error.clock_note)
             await run_in_threadpool(members.record, store, "", "signin_refused", error.reason, {"message": str(error)})
             return fail("access_denied", str(error))
         except members.Refused as refused:
@@ -337,25 +370,8 @@ def routes(settings, store, provider):
         return _clear(back_to_client(row["redirect_uri"], row["client_state"], code=code))
 
     async def code_page(request):
-        params = request.query_params
-        if params.get("error"):
-            return pages.page(
-                "The sign-in didn't finish",
-                f"<p>{pages.escape(params.get('error_description') or params['error'])}</p>"
-                "<p>Run agent-memory login again.</p>",
-            )
-        code = params.get("code")
-        if not code:
-            return no_redirect("No code here", "This page shows the code for agent-memory login --no-browser.")
-        pasted = f"{code}#{params['state']}" if params.get("state") else code
-        body = (
-            "<p>Paste this into the terminal where you just ran <code>agent-memory login</code>, "
-            "and nowhere else. It works once, for five minutes.</p>"
-            f"<p class=\"code\">{pages.escape(pasted)}</p>"
-            "<p class=\"note\">If you didn't just run agent-memory login, close this page: someone may be "
-            "trying to sign in as you.</p>"
-        )
-        return pages.page("Your sign-in code", body)
+        # The code is shown by the page that ends the sign-in, never read from this URL.
+        return no_redirect("No code here", "Run agent-memory login --no-browser: the sign-in it opens shows the code.")
 
     async def token(request):
         try:
@@ -366,22 +382,19 @@ def routes(settings, store, provider):
                 raise OAuthError("invalid_client", "unknown client", status=401)
             if form.get("client_secret"):
                 raise OAuthError("invalid_client", "agent-memory-cli is a public client and has no secret", status=401)
-            row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"))
+            row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"), form.get("code_verifier"))
             if reason == "reused":
                 if row.get("token_id"):
                     await run_in_threadpool(store.revoke_token, row["token_id"], "oauth")
                 raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
+            if reason == "verifier":
+                raise OAuthError("invalid_grant", "the code_verifier doesn't match the code_challenge")
             if row is None or reason:
                 raise OAuthError("invalid_grant", "the code is unknown or has expired")
             if row["client_id"] != form["client_id"]:
                 raise OAuthError("invalid_grant", "the code was issued to another client")
             if form.get("redirect_uri") != row["redirect_uri"]:
                 raise OAuthError("invalid_grant", "redirect_uri differs from the authorization request's")
-            verifier = form.get("code_verifier") or ""
-            if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier) or not hmac.compare_digest(
-                challenge_of(verifier), row["code_challenge"]
-            ):
-                raise OAuthError("invalid_grant", "the code_verifier doesn't match the code_challenge")
             if "resource" in form and resource_of(form["resource"]) != row["resource"]:
                 raise OAuthError("invalid_target", "resource differs from the authorization request's")
             member = await run_in_threadpool(members.member_by_person, store, row["person"])
@@ -407,7 +420,10 @@ def routes(settings, store, provider):
                     source="signin",
                 )
             )
-            await run_in_threadpool(oauth_store.code_issued, store, row["hash"], token_id)
+            if await run_in_threadpool(oauth_store.code_issued, store, row["hash"], token_id):
+                # Presented again while this token was being made.
+                await run_in_threadpool(store.revoke_token, token_id, "oauth")
+                raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
         except OAuthError as error:
             return _oauth_answer(error)
         answer = {
