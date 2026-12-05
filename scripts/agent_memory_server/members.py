@@ -586,15 +586,20 @@ def sign_out_everywhere(store, person, actor="host"):
 
 
 def remove(store, person, actor="host"):
-    """Remove a member: revoke their tokens, end their sessions, and refuse their sign-in until invited again."""
+    """Remove a member: revoke their tokens, end their sessions, withdraw their MCP client grants,
+    and refuse their sign-in until invited again."""
+    from agent_memory_server import grants  # grants records its audit through this module
 
     def work(connection):
         member = _member(connection, "person", person)
         if member is None:
             raise ValueError(f"no member is called {person}")
         tokens, sessions = _sign_out(store, connection, person)
+        withdrawn = grants.withdraw_person(connection, person, actor)
         _save(connection, replace(member, status="removed"))
-        add_audit(connection, actor, "member_removed", person, {"tokens": tokens, "sessions": sessions})
+        add_audit(
+            connection, actor, "member_removed", person, {"tokens": tokens, "sessions": sessions, "grants": withdrawn}
+        )
         return replace(member, status="removed")
 
     return store._transaction(work, "could not remove the member")

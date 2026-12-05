@@ -35,7 +35,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth, browser_session, members, oauth_store
+from agent_memory_server import auth, browser_session, grants, members, oauth_store
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -70,13 +70,13 @@ def later_than(stamp, previous):
 class ServerStore(Store):
     def _open(self):
         connection = super()._open()
-        connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA)
+        connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA)
         return connection
 
     def _open_existing(self):
         connection = super()._open_existing()
         if connection is not None:
-            connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA)
+            connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA)
         return connection
 
     def _transaction(self, work, message):
