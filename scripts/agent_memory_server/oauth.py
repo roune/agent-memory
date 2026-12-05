@@ -43,16 +43,21 @@ sign-in, a person who has no grant and didn't approve gets the consent page
 then, before any code.
 """
 
+import base64
+import binascii
+import json
 import logging
 import re
+from collections import deque
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, urlencode, urlsplit
+from time import monotonic
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
 
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from agent_memory_server import auth, browser_session, client_documents, grants, members, oauth_store, oidc, pages
+from agent_memory_server import auth, browser_session, client_documents, clients, grants, members, oauth_store, oidc, pages
 from agent_memory_server.client_documents import DocumentError, is_client_id_url, redirect_registered
 
 log = logging.getLogger("agent_memory_server")
@@ -73,7 +78,18 @@ MCP_PATH = "/mcp"
 MCP_SCOPES = ("read",)
 # An MCP client's access token. Refresh tokens come with S3b; until then the client signs in again.
 ACCESS_FOR = timedelta(hours=1)
+# Why grants.issue refused, when something ended the sign-in while its token was being made.
+ENDED_MEANWHILE = {
+    "reused": "this refresh token was already used, so its sign-in is revoked",
+    "revoked": "this sign-in was revoked while the token was being made",
+    "withdrawn": "the approval for this app was withdrawn",
+}
 CONSENT_COOKIE = grants.COOKIE
+# The lifetimes the consent page offers, besides the server's default. A grant's lifetime ends its refresh family.
+LIFETIMES = (("1d", "a day"), ("7d", "a week"), ("30d", "30 days"), ("90d", "90 days"), ("365d", "a year"), ("never", "no end"))
+# Dynamic registrations a minute, for the whole server.
+REGISTER_PER_MINUTE = 10
+MAX_REGISTRATION = 16 * 1024
 MAX_FORM = 16 * 1024
 # The longest client state and redirect URI /oauth/authorize keeps.
 MAX_STATE = 512
@@ -96,6 +112,7 @@ ANY_ORIGIN_PATHS = frozenset(
     {
         "/oauth/token",
         "/oauth/revoke",
+        "/oauth/register",
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource" + MCP_PATH,
@@ -153,6 +170,32 @@ def _day(stamp_text):
     return f"{moment.day} {moment:%B %Y}"
 
 
+def basic_credentials(header):
+    """(client_id, secret) from Authorization: Basic (RFC 6749 2.3.1), or None without one. Raises OAuthError."""
+    if not header:
+        return None
+    kind, _, value = header.strip().partition(" ")
+    if kind.lower() != "basic":
+        return None
+    try:
+        decoded = base64.b64decode(value.strip(), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        raise OAuthError("invalid_client", "the Basic credentials can't be read", status=401) from None
+    client_id, colon, secret = decoded.partition(":")
+    if not colon:
+        raise OAuthError("invalid_client", "the Basic credentials can't be read", status=401)
+    return unquote_plus(client_id), unquote_plus(secret)
+
+
+def refusal(client, current):
+    """Why this client can't sign in now, or None: blocked, or not allowed under mcp_clients = allowed."""
+    if client.status == "blocked":
+        return f"{client.name} is blocked on this server"
+    if current["mcp_clients"] == "allowed" and client.status != "allowed":
+        return f"this server takes only apps an admin allowed, and {client.name} isn't one yet"
+    return None
+
+
 def _oauth_answer(error):
     headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
     if error.status == 401:
@@ -186,10 +229,24 @@ def routes(settings, store, provider, documents=None):
         parts = urlsplit(uri)
         return parts.scheme in ("http", "https") and parts.hostname == own_host
 
-    async def lookup(client_id, request=None):
-        """An MCP client's metadata document. Raises DocumentError. request: whose address counts against PER_CALLER."""
-        caller = request.client.host if request is not None and request.client is not None else None
-        return await run_in_threadpool(documents.get, client_id, caller)
+    async def lookup(client_id, record=False, request=None):
+        """An MCP client's Client: from its metadata document, or registered here. Raises DocumentError.
+
+        record: remember a metadata document client the first time it asks
+        (and its current name), so an admin can allow or block it.
+        request: whose address counts against the document fetches' PER_CALLER.
+        """
+        if is_client_id_url(client_id):
+            caller = request.client.host if request is not None and request.client is not None else None
+            document = await run_in_threadpool(documents.get, client_id, caller)
+            row = await run_in_threadpool(clients.get, store, client_id)
+            if record and (row is None or row["name"] != document.name or row["redirect_uris"] != document.redirect_uris):
+                await run_in_threadpool(clients.seen, store, document)
+            return clients.from_document(document, row)
+        row = await run_in_threadpool(clients.get, store, client_id) if isinstance(client_id, str) and client_id else None
+        if row is None or row["kind"] == "document":
+            raise clients.ClientError("this server doesn't know this client ID")
+        return clients.from_row(row)
 
     def back_to_client(redirect_uri, client_state, after_form=False, **values):
         """The answer to the client: a code, or error and error_description, with state and iss.
@@ -247,36 +304,41 @@ def routes(settings, store, provider, documents=None):
         member = await run_in_threadpool(members.member_by_person, store, session["person"])
         return member if member is not None and member.status == "active" else None
 
-    async def complete(row, member, new_session, after_form=False, approved=False):
+    async def complete(row, member, new_session, after_form=False, approved=False, lifetime=None):
         """The end of a sign-in: the code back to the client, or the panel. A new provider sign-in starts a session.
 
         after_form: it answers a form, so a client outside this server gets a
         forward page, not a redirect. For an MCP client, the person needs a
         grant, or to have approved just now (approved, or the row's
         approved_for: them, or "" for whoever signed in); else the consent
-        page is shown to them first.
+        page is shown to them first. lifetime: the one chosen on the page
+        shown after the sign-in.
         """
         remember = False
         if row["client_id"] == PANEL_CLIENT:
             response = pages.redirect(row["redirect_uri"])
         else:
-            if is_client_id_url(row["client_id"]):
+            if row["client_id"] != CLI_CLIENT:
                 try:
-                    document = await lookup(row["client_id"])
+                    client = await lookup(row["client_id"])
                 except DocumentError as error:
-                    return refuse(row, "access_denied", f"the app's metadata document can't be used: {error}", after_form)
+                    return refuse(row, "access_denied", f"this app can't be used here: {error}", after_form)
+                refused = refusal(client, await run_in_threadpool(members.settings, store))
+                if refused:
+                    return refuse(row, "access_denied", refused, after_form)
                 if approved or row.get("approved_for") in ("", member.person):
                     await run_in_threadpool(
-                        grants.approve, store, member.person, document, row["redirect_uri"], row["lifetime"]
+                        grants.approve, store, member.person, client, row["redirect_uri"], lifetime or row["lifetime"]
                     )
                     remember = True
                 else:
                     grant = await run_in_threadpool(
-                        grants.find, store, member.person, row["client_id"], row["redirect_uri"], document.fingerprint
+                        grants.find, store, member.person, row["client_id"], row["redirect_uri"], client.fingerprint
                     )
                     if grant is None:
                         value = await run_in_threadpool(oauth_store.ask_after, store, row["id"], member.person)
-                        response = consent_page(document, row["redirect_uri"], row["id"], value, member.person, after=True)
+                        current = (await run_in_threadpool(members.settings, store))["default_lifetime"]
+                        response = consent_page(client, row["redirect_uri"], row["id"], value, member.person, current, after=True)
                         return await with_session(response, member, new_session)
             scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
             if not scopes:
@@ -294,15 +356,34 @@ def routes(settings, store, provider, documents=None):
             pages.set_cookie(response, SESSION_COOKIE, value, browser_session.SESSION_FOR)
         return response
 
-    def consent_page(document, redirect_uri, pending_id, value, person, after=False):
-        """Asks the person to allow an MCP client, once for this client and redirect URI."""
+    def consent_page(client, redirect_uri, pending_id, value, person, default_lifetime, after=False):
+        """Asks the person to allow an MCP client, once for this client and redirect URI, and for how long."""
         who = person or "the person who signs in next"
+        if client.kind == "document":
+            where = (
+                f"<p>The app is at <strong>{pages.escape(client.host)}</strong>: "
+                f"<code>{pages.escape(client.client_id)}</code></p>"
+            )
+        elif client.kind == "registered":
+            where = f"<p>An owner registered this app on this server, as <code>{pages.escape(client.client_id)}</code>.</p>"
+        else:
+            where = (
+                f"<p>This app registered itself on this server, as <code>{pages.escape(client.client_id)}</code>. "
+                "Nobody here vouches for its name.</p>"
+            )
+        choices = LIFETIMES if any(value == default_lifetime for value, _ in LIFETIMES) else (
+            (default_lifetime, default_lifetime),
+            *LIFETIMES,
+        )
+        options = "".join(
+            f'<option value="{pages.escape(choice)}"{" selected" if choice == default_lifetime else ""}>{pages.escape(label)}</option>'
+            for choice, label in choices
+        )
         body = (
-            f"<p><strong>{pages.escape(document.name)}</strong> asks to <strong>read the memories on this server</strong> "
+            f"<p><strong>{pages.escape(client.name)}</strong> asks to <strong>read the memories on this server</strong> "
             f"as {pages.escape(who)}.</p>"
-            f"<p>The app is at <strong>{pages.escape(document.host)}</strong>: "
-            f"<code>{pages.escape(document.client_id)}</code></p>"
-            f"<p>When you allow it, this server sends you on to <code>{pages.escape(redirect_uri)}</code></p>"
+            + where
+            + f"<p>When you allow it, this server sends you on to <code>{pages.escape(redirect_uri)}</code></p>"
             + (
                 "<p class=\"notice\">That address is on this computer, so the app runs here. "
                 "Allow it only if you just started it.</p>"
@@ -313,6 +394,7 @@ def routes(settings, store, provider, documents=None):
             "address; a change to the app's name or addresses asks again.</p>"
             "<p class=\"note\">If you didn't just connect an app to agent-memory, close this page.</p>"
             "<form method=\"post\" action=\"/oauth/consent\">"
+            f"<p><label>Keep it connected for <select name=\"lifetime\">{options}</select></label></p>"
             f"<input type=\"hidden\" name=\"pending\" value=\"{pages.escape(pending_id)}\">"
             f"<input type=\"hidden\" name=\"value\" value=\"{pages.escape(value)}\">"
             + ("<input type=\"hidden\" name=\"step\" value=\"after\">" if after else "")
@@ -325,7 +407,7 @@ def routes(settings, store, provider, documents=None):
             + "<button name=\"action\" value=\"cancel\">Cancel</button>"
             "</form>"
         )
-        return pages.page(f"Allow {document.name}?", body)
+        return pages.page(f"Allow {client.name}?", body)
 
     def provider_url(configuration, row, state):
         return with_query(
@@ -359,20 +441,25 @@ def routes(settings, store, provider, documents=None):
         if any(len(params.getlist(name)) > 1 for name in _ONE_OF_EACH):
             return no_redirect("This sign-in can't start", "A parameter appears more than once.")
         client_id = params.get("client_id")
-        document = None
-        if is_client_id_url(client_id):
+        client = None
+        current = await run_in_threadpool(members.settings, store)
+        if client_id != CLI_CLIENT:
             try:
-                document = await lookup(client_id, request)
+                client = await lookup(client_id, record=True, request=request)
             except DocumentError as error:
+                if not is_client_id_url(client_id):
+                    return no_redirect("Unknown app", "This server doesn't know the app that sent you here.")
                 return no_redirect("This app can't sign in here", f"Its client ID, {client_id}, can't be used: {error}.")
-        elif client_id != CLI_CLIENT:
-            return no_redirect("Unknown app", "This server doesn't know the app that sent you here.")
+            refused = refusal(client, current)
+            if refused:
+                note = f" Its client ID is {client.client_id}." if client.status != "blocked" else ""
+                return no_redirect("This app can't sign in here", f"{refused[0].upper()}{refused[1:]}.{note}", status=403)
         redirect_uri = params.get("redirect_uri")
-        if document is None:
+        if client is None:
             if not redirect_uri or len(redirect_uri) > MAX_REDIRECT or not redirect_ok(redirect_uri):
                 return no_redirect("This sign-in can't start", "Its redirect address isn't one agent-memory login uses.")
-        elif not redirect_uri or not redirect_registered(redirect_uri, document.redirect_uris):
-            return no_redirect("This sign-in can't start", "Its redirect address isn't one the app's document lists.")
+        elif not redirect_uri or not redirect_registered(redirect_uri, client.redirect_uris):
+            return no_redirect("This sign-in can't start", "Its redirect address isn't one the app registered.")
         elif on_this_server(redirect_uri):
             return no_redirect("This sign-in can't start", "An app's redirect address can't be on this server.")
         client_state = params.get("state")
@@ -389,11 +476,10 @@ def routes(settings, store, provider, documents=None):
             return fail("invalid_request", "PKCE with code_challenge_method=S256 is required")
         resource = resource_of(client_id, params.get("resource"))
         if resource is None:
-            if document is None:
+            if client is None:
                 return fail("invalid_target", f"agent-memory-cli may ask only for {whole_server}")
             return fail("invalid_target", f"an MCP client may ask only for {mcp_resource}")
-        current = await run_in_threadpool(members.settings, store)
-        if document is None:
+        if client is None:
             requested = tuple(dict.fromkeys((params.get("scope") or " ".join(CLI_SCOPES)).split()))
             if not requested or set(requested) - set(CLI_SCOPES):
                 return fail("invalid_scope", "agent-memory-cli may ask for read and write")
@@ -411,8 +497,8 @@ def routes(settings, store, provider, documents=None):
         except oidc.ProviderError as error:
             log.warning("sign-in: %s", error)
             return fail("temporarily_unavailable", "the sign-in provider can't be reached")
-        if document is not None:
-            return await authorize_mcp(request, document, redirect_uri, client_state, challenge, resource, lifetime)
+        if client is not None:
+            return await authorize_mcp(request, client, redirect_uri, client_state, challenge, resource, lifetime)
         pending_id, value = await run_in_threadpool(
             oauth_store.start, store, CLI_CLIENT, redirect_uri, client_state, challenge, resource, requested, lifetime
         )
@@ -443,7 +529,7 @@ def routes(settings, store, provider, documents=None):
         )
         return pages.page("Sign in to agent-memory", body)
 
-    async def authorize_mcp(request, document, redirect_uri, client_state, challenge, resource, lifetime):
+    async def authorize_mcp(request, client, redirect_uri, client_state, challenge, resource, lifetime):
         """An MCP client's request, checked: a code, the provider, or the consent page.
 
         With a fresh session whose person holds a grant, the code goes back
@@ -455,17 +541,17 @@ def routes(settings, store, provider, documents=None):
 
         def start():
             return run_in_threadpool(
-                oauth_store.start, store, document.client_id, redirect_uri, client_state, challenge, resource, MCP_SCOPES, lifetime
+                oauth_store.start, store, client.client_id, redirect_uri, client_state, challenge, resource, MCP_SCOPES, lifetime
             )
 
         member = await signed_in(request)
         if member is not None:
             grant = await run_in_threadpool(
-                grants.find, store, member.person, document.client_id, redirect_uri, document.fingerprint
+                grants.find, store, member.person, client.client_id, redirect_uri, client.fingerprint
             )
             if grant is not None:
                 row = {
-                    "client_id": document.client_id,
+                    "client_id": client.client_id,
                     "redirect_uri": redirect_uri,
                     "client_state": client_state,
                     "code_challenge": challenge,
@@ -475,14 +561,14 @@ def routes(settings, store, provider, documents=None):
                 }
                 return await complete(row, member, new_session=False)
             pending_id, value = await start()
-            return consent_page(document, redirect_uri, pending_id, value, member.person)
+            return consent_page(client, redirect_uri, pending_id, value, member.person, lifetime)
         person = await run_in_threadpool(grants.cookie_person, store, request.cookies.get(CONSENT_COOKIE))
         grant = person and await run_in_threadpool(
-            grants.find, store, person, document.client_id, redirect_uri, document.fingerprint
+            grants.find, store, person, client.client_id, redirect_uri, client.fingerprint
         )
         pending_id, value = await start()
         if not grant:
-            return consent_page(document, redirect_uri, pending_id, value, None)
+            return consent_page(client, redirect_uri, pending_id, value, None, lifetime)
         row, state, cookie = await run_in_threadpool(oauth_store.confirm, store, pending_id, value)
         return await to_provider(row, state, cookie, after_form=False)
 
@@ -494,8 +580,15 @@ def routes(settings, store, provider, documents=None):
         except OAuthError as error:
             return no_redirect("Refused", str(error), status=400)
         pending_id, value, action = form.get("pending"), form.get("value"), form.get("action")
+        lifetime = form.get("lifetime")
+        if lifetime is not None:
+            lifetime = lifetime.strip().lower()
+            try:
+                auth.parse_lifetime(lifetime)
+            except ValueError as error:
+                return no_redirect("Refused", str(error), status=400)
         if form.get("step") == "after":
-            return await consent_after(pending_id, value, action)
+            return await consent_after(pending_id, value, action, lifetime)
         if action == "cancel":
             row = await run_in_threadpool(oauth_store.cancel, store, pending_id, value)
             if row is None:
@@ -506,7 +599,9 @@ def routes(settings, store, provider, documents=None):
         # For an MCP client, Allow approves it for the person signed in here, or else for whoever signs in next.
         member = None if action == "another" else await signed_in(request)
         approved_for = None if action == "another" else (member.person if member is not None else "")
-        found = await run_in_threadpool(oauth_store.confirm, store, pending_id, value, approved_for)
+        found = await run_in_threadpool(
+            oauth_store.confirm, store, pending_id, value, approved_for, lifetime if approved_for is not None else None
+        )
         if found is None:
             return no_redirect(
                 "This page has expired", "It was already used, or is more than ten minutes old. Start the sign-in again.", status=403
@@ -521,7 +616,7 @@ def routes(settings, store, provider, documents=None):
             return await complete(row, member, new_session=False, after_form=True)
         return await to_provider(row, state, cookie, after_form=True)
 
-    async def consent_after(pending_id, value, action):
+    async def consent_after(pending_id, value, action, lifetime):
         """The consent page shown after the sign-in, to a person with no grant for this MCP client."""
         row = await run_in_threadpool(oauth_store.answer_after, store, pending_id, value)
         if row is None:
@@ -535,7 +630,7 @@ def routes(settings, store, provider, documents=None):
         member = await run_in_threadpool(members.member_by_person, store, row["person"])
         if member is None or member.status != "active":
             return refuse(row, "access_denied", "this person is not an active member of this server", after_form=True)
-        return await complete(row, member, new_session=False, after_form=True, approved=True)
+        return await complete(row, member, new_session=False, after_form=True, approved=True, lifetime=lifetime)
 
     def _clear(response):
         pages.clear_cookie(response, SIGNIN_COOKIE)
@@ -601,127 +696,285 @@ def routes(settings, store, provider, documents=None):
     async def token(request):
         try:
             form = await read_form(request)
-            if form.get("grant_type") != "authorization_code":
-                raise OAuthError("unsupported_grant_type", "only grant_type=authorization_code is supported")
-            document = await client_of(form, request)
-            row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"), form.get("code_verifier"))
-            if reason == "reused":
-                if row.get("token_id"):
-                    await run_in_threadpool(store.revoke_token, row["token_id"], "oauth")
-                raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
-            if reason == "verifier":
-                raise OAuthError("invalid_grant", "the code_verifier doesn't match the code_challenge")
-            if row is None or reason:
-                raise OAuthError("invalid_grant", "the code is unknown or has expired")
-            if row["client_id"] != form["client_id"]:
-                raise OAuthError("invalid_grant", "the code was issued to another client")
-            if form.get("redirect_uri") != row["redirect_uri"]:
-                raise OAuthError("invalid_grant", "redirect_uri differs from the authorization request's")
-            if "resource" in form and resource_of(form["client_id"], form["resource"]) != row["resource"]:
-                raise OAuthError("invalid_target", "resource differs from the authorization request's")
-            member = await run_in_threadpool(members.member_by_person, store, row["person"])
-            if member is None or member.status != "active":
-                raise OAuthError("invalid_grant", "this person is not an active member of this server")
-            scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
-            if not scopes:
-                raise OAuthError("invalid_grant", f"a {member.role} can't {' or '.join(row['scopes'])}")
-            org = (await run_in_threadpool(members.settings, store))["org"]
-            if not org:
-                raise OAuthError("invalid_grant", "this server has no org yet; its owner runs agent-memory-server owner add")
-            grant = None
-            if document is None:
-                expires_at = auth.expires_after(auth.parse_lifetime(row["lifetime"]))
-                label, resource, source = LOGIN_LABEL, "/", "signin"
+            client = await client_of(form, request)
+            if form.get("grant_type") == "authorization_code":
+                answer = await code_grant(form, client)
+            elif form.get("grant_type") == "refresh_token" and client is not None:
+                answer = await refresh_grant(form, client)
             else:
-                grant = await run_in_threadpool(
-                    grants.find, store, member.person, document.client_id, row["redirect_uri"], document.fingerprint
-                )
-                if grant is None:
-                    raise OAuthError("invalid_grant", "the approval for this app was withdrawn, or its document changed")
-                expires_at = auth.expires_after(ACCESS_FOR)
-                label, resource, source = auth.clean_label(f"MCP: {document.name}"[: auth.MAX_LABEL]), MCP_PATH, "oauth"
-            token_id, secret = await run_in_threadpool(
-                lambda: store.create_token(
-                    member.person,
-                    org,
-                    member.team,
-                    scopes,
-                    allowed_teams=member.other_teams,
-                    label=label,
-                    expires_at=expires_at,
-                    resource=resource,
-                    source=source,
-                )
-            )
-            if await run_in_threadpool(oauth_store.code_issued, store, row["hash"], token_id):
-                # Presented again while this token was being made.
-                await run_in_threadpool(store.revoke_token, token_id, "oauth")
-                raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
-            if grant is not None and not await run_in_threadpool(grants.link, store, grant["id"], token_id):
-                # Withdrawn while this token was being made: link revoked it.
-                raise OAuthError("invalid_grant", "the approval for this app was withdrawn")
+                raise OAuthError("unsupported_grant_type", "grant_type is authorization_code, or refresh_token for an MCP client")
         except OAuthError as error:
             return _oauth_answer(error)
+        return JSONResponse(answer, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    async def code_grant(form, client):
+        """A code and its verifier, for a token; for an MCP client, a refresh token too."""
+        row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"), form.get("code_verifier"))
+        if reason == "reused":
+            if row.get("token_id"):
+                await run_in_threadpool(store.revoke_token, row["token_id"], "oauth")
+            raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
+        if reason == "verifier":
+            raise OAuthError("invalid_grant", "the code_verifier doesn't match the code_challenge")
+        if row is None or reason:
+            raise OAuthError("invalid_grant", "the code is unknown or has expired")
+        if row["client_id"] != form["client_id"]:
+            raise OAuthError("invalid_grant", "the code was issued to another client")
+        if form.get("redirect_uri") != row["redirect_uri"]:
+            raise OAuthError("invalid_grant", "redirect_uri differs from the authorization request's")
+        if "resource" in form and resource_of(form["client_id"], form["resource"]) != row["resource"]:
+            raise OAuthError("invalid_target", "resource differs from the authorization request's")
+        member = await active_member(row["person"])
+        scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
+        if not scopes:
+            raise OAuthError("invalid_grant", f"a {member.role} can't {' or '.join(row['scopes'])}")
+        org = await server_org()
+        grant = family_ends = None
+        if client is None:
+            expires_at = auth.expires_after(auth.parse_lifetime(row["lifetime"]))
+            label, resource, source = LOGIN_LABEL, "/", "signin"
+        else:
+            grant = await run_in_threadpool(
+                grants.find, store, member.person, client.client_id, row["redirect_uri"], client.fingerprint
+            )
+            if grant is None:
+                raise OAuthError("invalid_grant", "the approval for this app was withdrawn, or the app changed")
+            family_ends = auth.expires_after(auth.parse_lifetime(grant["lifetime"]))
+            expires_at = access_ends(family_ends)
+            label, resource, source = client_label(client), MCP_PATH, "oauth"
+        token_id, secret = await run_in_threadpool(
+            lambda: store.create_token(
+                member.person,
+                org,
+                member.team,
+                scopes,
+                allowed_teams=member.other_teams,
+                label=label,
+                expires_at=expires_at,
+                resource=resource,
+                source=source,
+            )
+        )
+        if await run_in_threadpool(oauth_store.code_issued, store, row["hash"], token_id):
+            # Presented again while this token was being made.
+            await run_in_threadpool(store.revoke_token, token_id, "oauth")
+            raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
         answer = {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes)}
-        if document is None:
+        if client is None:
             # agent-memory login keeps these in servers.toml.
             answer.update(
                 token_id=token_id, person=member.person, org=org, team=member.team, role=member.role, expires_at=expires_at
             )
+        else:
+            issued, why = await run_in_threadpool(grants.issue, store, grant, token_id, client.client_id, scopes, family_ends)
+            if issued is None:
+                raise OAuthError("invalid_grant", ENDED_MEANWHILE[why])
+            await run_in_threadpool(clients.used, store, client.client_id)
+            answer["refresh_token"] = issued[0]
+        return with_expiry(answer, expires_at)
+
+    async def refresh_grant(form, client):
+        """A refresh token, rotated within its family, for a new one-hour access token.
+
+        It checks again that the person is an active member, the client isn't
+        blocked (client_of), and the grant hasn't been withdrawn.
+        """
+        if "resource" in form and resource_of(client.client_id, form["resource"]) is None:
+            raise OAuthError("invalid_target", f"an MCP client may ask only for {mcp_resource}")
+        asked = tuple(dict.fromkeys((form.get("scope") or " ".join(MCP_SCOPES)).split()))
+        if set(asked) - set(MCP_SCOPES):
+            raise OAuthError("invalid_scope", "an MCP client's refresh token is for read only")
+        row, reason = await run_in_threadpool(grants.check_refresh, store, form.get("refresh_token"), client.client_id)
+        if reason == "reused":
+            raise OAuthError("invalid_grant", "this refresh token was already used, so its sign-in is revoked")
+        if reason == "ended":
+            raise OAuthError("invalid_grant", "this sign-in has ended; sign in again")
+        if row is None or reason:
+            raise OAuthError("invalid_grant", "the refresh token is unknown or revoked")
+
+        async def end(error, description):
+            await run_in_threadpool(grants.end_family, store, row["family"])
+            raise OAuthError(error, description)
+
+        grant = await run_in_threadpool(grants.live, store, row["grant_id"])
+        if grant is None:
+            await end("invalid_grant", "the approval for this app was withdrawn")
+        member = await run_in_threadpool(members.member_by_person, store, row["person"])
+        if member is None or member.status != "active":
+            await end("invalid_grant", "this person is not an active member of this server")
+        scopes = tuple(scope for scope in asked if scope in member.scopes)
+        if not scopes:
+            await end("invalid_grant", f"a {member.role} can't {' or '.join(asked)}")
+        org = await server_org()
+        expires_at = access_ends(row["ends_at"])
+        token_id, secret = await run_in_threadpool(
+            lambda: store.create_token(
+                member.person,
+                org,
+                member.team,
+                scopes,
+                allowed_teams=member.other_teams,
+                label=client_label(client),
+                expires_at=expires_at,
+                resource=MCP_PATH,
+                source="oauth",
+                audit=False,
+            )
+        )
+        # The token is spent here, with every check made again in the same transaction.
+        issued, why = await run_in_threadpool(
+            grants.issue, store, grant, token_id, client.client_id, row["scopes"], row["ends_at"], row
+        )
+        if issued is None:
+            raise OAuthError("invalid_grant", ENDED_MEANWHILE[why])
+        await run_in_threadpool(clients.used, store, client.client_id)
+        return with_expiry(
+            {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes), "refresh_token": issued[0]}, expires_at
+        )
+
+    async def active_member(person):
+        member = await run_in_threadpool(members.member_by_person, store, person)
+        if member is None or member.status != "active":
+            raise OAuthError("invalid_grant", "this person is not an active member of this server")
+        return member
+
+    async def server_org():
+        org = (await run_in_threadpool(members.settings, store))["org"]
+        if not org:
+            raise OAuthError("invalid_grant", "this server has no org yet; its owner runs agent-memory-server owner add")
+        return org
+
+    def access_ends(family_ends):
+        """An MCP access token's end: an hour from now, or its family's end when that comes first."""
+        ends = auth.expires_after(ACCESS_FOR)
+        return ends if family_ends is None or ends <= family_ends else family_ends
+
+    def client_label(client):
+        return auth.clean_label(f"MCP: {client.name}"[: auth.MAX_LABEL])
+
+    def with_expiry(answer, expires_at):
         if expires_at:
             seconds = (auth.parse_time(expires_at) - datetime.now(timezone.utc)).total_seconds()
             answer["expires_in"] = max(0, int(seconds))
-        return JSONResponse(answer, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        return answer
 
-    async def client_of(form, request=None):
-        """The token or revoke request's client: None for agent-memory-cli, else its Document. Raises OAuthError."""
-        client_id = form.get("client_id")
+    async def client_of(form, request):
+        """The token or revoke request's client, authenticated: None for agent-memory-cli, else its Client.
+
+        A confidential client sends its secret with client_secret_basic or
+        client_secret_post; a public client sends none. A blocked client, or
+        one not allowed under mcp_clients = allowed, is refused. Raises OAuthError.
+        """
+        client_id, secret = form.get("client_id"), form.get("client_secret")
+        basic = basic_credentials(request.headers.get("authorization"))
+        if basic is not None:
+            if secret is not None or (client_id is not None and client_id != basic[0]):
+                raise OAuthError("invalid_request", "send the client's credentials one way only")
+            client_id, secret = basic
+            form["client_id"] = client_id
         if client_id == CLI_CLIENT:
-            document = None
-        elif is_client_id_url(client_id):
-            try:
-                document = await lookup(client_id, request)
-            except DocumentError as error:
-                raise OAuthError("invalid_client", f"the client's metadata document can't be used: {error}", status=401) from None
+            client = None
         else:
-            raise OAuthError("invalid_client", "unknown client", status=401)
-        if form.get("client_secret"):
+            try:
+                client = await lookup(client_id, request=request)
+            except DocumentError as error:
+                raise OAuthError("invalid_client", f"this client can't be used here: {error}", status=401) from None
+            refused = refusal(client, await run_in_threadpool(members.settings, store))
+            if refused:
+                raise OAuthError("invalid_client", refused, status=401)
+        if client is not None and client.confidential:
+            row = await run_in_threadpool(clients.get, store, client.client_id)
+            if not clients.secret_ok(row, secret):
+                raise OAuthError("invalid_client", "the client secret is missing or wrong", status=401)
+        elif secret:
             raise OAuthError("invalid_client", f"{client_id} is a public client and has no secret", status=401)
-        return document
+        return client
 
     async def revoke(request):
+        """RFC 7009. A token issued to a client is revoked only by that client, authenticated if it is confidential."""
         try:
             form = await read_form(request)
-            if form.get("client_id") is not None:
-                await client_of(form, request)
+            named = form.get("client_id") is not None or request.headers.get("authorization")
+            client = await client_of(form, request) if named else None
+            asking = (CLI_CLIENT if client is None else client.client_id) if named else None
             if not form.get("token"):
                 raise OAuthError("invalid_request", "send the token to revoke")
+            refresh = await run_in_threadpool(grants.refresh_of, store, form["token"])
+            row = None if refresh else await run_in_threadpool(lambda: store.token_for_secret(form["token"], include_expired=True))
+            owner = refresh["client_id"] if refresh else None
+            if row is not None:
+                owner = await run_in_threadpool(grants.client_of_token, store, row["id"])
+            if owner is not None:
+                if asking is not None and asking != owner:
+                    raise OAuthError("invalid_client", "this token was issued to another client", status=401)
+                registered = await run_in_threadpool(clients.get, store, owner)
+                if registered is not None and registered.get("secret_hash") and asking != owner:
+                    raise OAuthError("invalid_client", "this token's client is confidential: authenticate as it", status=401)
         except OAuthError as error:
             return _oauth_answer(error)
-        row = await run_in_threadpool(lambda: store.token_for_secret(form["token"], include_expired=True))
+        if refresh is not None:
+            # A refresh token: its whole family ends, and the access tokens it gave.
+            await run_in_threadpool(grants.end_family, store, refresh["family"])
         if row is not None:
             await run_in_threadpool(store.revoke_token, row["id"], row["person"])
         # RFC 7009: the same answer whether or not the token was known.
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
     async def server_metadata(request):
-        return JSONResponse(
-            {
-                "issuer": issuer,
-                "authorization_endpoint": issuer + "/oauth/authorize",
-                "token_endpoint": issuer + "/oauth/token",
-                "revocation_endpoint": issuer + "/oauth/revoke",
-                "response_types_supported": ["code"],
-                "response_modes_supported": ["query"],
-                "grant_types_supported": ["authorization_code"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"],
-                "revocation_endpoint_auth_methods_supported": ["none"],
-                "scopes_supported": list(CLI_SCOPES),
-                "authorization_response_iss_parameter_supported": True,
-                "client_id_metadata_document_supported": True,
-            }
-        )
+        methods = ["none", "client_secret_basic", "client_secret_post"]
+        found = {
+            "issuer": issuer,
+            "authorization_endpoint": issuer + "/oauth/authorize",
+            "token_endpoint": issuer + "/oauth/token",
+            "revocation_endpoint": issuer + "/oauth/revoke",
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": methods,
+            "revocation_endpoint_auth_methods_supported": methods,
+            "scopes_supported": list(CLI_SCOPES),
+            "authorization_response_iss_parameter_supported": True,
+            "client_id_metadata_document_supported": True,
+        }
+        if (await run_in_threadpool(members.settings, store))["registration"] == "on":
+            found["registration_endpoint"] = issuer + "/oauth/register"
+        return JSONResponse(found)
+
+    registrations = deque()
+
+    async def register(request):
+        """RFC 7591, when an owner turned it on: a public client registers itself."""
+        headers = {"Cache-Control": "no-store"}
+        if (await run_in_threadpool(members.settings, store))["registration"] != "on":
+            return JSONResponse(
+                {"error": "access_denied", "error_description": "dynamic registration is off on this server"},
+                status_code=403,
+                headers=headers,
+            )
+        now = monotonic()
+        while registrations and registrations[0] <= now - 60:
+            registrations.popleft()
+        if len(registrations) >= REGISTER_PER_MINUTE:
+            return JSONResponse(
+                {"error": "temporarily_unavailable", "error_description": "too many registrations; try again in a minute"},
+                status_code=429,
+                headers={**headers, "Retry-After": "60"},
+            )
+        registrations.append(now)
+        raw = await request.body()
+        try:
+            if len(raw) > MAX_REGISTRATION:
+                raise clients.ClientError("the registration is too large")
+            try:
+                metadata = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise clients.ClientError("send the client's metadata as JSON") from None
+            answer = await run_in_threadpool(clients.register_dynamic, store, metadata, own_host)
+        except clients.ClientError as error:
+            kind = "invalid_redirect_uri" if isinstance(error, clients.RedirectError) else "invalid_client_metadata"
+            return JSONResponse({"error": kind, "error_description": str(error)}, status_code=400, headers=headers)
+        return JSONResponse(answer, status_code=201, headers=headers)
 
     async def resource_metadata(request):
         return JSONResponse(
@@ -758,5 +1011,6 @@ def routes(settings, store, provider, documents=None):
         Route(CODE_PATH, code_page, methods=["GET"]),
         Route("/oauth/token", token, methods=["POST"]),
         Route("/oauth/revoke", revoke, methods=["POST"]),
+        Route("/oauth/register", register, methods=["POST"]),
         Route(pages.STYLE_PATH, style, methods=["GET"]),
     ]

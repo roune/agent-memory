@@ -1,4 +1,4 @@
-"""agent-memory-server serve | reindex | token | owner | member.
+"""agent-memory-server serve | reindex | token | owner | member | client.
 
   serve    take the server lock, check the embedder, and answer on 0.0.0.0:8765
   reindex  with the server stopped: build the configured embedder's collection
@@ -9,6 +9,7 @@
   owner    add, list and remove the owners of a server with sign-in
   member   list the members, and rebind one whose provider account was
            created again (see member_cli.py)
+  client   register, list, allow, block and remove MCP clients (see client_cli.py)
 
 Settings come from environment variables (see settings.py).
 """
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 import embedder as embedders
 import memory_rules
 
-from agent_memory_server import auth, member_cli
+from agent_memory_server import auth, client_cli, member_cli
 from agent_memory_server.embedding import Embedding, EmbeddingMismatch
 from agent_memory_server.lock import ServerLock
 from agent_memory_server.qdrant import Qdrant, QdrantError
@@ -66,6 +67,7 @@ def _parser():
     revoke.add_argument("token_id", nargs="?", help="the token to revoke")
     revoke.add_argument("--person", help="instead, revoke every active token of this person")
     member_cli.add_parsers(commands)
+    client_cli.add_parsers(commands)
     return parser
 
 
@@ -281,6 +283,8 @@ def run(
             return run_token(store, args, out=out, err=err)
         if args.command in ("owner", "member"):
             return member_cli.run(store, args, out=out, err=err)
+        if args.command == "client":
+            return client_cli.run(store, args, out=out, err=err, public_url=settings.public_url)
         try:
             model = _embedder(settings, environ, model)
         except embedders.EmbedderError as error:

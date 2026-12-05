@@ -37,7 +37,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth, browser_session, grants, members, oauth_store
+from agent_memory_server import auth, browser_session, clients, grants, members, oauth_store
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -70,7 +70,7 @@ def later_than(stamp, previous):
 
 
 class ServerStore(Store):
-    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA
+    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA + clients.SCHEMA
 
     def _transaction(self, work, message):
         try:
@@ -390,6 +390,7 @@ class ServerStore(Store):
         resource=None,
         source=None,
         actor=None,
+        audit=True,
     ):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
@@ -402,7 +403,8 @@ class ServerStore(Store):
         source defaults to child for a child and manual otherwise; resource is
         a path (auth.clean_resource); expires_at is an ISO time or None.
         The audit log records it under actor: host for the host's commands,
-        the person otherwise.
+        the person otherwise. audit=False leaves it out, for the hourly
+        access tokens an MCP client's refresh makes.
         """
         source = source or ("child" if parent_id is not None else "manual")
         if source not in auth.SOURCES:
@@ -473,13 +475,14 @@ class ServerStore(Store):
                     source,
                 ),
             )
-            members.add_audit(
-                connection,
-                actor or ("host" if source == "manual" else person),
-                "token_created",
-                token_id,
-                {"person": person, "source": source, "scopes": list(scopes), "parent": parent_id, "label": label},
-            )
+            if audit:
+                members.add_audit(
+                    connection,
+                    actor or ("host" if source == "manual" else person),
+                    "token_created",
+                    token_id,
+                    {"person": person, "source": source, "scopes": list(scopes), "parent": parent_id, "label": label},
+                )
 
         self._transaction(work, "could not create the token")
         return token_id, secret
@@ -510,8 +513,10 @@ class ServerStore(Store):
         return self._transaction(work, "could not revoke the token")
 
     def revoke_person(self, person, actor="host"):
-        """Revoke every active token of this person, and their children. Returns how many were revoked."""
+        """Revoke every active token of this person, their children, and their MCP clients' refresh tokens.
 
+        Returns how many tokens were revoked.
+        """
         def work(connection):
             ids = [
                 row["id"]
@@ -520,6 +525,8 @@ class ServerStore(Store):
                 )
             ]
             count = self._revoke_ids(connection, ids, utc_now())
+            # An MCP client would otherwise refresh its way back in.
+            grants.end_refresh_of_person(connection, person)
             if count:
                 members.add_audit(connection, actor, "tokens_revoked", person, {"revoked": count})
             return count

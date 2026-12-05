@@ -332,11 +332,11 @@ docker compose exec server agent-memory-server token revoke t_1a2b3c4d5e6f
 docker compose exec server agent-memory-server token revoke --person miguel   # every active token of miguel
 ```
 
-`token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, or whose name is a member's, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, and their children. With auth on and no tokens yet, `serve` logs the command to create the first one.
+`token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, or whose name is a member's, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, their children, and their MCP clients' refresh tokens. With auth on and no tokens yet, `serve` logs the command to create the first one.
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel's members, sign-in settings and audit log, and MCP clients that sign in with a client ID metadata document. Refresh tokens, registered and blocked clients, tokens in the panel, the account page and the CLI's own commands come with the plan's next PRs.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel's members, sign-in settings and audit log, and MCP clients that sign in by themselves, with refresh tokens. Tokens and clients in the panel, the account page and the CLI's own commands come with the plan's next PRs.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -383,8 +383,8 @@ They live in `memories.sqlite` and apply at the next sign-in. Owners change them
 | Groups claim and group mappings | off |
 | Person name | the email's local part; or the whole email, or a named claim |
 | Default lifetime | 30 days |
-| MCP clients | any client with a metadata document |
-| Dynamic registration | off |
+| MCP clients | any client with a metadata document; or only clients an admin allowed (see [Clients](#clients)) |
+| Dynamic registration | off; on lets a client register itself at `/oauth/register` |
 
 ### What every sign-in checks
 
@@ -448,7 +448,7 @@ Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider
 
 ### Signing in from an MCP client
 
-An MCP client such as an editor can sign in to `/mcp` by itself, through the same provider, with no token made by hand. The server takes clients that name themselves by a client ID metadata document: an https address whose JSON gives the client's name and redirect URIs. Refresh tokens, clients an owner registers on the host, and blocking a client come with the plan's next PR.
+An MCP client such as an editor can sign in to `/mcp` by itself, through the same provider, with no token made by hand. The server takes three kinds of [client](#clients): one that names itself by a client ID metadata document (an https address whose JSON gives the client's name and redirect URIs), one an owner registered on the host, and, when an owner turns it on, one that registered itself.
 
 ```mermaid
 sequenceDiagram
@@ -471,7 +471,7 @@ sequenceDiagram
   end
   S->>B: back to the client with code, state and iss
   M->>S: POST /oauth/token (code, verifier, resource)
-  S-->>M: a one-hour read token for /mcp
+  S-->>M: a one-hour read token for /mcp and a refresh token
 ```
 
 1. **Discovery.** A 401 on `/mcp` says `WWW-Authenticate: Bearer resource_metadata="<public URL>/.well-known/oauth-protected-resource/mcp", scope="read"`, with `error="invalid_token"` when a token was sent and can't be used. That document names `<public URL>/mcp` as the resource and the public URL as its authorization server, whose metadata says `client_id_metadata_document_supported`.
@@ -485,13 +485,35 @@ sequenceDiagram
 
    A document that can't be used is a page, never a redirect. So is a redirect URI the document doesn't list or one on this server. The request's redirect URI passes the same checks as the document's, and a loopback one, which may differ in port, is matched by a strict pattern, so an address a browser reads differently from Python (such as one with a backslash) never matches.
 3. **The request.** The `resource` must be `<public URL>/mcp`, or `invalid_target`. Whatever scope the client asks for, it gets `read`.
-4. **Consent, once per client.** The consent page names the app (without control or format characters, such as right-to-left overrides) and the host of its address (in its ASCII form, so a look-alike host shows as `xn--…`), the full address, the redirect URI, and the person, and says it can read every memory that person can. A loopback redirect URI gets a note that the app runs on this computer. Allow records a grant: the person, the client, the redirect URI (a loopback port left out), and the document's fingerprint. The browser remembers the approval in `__Host-am_consent` (`Secure`, `HttpOnly`, `SameSite=Lax`, a year), whose value the server keeps hashed with the person's name.
+4. **Consent, once per client.** The consent page names the app (without control or format characters, such as right-to-left overrides) and the host of its address, in its ASCII form so a look-alike host shows as `xn--…` (or says an owner registered it, or that it registered itself and nobody vouches for its name), the client ID, the redirect URI, and the person, and says it can read every memory that person can. A loopback redirect URI gets a note that the app runs on this computer. The person chooses how long the app stays connected: the default lifetime, a day, a week, 30 or 90 days, a year, or no end. Allow records a grant: the person, the client, the redirect URI (a loopback port left out), the fingerprint of the app's name and redirect URIs, and the lifetime. The browser remembers the approval in `__Host-am_consent` (`Secure`, `HttpOnly`, `SameSite=Lax`, a year), whose value the server keeps hashed with the person's name.
    - **Before the provider sign-in,** the server looks for the grant: through this browser's session when its provider sign-in is less than an hour old, else through `__Host-am_consent`. With neither, the consent page comes first, and the provider sign-in starts only after Allow.
    - **With a grant,** the page is skipped. With a fresh session too, the code goes back at once; without one, the browser goes straight to the provider.
    - **After the provider sign-in,** the person who signed in must hold the grant or have just approved. Otherwise the consent page is shown to them then, before any code.
-   - **The page comes back** for a new redirect URI, a withdrawn grant, a document whose name or redirect URIs changed, or another person.
-   - Withdrawing a grant revokes every token it gave, a token being made at that moment too. Removing a member withdraws their grants.
-5. **The token.** The code works as for the CLI: once, for five minutes, with its verifier, redirect URI and resource. The person must still hold the grant. The answer is an `am_` token with the `oauth` source, `read` only, for one hour, bound to `/mcp`: it works on `/mcp` and nothing else, so `/v1` refuses it. The client signs in again when it ends; with the grant and a fresh session, that takes no click.
+   - **The page comes back** for a new redirect URI, a withdrawn grant, an app whose name or redirect URIs changed, or another person. A remembered grant keeps the lifetime chosen when it was approved.
+   - Withdrawing a grant revokes every token and refresh token it gave, a token being made at that moment too. Removing a member withdraws their grants.
+5. **The token.** The code works as for the CLI: once, for five minutes, with its verifier, redirect URI and resource. The person must still hold the grant. The answer is an `am_` access token with the `oauth` source, `read` only, for one hour, bound to `/mcp`: it works on `/mcp` and nothing else, so `/v1` refuses it. With it comes a refresh token (`amr_…`), which starts a family that ends at the grant's lifetime.
+6. **Refresh.** `grant_type=refresh_token` gives a new one-hour access token and a new refresh token in the same family; an access token never outlives its family. Each refresh checks again that the person is an active member, the client isn't blocked, and the grant hasn't been withdrawn. A refresh token works once: one used again revokes its whole family and the access tokens it gave, and the audit log records `refresh_reused`. A wrong `scope` or `resource` is refused before the token is spent. The token is spent last, in the same transaction that checks once more that nothing ended the sign-in meanwhile (a withdrawal, a sign-out, a block, another request with the same token) and makes its successor; so a refresh that fails on the way leaves the token for the client to try again, and a revocation that lands during a refresh ends it too. Revoking a refresh token at `/oauth/revoke` ends its family; a token issued to an MCP client is revoked only by that client, and a confidential client's only with its credentials. Signing out everywhere, and `agent-memory-server token revoke --person`, end a person's refresh tokens. Refreshes write no audit row each; the sign-in's first token does.
+7. **Cleanup.** Access tokens and refresh tokens are deleted a day after they end; a used refresh token is kept a week. A reuse after that is still caught: a refresh token (`amr_<family>_<random>`) names its family, and a family still alive means the token was used before.
+
+### Clients
+
+| Kind | Client ID | How it gets here |
+| --- | --- | --- |
+| Metadata document | its document's https address | It asks, and its row is made then, so an admin can allow or block it. |
+| Registered | `amc_…`, or the one the owner chose | `agent-memory-server client add`. Allowed from the start. Public, or confidential with a secret shown once and kept hashed, sent with `client_secret_basic` or `client_secret_post`. |
+| Registered itself | `amd_…` | `POST /oauth/register` (RFC 7591), only while Dynamic registration is on. Public clients only (`token_endpoint_auth_method: none`), ten registrations a minute for the whole server. One that no token used within a week is dropped. |
+
+A client is allowed, blocked, or neither. Blocking one withdraws every grant it has, which revokes its tokens and refresh tokens, and refuses its sign-in, its token requests and its refreshes from then on. With the setting "only clients an admin allowed", a client that isn't allowed gets a page that names its client ID instead of the consent page, so an admin can allow it. Its redirect URIs, like a document's, must be https, http to a loopback address, or the app's own scheme, and none may be on this server.
+
+```
+docker compose exec server agent-memory-server client add --name "Team editor" --redirect-uri http://127.0.0.1:33418/callback [--confidential] [--client-id cursor-acme]
+docker compose exec server agent-memory-server client list
+docker compose exec server agent-memory-server client allow --client-id https://app.example/oauth/client.json
+docker compose exec server agent-memory-server client block --client-id amd_3f9c…
+docker compose exec server agent-memory-server client remove --client-id cursor-acme
+```
+
+A metadata document client can be allowed or blocked before it first asks. Only a registered or self-registered client can be removed; a document client would ask again, so block it instead.
 
 ## Admin panel
 
@@ -611,6 +633,7 @@ agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
 agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
 agent-memory-server owner add --email <e> --person <name> --org <org> --team <team> | list | remove --email <e>
 agent-memory-server member list | rebind [--undo] --email <e>
+agent-memory-server client add --name <n> --redirect-uri <u> [--confidential] [--client-id <id>] | list | allow | block | remove --client-id <id>
 ```
 
 `serve` holds `/data/server.lock`. `reindex` takes the same lock, so stop the server first:

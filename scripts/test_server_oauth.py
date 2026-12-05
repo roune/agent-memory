@@ -266,7 +266,7 @@ class FlowTest(OAuthCase):
         self.assertEqual(server["authorization_endpoint"], PUBLIC + "/oauth/authorize")
         self.assertEqual(server["code_challenge_methods_supported"], ["S256"])
         self.assertTrue(server["authorization_response_iss_parameter_supported"])
-        self.assertEqual(server["token_endpoint_auth_methods_supported"], ["none"])
+        self.assertEqual(server["token_endpoint_auth_methods_supported"], ["none", "client_secret_basic", "client_secret_post"])
         resource = self.client.get("/.well-known/oauth-protected-resource").json()
         self.assertEqual((resource["resource"], resource["authorization_servers"]), (PUBLIC, [PUBLIC]))
 

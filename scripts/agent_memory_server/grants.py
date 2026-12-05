@@ -10,9 +10,25 @@ kept here hashed, mapped to the person. Before the provider sign-in, the
 server finds that person's grant through the cookie; after it, through the
 person who signed in. A grant applies only to that person.
 
-Withdrawing a grant revokes every token it gave (grant_token).
+Withdrawing a grant revokes every token it gave (grant_token), and its
+refresh tokens.
+
+Refresh tokens (S3b) belong to a grant. Each code exchange starts a family,
+which ends at the grant's lifetime. Each use rotates the token within its
+family; a rotated token used again revokes the whole family and the access
+tokens it gave. Only hashes are kept. Rotated tokens are kept ROTATED_KEEP;
+after that, a reuse is still caught, since a refresh token's secret names
+its family. Access tokens and refresh tokens are deleted a day after they
+end.
+
+A refresh is checked (check_refresh), its access token made, and then
+issue() spends the refresh token, checks again that nothing ended the
+sign-in meanwhile, and makes the successor, all in one transaction. A
+refresh that fails before issue() leaves its token unspent, so the client
+can try again.
 """
 
+import json
 import secrets
 from datetime import timedelta
 
@@ -23,6 +39,11 @@ from agent_memory_server.client_documents import redirect_key
 
 COOKIE = "__Host-am_consent"
 COOKIE_FOR = timedelta(days=365)
+REFRESH_PREFIX = "amr_"
+# A refresh token is amr_<its family's FAMILY_HEX hex digits>_<random>.
+FAMILY_HEX = 32
+ROTATED_KEEP = timedelta(days=7)
+KEEP_FOR = timedelta(days=1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS oauth_grant (
@@ -48,9 +69,25 @@ CREATE TABLE IF NOT EXISTS consent_cookie (
 );
 CREATE TABLE IF NOT EXISTS grant_token (
   token_id TEXT PRIMARY KEY,
-  grant_id TEXT NOT NULL
+  grant_id TEXT NOT NULL,
+  family TEXT
 );
 CREATE INDEX IF NOT EXISTS grant_token_grant ON grant_token (grant_id);
+CREATE INDEX IF NOT EXISTS grant_token_family ON grant_token (family);
+CREATE TABLE IF NOT EXISTS refresh_token (
+  hash TEXT PRIMARY KEY,
+  family TEXT NOT NULL,
+  grant_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  person TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  ends_at TEXT,
+  rotated_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS refresh_token_family ON refresh_token (family);
+CREATE INDEX IF NOT EXISTS refresh_token_grant ON refresh_token (grant_id);
 """
 
 
@@ -123,24 +160,35 @@ def approve(store, person, document, redirect_uri, lifetime):
     return store._transaction(work, "could not record the approval")
 
 
-def link(store, grant_id, token_id):
-    """Record that grant_id gave token_id, and when the grant was last used.
+def _sweep(store, connection, moment):
+    """Delete MCP access tokens and refresh tokens a day after they end, and rotated ones after ROTATED_KEEP.
 
-    False, with the token revoked, when the grant was withdrawn after it was
-    read: withdraw revokes only linked tokens, so this is where the two meet.
+    A rotated token used again after that is still a reuse: check_refresh
+    finds its family from the secret.
     """
-    now = auth.stamp(_now())
+    cutoff = auth.stamp(moment - KEEP_FOR)
+    ended = [
+        row["id"]
+        for row in connection.execute("SELECT id FROM token WHERE source = 'oauth' AND expires_at < ?", (cutoff,))
+    ]
+    for token_id in ended:
+        connection.execute("DELETE FROM grant_token WHERE token_id = ?", (token_id,))
+        connection.execute("DELETE FROM token WHERE id = ?", (token_id,))
+    connection.execute(
+        """
+        DELETE FROM refresh_token
+        WHERE ends_at < ? OR revoked_at < ? OR rotated_at < ?
+        """,
+        (cutoff, cutoff, auth.stamp(moment - ROTATED_KEEP)),
+    )
 
-    def work(connection):
-        live = connection.execute("SELECT 1 FROM oauth_grant WHERE id = ? AND withdrawn_at IS NULL", (grant_id,)).fetchone()
-        if live is None:
-            store._revoke_ids(connection, [token_id], now)
-            return False
-        connection.execute("INSERT OR REPLACE INTO grant_token (token_id, grant_id) VALUES (?, ?)", (token_id, grant_id))
-        connection.execute("UPDATE oauth_grant SET used_at = ? WHERE id = ?", (now, grant_id))
-        return True
 
-    return store._transaction(work, "could not link the token to its grant")
+def _revoke_tokens_of(store, connection, column, value, now):
+    """Revoke the access tokens linked by grant_token.column = value, and the refresh tokens with that column."""
+    ids = [row["token_id"] for row in connection.execute(f"SELECT token_id FROM grant_token WHERE {column} = ?", (value,))]
+    revoked = store._revoke_ids(connection, ids, now)
+    connection.execute(f"UPDATE refresh_token SET revoked_at = ? WHERE {column} = ? AND revoked_at IS NULL", (now, value))
+    return revoked
 
 
 def withdraw(store, grant_id, actor):
@@ -156,8 +204,7 @@ def withdraw(store, grant_id, actor):
         connection.execute(
             "UPDATE oauth_grant SET withdrawn_at = ?, withdrawn_by = ? WHERE id = ?", (now, actor, grant_id)
         )
-        ids = [found["token_id"] for found in connection.execute("SELECT token_id FROM grant_token WHERE grant_id = ?", (grant_id,))]
-        revoked = store._revoke_ids(connection, ids, now)
+        revoked = _revoke_tokens_of(store, connection, "grant_id", grant_id, now)
         members.add_audit(
             connection, actor, "mcp_client_withdrawn", row["client_id"], {"person": row["person"], "grant": grant_id, "tokens": revoked}
         )
@@ -167,16 +214,215 @@ def withdraw(store, grant_id, actor):
 
 
 def withdraw_person(connection, person, actor):
-    """Withdraw every grant of person and forget their consent cookies, inside the caller's transaction.
+    """Withdraw every grant of person, end their refresh tokens, and forget their consent cookies.
 
-    Their tokens are the caller's to revoke (members.remove revokes them all). Returns how many grants.
+    Inside the caller's transaction. Their access tokens are the caller's to
+    revoke (members.remove revokes them all). Returns how many grants.
     """
     now = auth.stamp(_now())
     connection.execute("DELETE FROM consent_cookie WHERE person = ?", (person,))
+    end_refresh_of_person(connection, person)
     return connection.execute(
         "UPDATE oauth_grant SET withdrawn_at = ?, withdrawn_by = ? WHERE person = ? AND withdrawn_at IS NULL",
         (now, actor, person),
     ).rowcount
+
+
+def end_refresh_of_person(connection, person):
+    """Revoke every refresh token of person, inside the caller's transaction (sign out everywhere)."""
+    return connection.execute(
+        "UPDATE refresh_token SET revoked_at = ? WHERE person = ? AND revoked_at IS NULL", (utc_now(), person)
+    ).rowcount
+
+
+def withdraw_client(store, connection, client_id, actor):
+    """Withdraw every grant of a client, revoking its tokens and refresh tokens, inside the caller's transaction."""
+    now = auth.stamp(_now())
+    ids = [
+        row["id"]
+        for row in connection.execute(
+            "SELECT id FROM oauth_grant WHERE client_id = ? AND withdrawn_at IS NULL", (client_id,)
+        )
+    ]
+    for grant_id in ids:
+        connection.execute(
+            "UPDATE oauth_grant SET withdrawn_at = ?, withdrawn_by = ? WHERE id = ?", (now, actor, grant_id)
+        )
+        _revoke_tokens_of(store, connection, "grant_id", grant_id, now)
+    connection.execute("UPDATE refresh_token SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL", (now, client_id))
+    return len(ids)
+
+
+def _family_in(secret):
+    """The family a refresh token secret names (amr_<family hex>_<random>), or None."""
+    if not isinstance(secret, str) or not secret.startswith(REFRESH_PREFIX):
+        return None
+    named = secret[len(REFRESH_PREFIX) : len(REFRESH_PREFIX) + FAMILY_HEX]
+    if len(named) != FAMILY_HEX or secret[len(REFRESH_PREFIX) + FAMILY_HEX : len(REFRESH_PREFIX) + FAMILY_HEX + 1] != "_":
+        return None
+    if any(ch not in "0123456789abcdef" for ch in named):
+        return None
+    return "fam_" + named
+
+
+def _reused(store, connection, family, person, client_id, now):
+    _revoke_tokens_of(store, connection, "family", family, now)
+    members.add_audit(connection, person, "refresh_reused", client_id, {"family": family})
+
+
+def check_refresh(store, secret, client_id):
+    """Whether a refresh token can be used now: (row, None), else (row or None, reason). It isn't spent here.
+
+    reason: unknown (no such token for this client), revoked, ended (its
+    family's lifetime is over), or reused (rotated already: the whole family
+    and its access tokens are revoked now). A token whose rotated row was
+    swept is still caught: its secret names its family, and a family still
+    alive means it was used before.
+    issue() spends it, in the transaction that makes its successor.
+    """
+    if not isinstance(secret, str) or not secret.startswith(REFRESH_PREFIX):
+        return None, "unknown"
+    now = auth.stamp(_now())
+
+    def work(connection):
+        row = connection.execute("SELECT * FROM refresh_token WHERE hash = ?", (auth.hash_secret(secret),)).fetchone()
+        if row is None:
+            family = _family_in(secret)
+            head = None
+            if family is not None:
+                head = connection.execute(
+                    """
+                    SELECT * FROM refresh_token
+                    WHERE family = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL
+                    """,
+                    (family, client_id),
+                ).fetchone()
+            if head is None:
+                return None, "unknown"
+            _reused(store, connection, family, head["person"], client_id, now)
+            return None, "reused"
+        if row["client_id"] != client_id:
+            return None, "unknown"
+        found = dict(row)
+        found["scopes"] = tuple(json.loads(found["scopes"]))
+        if row["revoked_at"] is not None:
+            return found, "revoked"
+        if row["rotated_at"] is not None:
+            _reused(store, connection, row["family"], row["person"], client_id, now)
+            return found, "reused"
+        if row["ends_at"] is not None and row["ends_at"] <= now:
+            return found, "ended"
+        return found, None
+
+    return store._transaction(work, "could not check the refresh token")
+
+
+def issue(store, grant, token_id, client_id, scopes, ends_at, used=None):
+    """The last step of an MCP client's token request, in one transaction: ((refresh secret, family), None).
+
+    For a code exchange (used None) it starts a family; for a refresh, used
+    is check_refresh's row, which is spent here, and its successor joins its
+    family. Either way token_id, the access token just made, is linked.
+
+    In the time since the request's checks, the grant may have been
+    withdrawn, the person signed out or removed, the client blocked, the
+    family revoked, or the refresh token used by another request. Then the
+    answer is (None, reason) — reused, revoked or withdrawn — and token_id
+    is revoked, with the family when there is one.
+    """
+    family = used["family"] if used is not None else "fam_" + secrets.token_hex(FAMILY_HEX // 2)
+    secret = REFRESH_PREFIX + family[len("fam_") :] + "_" + secrets.token_urlsafe(32)
+    moment = _now()
+    now = auth.stamp(moment)
+
+    def refused(connection, reason):
+        store._revoke_ids(connection, [token_id], now)
+        if used is not None:
+            _revoke_tokens_of(store, connection, "family", family, now)
+        return None, reason
+
+    def work(connection):
+        _sweep(store, connection, moment)
+        if used is not None:
+            spent = connection.execute(
+                "UPDATE refresh_token SET rotated_at = ? WHERE hash = ? AND rotated_at IS NULL AND revoked_at IS NULL",
+                (now, used["hash"]),
+            ).rowcount
+            if not spent:
+                row = connection.execute("SELECT revoked_at FROM refresh_token WHERE hash = ?", (used["hash"],)).fetchone()
+                if row is not None and row["revoked_at"] is None:
+                    # Another request spent it first: a reuse.
+                    _reused(store, connection, family, used["person"], client_id, now)
+                    return refused(connection, "reused")
+                return refused(connection, "revoked")
+            ended = connection.execute(
+                "SELECT 1 FROM refresh_token WHERE family = ? AND revoked_at IS NOT NULL LIMIT 1", (family,)
+            ).fetchone()
+            if ended is not None:
+                return refused(connection, "revoked")
+        live = connection.execute("SELECT 1 FROM oauth_grant WHERE id = ? AND withdrawn_at IS NULL", (grant["id"],)).fetchone()
+        if live is None:
+            return refused(connection, "withdrawn")
+        made = connection.execute("SELECT 1 FROM token WHERE id = ? AND revoked_at IS NULL", (token_id,)).fetchone()
+        if made is None:
+            # Revoked already: the person was signed out everywhere, or removed, meanwhile.
+            return refused(connection, "revoked")
+        connection.execute(
+            """
+            INSERT INTO refresh_token (hash, family, grant_id, client_id, person, scopes, created_at, ends_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (auth.hash_secret(secret), family, grant["id"], client_id, grant["person"], json.dumps(list(scopes)), now, ends_at),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO grant_token (token_id, grant_id, family) VALUES (?, ?, ?)", (token_id, grant["id"], family)
+        )
+        connection.execute("UPDATE oauth_grant SET used_at = ? WHERE id = ?", (now, grant["id"]))
+        return (secret, family), None
+
+    return store._transaction(work, "could not issue the refresh token")
+
+
+def end_family(store, family):
+    """Revoke a refresh family and the access tokens it gave."""
+    now = auth.stamp(_now())
+    store._transaction(lambda connection: _revoke_tokens_of(store, connection, "family", family, now), "could not end the family")
+
+
+def refresh_of(store, secret):
+    """A refresh token's family and client, as {"family", "client_id"}, or None."""
+    if not isinstance(secret, str) or not secret.startswith(REFRESH_PREFIX):
+        return None
+
+    def work(connection):
+        row = connection.execute(
+            "SELECT family, client_id FROM refresh_token WHERE hash = ?", (auth.hash_secret(secret),)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    return _read(store, work, None)
+
+
+def client_of_token(store, token_id):
+    """The client an MCP access token was issued to, through its grant, or None."""
+
+    def work(connection):
+        row = connection.execute(
+            "SELECT g.client_id FROM grant_token t JOIN oauth_grant g ON g.id = t.grant_id WHERE t.token_id = ?", (token_id,)
+        ).fetchone()
+        return None if row is None else row["client_id"]
+
+    return _read(store, work, None)
+
+
+def live(store, grant_id):
+    """A grant by id, if not withdrawn."""
+
+    def work(connection):
+        row = connection.execute("SELECT * FROM oauth_grant WHERE id = ? AND withdrawn_at IS NULL", (grant_id,)).fetchone()
+        return None if row is None else dict(row)
+
+    return _read(store, work, None)
 
 
 def for_person(store, person):
