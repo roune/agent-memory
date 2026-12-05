@@ -224,7 +224,7 @@ The review page's stylesheet, [Pico CSS](https://picocss.com) 2.1.1, is vendored
 - [docs/integration.md](docs/integration.md) — how a person installs capture, and how the hooks stay off the network.
 - [docs/vector-engine.md](docs/vector-engine.md) — why the engine is Qdrant server.
 - [docs/embedding-model.md](docs/embedding-model.md) — the model the server runs, and the pinned checkpoint.
-- [docs/research.md](docs/research.md) — the “what already does this” question, still open.
+- [docs/research.md](docs/research.md) — comparison against existing memory tools, and the engine, model, and hook choices.
 - [docs/server-plan.md](docs/server-plan.md) — the approved plan for moving to one server in Docker, in ordered PRs.
 - [docs/distribution-plan.md](docs/distribution-plan.md) — the plan for installing without a clone: `agent-memory setup`, PyPI, and a Homebrew tap.
 - [docs/multi-server-plan.md](docs/multi-server-plan.md) — the plan for several servers on one machine, and repos that read more than one server.
