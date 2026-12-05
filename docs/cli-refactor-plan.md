@@ -1,6 +1,6 @@
 # CLI refactor plan: breaking up `agent_memory.py`
 
-Status: drafted on 4 December 2026 in the `cli-refactor` worktree (branched from `main`).
+Status: drafted on 4 December 2026 in the `cli-refactor` worktree (branched from `main`). Merged in #57 the same day, and v0.4.0 ships it.
 
 `scripts/agent_memory.py` has grown to 4,727 lines and mixes ~15 responsibilities: filesystem/git plumbing, `.agent-memory.toml` parsing, server delivery and outbox coordination, inbox discovery and filtering, git history and GitHub PR grouping, session capture, approval rules, the review page's view-model, HTML renderer and HTTP server, git and editor hook installers, CLI server/route/connect/list/sync commands, and `argparse` dispatch.
 
