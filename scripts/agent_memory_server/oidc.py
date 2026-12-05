@@ -74,7 +74,10 @@ def fetch_json(url, data=None, headers=None):
         with _OPENER.open(request, timeout=TIMEOUT) as response:
             body = response.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as error:
-        detail = error.read(2048).decode("utf-8", "replace").strip()
+        try:
+            detail = error.read(2048).decode("utf-8", "replace").strip()
+        except OSError:
+            detail = "(the connection closed before the body)"
         raise ProviderError(f"{url} answered {error.code}: {detail[:300]}") from None
     except (urllib.error.URLError, OSError) as error:
         raise ProviderError(f"could not reach {url}: {getattr(error, 'reason', error)}") from None

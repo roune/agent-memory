@@ -612,6 +612,7 @@ class IdTokenTest(unittest.TestCase):
                 if self.path == "/token":
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 self.send_response(200)
