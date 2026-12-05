@@ -32,7 +32,7 @@ A token may also have:
               everywhere, as every hand-made token does.
   source      where it came from: manual (token create), signin (agent-memory
               login), setup (setup-token), child (POST /v1/tokens) or oauth
-              (an MCP client). docs/sso-plan.md adds the last three.
+              (an MCP client). docs/sso-plan.md adds signin, setup and oauth.
 """
 
 import hashlib
@@ -122,10 +122,10 @@ def parse_lifetime(value):
     if match is None or int(match.group(1)) < 1:
         raise ValueError(f"a lifetime is <n>h, <n>d or never, with n at least 1, not {value!r}")
     amount = int(match.group(1))
-    lifetime = timedelta(hours=amount) if match.group(2) == "h" else timedelta(days=amount)
-    if lifetime > MAX_LIFETIME:
+    # Checked before timedelta, which overflows on a huge amount.
+    if amount > MAX_LIFETIME.days * (24 if match.group(2) == "h" else 1):
         raise ValueError(f"a lifetime is at most {MAX_LIFETIME.days}d; pass never for no end")
-    return lifetime
+    return timedelta(hours=amount) if match.group(2) == "h" else timedelta(days=amount)
 
 
 def parse_time(value):
@@ -174,15 +174,28 @@ def ends_at(row):
     return min(ends) if ends else None
 
 
+# What to do about an expired token, by where it (or its parent) came from.
+_RENEW = {
+    "signin": "sign in again with agent-memory login",
+    "setup": "make a new one with agent-memory setup-token",
+    "oauth": "sign in again from your MCP client",
+}
+
+
+def is_expired(row, now=None):
+    """Whether the token, or its parent, has expired."""
+    end = ends_at(row)
+    return end is not None and end <= (now or datetime.now(timezone.utc))
+
+
 def check_live(row, now=None):
     """Raise a 401 with code expired once the token, or its parent, has expired."""
-    end = ends_at(row)
-    if end is not None and end <= (now or datetime.now(timezone.utc)):
-        raise AuthError(
-            401,
-            f"this token expired at {stamp(end)}; sign in again with agent-memory login, or ask for a new one",
-            code="expired",
-        )
+    if is_expired(row, now):
+        source = row.get("source")
+        if source == "child":
+            source = row.get("parent_source")
+        advice = _RENEW.get(source, "ask whoever gave it to you for a new one")
+        raise AuthError(401, f"this token expired at {stamp(ends_at(row))}; {advice}", code="expired")
 
 
 def check_resource(row, path):

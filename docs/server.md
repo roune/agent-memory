@@ -148,7 +148,7 @@ Approve asks again for a git bundle stored as a change: it reads the outbox, the
 | Route | Scope | Purpose |
 | --- | --- | --- |
 | `GET /v1/health` | none | Liveness, the server's `version` (the installed package's, for example `0.2.0`). A server with no `version` field is older than 0.2.0, Qdrant readiness, auth on or off, the embedder and its collection, and the counts of memories and pending rows. |
-| `GET /v1/whoami` | any token | The token's id, label, person, org, team, the orgs and teams it may write as, its scopes, when it expires (`expires_at`, its parent's when that comes first, or null), its `resource` and its `source`. With auth off, it says identity comes from the request body. |
+| `GET /v1/whoami` | any token that works on `/v1` | The token's id, label, person, org, team, the orgs and teams it may write as, its scopes, when it expires (`expires_at`, its parent's when that comes first, or null), its `resource` and its `source`. With auth off, it says identity comes from the request body. |
 | `GET /v1/memories?team&org&repo&person&kind&domain&tool&session_id&since&until&limit&offset` | read | Metadata query. `since` and `until` are ISO-8601 times with a zone, or a date; they are compared in UTC, and anything else is a 400. |
 | `GET /v1/memories/{id}` | read | One memory with its commits. 404 when missing. |
 | `GET /v1/repos` | read | `{repos: [{repo, memories, last_occurred_at}]}`, one entry for each repo that has a memory, by repo. It isn't on `/v1/health`, which needs no token, so repo names don't show to anyone who can reach the server. |
@@ -287,7 +287,7 @@ flowchart TD
   health -- no --> bearer{"Authorization:<br/>Bearer am_…?"}
   bearer -- no --> r401a["401"]
   bearer -- yes --> known{"a known token?<br/>(not revoked, nor its parent)"}
-  known -- no --> r401b["401"]
+  known -- no --> r401b["401<br/>code: invalid"]
   known -- yes --> live{"not expired,<br/>nor its parent?"}
   live -- no --> r401c["401<br/>code: expired"]
   live -- yes --> bound{"the path is under<br/>its resource, if any?"}
@@ -307,7 +307,7 @@ flowchart TD
 - **Admin is for `migrate` only.** `agent-memory migrate` (PR 4) needs `admin`. Mint a separate token for it, and revoke it when the move is done: import keeps each row's own `person`, so an admin token can write as anyone.
 - **Identity:** `person` always comes from the token. `org` and `team` default to the token's own, and a write may name another only if the token lists it (`--allow-org`, `--allow-team`).
 - **Children:** a child token belongs to the same person, with `read` only, and the parent's resource. Revoking a token revokes every token minted from it, and a child stops working when its parent expires.
-- **Expiry:** a token made with `--expires 90d` (or `12h`) stops working at that time; without it, it never expires. An expired token gets 401 with `"code": "expired"` and `WWW-Authenticate: Bearer error="invalid_token"`, so a client can tell it from an unknown one. The CLI's outbox keeps its queue on any 401, as before.
+- **Expiry:** a token made with `--expires 90d` (or `12h`) stops working at that time; without it, it never expires. An expired token gets 401 with `"code": "expired"`, and an unknown or revoked one `"code": "invalid"`, both with `WWW-Authenticate: Bearer error="invalid_token"`, so a client can tell them apart and from a request that sent no token. An expired token no longer holds its person's name for `token create`. The CLI's outbox keeps its queue on any 401, as before.
 - **Resource:** a token bound to a path, such as `/mcp`, works on that path and below it, on a path-segment boundary (`/mcp/x`, not `/mcpx`), and gets 401 with `"code": "resource"` anywhere else. Hand-made tokens have none and work everywhere. Sign-in sets it ([sso-plan.md](sso-plan.md)).
 - **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, and `signin`, `setup` and `oauth` once sign-in lands) and when it was last used, written at most once an hour so a read rarely becomes a write.
 - **Import keeps people:** `/v1/admin/import` keeps each row's own `person`, because it moves memories that are already kept. That is why it needs `admin`.

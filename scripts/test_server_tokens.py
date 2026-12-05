@@ -135,7 +135,8 @@ class ExpiryTest(TokenCase):
         self.assertEqual(auth.parse_lifetime(" 90D "), timedelta(days=90))
         self.assertIsNone(auth.parse_lifetime("never"))
         self.assertEqual(auth.parse_lifetime("36500d"), timedelta(days=36500))
-        for bad in ("", "0d", "-1d", "1w", "1.5d", "d", "90", "36501d", "forever"):
+        self.assertEqual(auth.parse_lifetime("876000h"), timedelta(hours=876000))
+        for bad in ("", "0d", "-1d", "1w", "1.5d", "d", "90", "36501d", "876001h", "9999999999d", "999999999999h", "forever"):
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 auth.parse_lifetime(bad)
         start = datetime(2026, 12, 5, 10, 0, 0, 999, tzinfo=timezone.utc)
@@ -156,21 +157,30 @@ class ExpiryTest(TokenCase):
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 auth.clean_resource(bad)
 
-    def test_an_expired_token_is_found_but_not_live(self):
+    def test_an_expired_token_is_found_only_for_the_request_check(self):
         token_id, secret = self.mint(expires_at=PAST)
-        row = self.store.token_for_secret(secret)
+        self.assertIsNone(self.store.token_for_secret(secret))
+        row = self.store.token_for_secret(secret, include_expired=True)
         self.assertEqual(row["id"], token_id)
         with self.assertRaises(auth.AuthError) as raised:
             auth.check_live(row)
         self.assertEqual((raised.exception.status, raised.exception.code), (401, "expired"))
         self.assertIn("2000-01-01T00:00:00+00:00", str(raised.exception))
+        self.assertIn("ask whoever gave it to you", str(raised.exception))
+        for source, advice in (("signin", "agent-memory login"), ("setup", "setup-token"), ("oauth", "MCP client")):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(auth.AuthError, advice):
+                    auth.check_live({**row, "source": source})
+                with self.assertRaisesRegex(auth.AuthError, advice):
+                    auth.check_live({**row, "source": "child", "parent_source": source})
         _, live = self.mint(person="ana", expires_at=FUTURE)
         auth.check_live(self.store.token_for_secret(live))
 
     def test_a_child_ends_when_its_parent_does(self):
         parent_id, _ = self.mint(expires_at=PAST)
         _, child = self.mint(scopes=("read",), label="cursor", parent_id=parent_id)
-        row = self.store.token_for_secret(child)
+        self.assertIsNone(self.store.token_for_secret(child))
+        row = self.store.token_for_secret(child, include_expired=True)
         self.assertEqual(row["source"], "child")
         with self.assertRaises(auth.AuthError) as raised:
             auth.check_live(row)
@@ -178,6 +188,30 @@ class ExpiryTest(TokenCase):
         soon_id, _ = self.mint(person="ana", expires_at=FUTURE)
         _, later_child = self.mint(person="ana", scopes=("read",), label="x", parent_id=soon_id, expires_at="3999-01-01T00:00:00+00:00")
         self.assertEqual(auth.Caller.from_row(self.store.token_for_secret(later_child)).expires_at, FUTURE)
+
+    def test_an_expired_token_doesnt_hold_its_persons_name(self):
+        self.mint(person="bo", expires_at=PAST)
+        self.assertEqual(self.store.count_active_tokens(), 0)
+        self.mint(person="bo")
+        self.assertEqual(self.store.count_active_tokens(), 1)
+        with self.assertRaises(auth.AuthError) as raised:
+            self.mint(person="bo")
+        self.assertEqual(raised.exception.status, 409)
+
+    def test_recording_a_use_gives_up_quickly_on_a_locked_file(self):
+        _, secret = self.mint()
+        token_id = self.store.token_for_secret(secret)["id"]
+        holder = sqlite3.connect(self.store.path, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            started = datetime.now(timezone.utc)
+            with self.assertRaises(store_core.StoreError):
+                self.store.token_used(token_id)
+            self.assertLess((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        self.assertTrue(self.store.token_used(token_id))
 
     def test_a_token_used_outside_its_resource_is_refused(self):
         _, secret = self.mint(resource="/mcp")

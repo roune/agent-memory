@@ -38,6 +38,8 @@ from agent_memory_server import auth
 _SAME_COLUMNS = tuple(name for name in CONTENT_COLUMNS if name != "superseded_by")
 
 STATE_FIELDS = ("provider", "model", "revision", "dimension", "distance", "collection")
+# How long recording a token's use waits for the write lock before it gives up.
+TOUCH_WAIT_MS = 250
 
 
 def _value(value):
@@ -361,8 +363,11 @@ class ServerStore(Store):
         def work(connection):
             if parent_id is None and not same_person:
                 taken = connection.execute(
-                    "SELECT id FROM token WHERE person = ? AND parent_id IS NULL AND revoked_at IS NULL LIMIT 1",
-                    (person,),
+                    """
+                    SELECT id FROM token WHERE person = ? AND parent_id IS NULL AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?) LIMIT 1
+                    """,
+                    (person, stamp),
                 ).fetchone()
                 if taken is not None:
                     raise auth.AuthError(
@@ -442,26 +447,35 @@ class ServerStore(Store):
         return self._transaction(work, "could not revoke the tokens")
 
     def token_used(self, token_id, now=None):
-        """Record a use in last_used_at, at most once per auth.TOUCH_EVERY. Returns whether it wrote."""
+        """Record a use in last_used_at, at most once per auth.TOUCH_EVERY. Returns whether it wrote.
+
+        It waits at most TOUCH_WAIT for the write lock, since a read is
+        waiting on it; StoreError when it can't write.
+        """
         moment = auth.parse_time(now) if now else None
         moment = moment or auth.parse_time(utc_now())
         cutoff = auth.stamp(moment - auth.TOUCH_EVERY)
-        return bool(
-            self._transaction(
-                lambda connection: connection.execute(
+        connection = self._open()
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {TOUCH_WAIT_MS}")
+            return bool(
+                connection.execute(
                     "UPDATE token SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
                     (auth.stamp(moment), token_id, cutoff),
-                ).rowcount,
-                "could not record the token's use",
+                ).rowcount
             )
-        )
+        except sqlite3.Error as error:
+            raise StoreError(f"could not record the token's use: {error}") from error
+        finally:
+            connection.close()
 
-    def token_for_secret(self, secret):
-        """The token with this secret, unless it or its parent is revoked; else None.
+    def token_for_secret(self, secret, include_expired=False):
+        """The token with this secret, unless it or its parent is revoked or expired; else None.
 
-        An expired token is still returned, with its parent's expires_at as
-        parent_expires_at, so the caller can answer 401 with code expired
-        (auth.check_live) rather than "unknown".
+        The row carries its parent's expires_at as parent_expires_at. Only
+        the request check passes include_expired, to answer 401 with code
+        expired (auth.check_live) rather than "unknown"; every other lookup
+        gets None for an expired token.
         """
         connection = self._open_existing()
         if connection is None:
@@ -477,7 +491,10 @@ class ServerStore(Store):
             ).fetchone()
         finally:
             connection.close()
-        return None if row is None else dict(row)
+        if row is None:
+            return None
+        row = dict(row)
+        return row if include_expired or not auth.is_expired(row) else None
 
     def list_tokens(self):
         """Every token, oldest first, without hashes."""
@@ -502,6 +519,9 @@ class ServerStore(Store):
         if connection is None:
             return 0
         try:
-            return connection.execute("SELECT count(*) FROM token WHERE revoked_at IS NULL").fetchone()[0]
+            return connection.execute(
+                "SELECT count(*) FROM token WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                (utc_now(),),
+            ).fetchone()[0]
         finally:
             connection.close()

@@ -142,7 +142,7 @@ def create_app(settings, store, embedding, retry_seconds=None):
         secret = auth.bearer(request.headers.get("authorization"))
         if secret is None:
             raise auth.AuthError(401, "send Authorization: Bearer <token>")
-        row = await run_in_threadpool(store.token_for_secret, secret)
+        row = await run_in_threadpool(lambda: store.token_for_secret(secret, include_expired=True))
         if row is None:
             raise auth.AuthError(401, "unknown or revoked token", code="invalid")
         auth.check_live(row)
@@ -151,7 +151,11 @@ def create_app(settings, store, embedding, retry_seconds=None):
         if scope:
             found.require(scope)
         if auth.needs_touch(row.get("last_used_at")):
-            await run_in_threadpool(store.token_used, row["id"])
+            try:
+                await run_in_threadpool(store.token_used, row["id"])
+            except StoreError as error:
+                # Last use is a hint; a busy or full disk mustn't fail the request.
+                log.warning("%s", error)
         return found
 
     async def embed_now():
