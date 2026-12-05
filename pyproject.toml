@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "roune-agent-memory"
 version = "0.4.0"
-description = "File coding-agent sessions and git history, keep only what a person approves, and index that."
+description = "Curated, searchable memory for your coding agents—captured from sessions and git history, approved by you, and recalled on demand via MCP."
 # Not README.md: PyPI doesn't resolve its relative links or its image, and
 # absolute links would make the GitHub README worse on branches and forks.
 readme = "docs/pypi.md"
