@@ -10,6 +10,10 @@ web pages on this machine out:
 - an Origin not in AGENT_MEMORY_ALLOWED_ORIGINS gets 403 (any web page)
 - a POST, PUT or PATCH without Content-Type: application/json gets 415
   (a cross-site form or text/plain POST needs no preflight; this one would).
+  With sign-in on, the OAuth token and revoke endpoints and the metadata
+  documents take any Origin, since they use no cookie, and /oauth/token,
+  /oauth/revoke and /oauth/consent take form posts. /oauth/consent checks
+  its own Origin and one-time value (oauth.py).
   DELETE is left out: it has no body here (an MCP client ends its session
   with one, often without a Content-Type), and a browser preflights it.
 
@@ -81,10 +85,12 @@ async def _refuse(send, status, message):
 class BrowserRules:
     """ASGI middleware: Host, Origin, then Content-Type, on every HTTP request."""
 
-    def __init__(self, app, allowed_hosts, allowed_origins):
+    def __init__(self, app, allowed_hosts, allowed_origins, any_origin_paths=(), form_paths=()):
         self.app = app
         self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
         self.allowed_origins = frozenset(origin.lower() for origin in allowed_origins)
+        self.any_origin_paths = frozenset(any_origin_paths)
+        self.form_paths = frozenset(form_paths)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -95,12 +101,16 @@ class BrowserRules:
             log.warning("refused Host %r", host)
             return await _refuse(send, 421, f"unknown Host {host!r}; see AGENT_MEMORY_ALLOWED_HOSTS")
         origin = headers.get("origin")
-        if origin is not None and origin.lower() not in self.allowed_origins:
+        path = scope.get("path", "")
+        if origin is not None and origin.lower() not in self.allowed_origins and path not in self.any_origin_paths:
             log.warning("refused Origin %r", origin)
             return await _refuse(send, 403, "requests from web pages are refused")
         if scope["method"] in WRITE_METHODS:
             kind = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if kind != "application/json":
+            if path in self.form_paths:
+                if kind != "application/x-www-form-urlencoded":
+                    return await _refuse(send, 415, "send Content-Type: application/x-www-form-urlencoded")
+            elif kind != "application/json":
                 return await _refuse(send, 415, "send Content-Type: application/json")
         return await self.app(scope, receive, send)
 
@@ -127,8 +137,12 @@ async def _body(request):
         raise BadRequest("the body must be JSON") from None
 
 
-def create_app(settings, store, embedding, retry_seconds=None):
-    """The ASGI app. retry_seconds=None uses settings.retry_seconds; 0 turns the retry loop off."""
+def create_app(settings, store, embedding, retry_seconds=None, provider=None):
+    """The ASGI app. retry_seconds=None uses settings.retry_seconds; 0 turns the retry loop off.
+
+    With sign-in on, provider is the oidc.Provider (tests pass a fake's);
+    None makes one from the settings.
+    """
     retry = settings.retry_seconds if retry_seconds is None else retry_seconds
 
     async def caller(request, scope):
@@ -215,6 +229,8 @@ def create_app(settings, store, embedding, retry_seconds=None):
                 "status": "ok",
                 "version": package_version(),
                 "auth": "off" if settings.auth_off else "on",
+                "signin": settings.signin_on,
+                "public_url": settings.public_url or None,
                 "qdrant": {"ready": qdrant_ready},
                 "embedder": embedding.status(),
                 "memories": memories,
@@ -382,5 +398,18 @@ def create_app(settings, store, embedding, retry_seconds=None):
         },
         lifespan=lifespan,
     )
-    return BrowserRules(app, settings.allowed_hosts, settings.allowed_origins)
+    if not settings.signin_on:
+        return BrowserRules(app, settings.allowed_hosts, settings.allowed_origins)
+    from agent_memory_server import oauth, oidc
+
+    provider = provider or oidc.Provider(settings.oidc_issuer, settings.oidc_client_id)
+    for route in oauth.routes(settings, store, provider):
+        app.router.routes.append(route)
+    return BrowserRules(
+        app,
+        settings.allowed_hosts,
+        settings.allowed_origins,
+        any_origin_paths=oauth.ANY_ORIGIN_PATHS,
+        form_paths=oauth.FORM_PATHS,
+    )
 
