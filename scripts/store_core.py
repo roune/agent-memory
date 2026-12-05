@@ -258,10 +258,10 @@ def _migrate(connection):
     Version 2 adds memory.pull_request and the memory_commit table, filled from
     each row's commit_sha. Version 3 adds memory.written_by; its tables come
     from SCHEMA. The laptop never writes them, so a v3 file still works with
-    the v2 code. Version 4 adds the token columns the server's sign-in needs;
-    an existing child token gets source 'child', every other row 'manual'.
-    The laptop never reads the token table, so a v4 file still works with
-    the v3 code.
+    the v2 code. Version 4 adds memory_embedding.chunk_count and fills the
+    memory_fts keyword index from every row. Version 5 adds the token columns
+    the server's sign-in needs; an existing child token gets source 'child',
+    every other row 'manual'. The laptop never reads the token table.
     """
     if connection.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
         return

@@ -193,7 +193,7 @@ For your own folder layout, or to see each step, do what `setup` does by hand:
 
 ```
 mkdir my-agent-memory && cd my-agent-memory
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.4.0/compose.yaml
 mkdir -p data/server data/qdrant
 printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\n' "$(id -u)" "$(id -g)" > .env
 docker compose pull
@@ -203,7 +203,7 @@ agent-memory connect --url http://127.0.0.1:8765
 agent-memory install
 ```
 
-- **`compose.yaml` comes from the release tag** (here `v0.3.0`), so it pins the image of that release.
+- **`compose.yaml` comes from the release tag** (here `v0.4.0`), so it pins the image of that release.
 - **Pull before `up`.** `compose.yaml` keeps `build: .` for clones, and with `build:` set, a plain `up` tries to build a missing image instead of pulling it. There is nothing to build here.
 - **Create `data/server` first, and write `.env`.** On Linux, Docker creates a missing bind folder owned by root, and the server runs as the ids in `.env` (1000:1000 without them), so it couldn't write `memories.sqlite`. `scripts/setup` does both in a clone.
 - **`data/` next to `compose.yaml` is the store.** Back up `data/server/memories.sqlite`.
@@ -218,7 +218,7 @@ To upgrade by hand, download `compose.yaml` from the new tag, then run `docker c
 
 ```
 mkdir ~/globex-memory && cd ~/globex-memory
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.4.0/compose.yaml
 mkdir -p data/server data/qdrant
 printf 'AGENT_MEMORY_UID=%s\nAGENT_MEMORY_GID=%s\nAGENT_MEMORY_PORT=8766\n' "$(id -u)" "$(id -g)" > .env
 docker compose -p globex-memory pull
@@ -262,6 +262,30 @@ curl -s http://127.0.0.1:8766/v1/health
   - To switch, run `agent-memory connect --editor <tools>` once. It replaces them with the one [`agent-memory mcp`](server.md#connecting-editors) entry, and prints a `token revoke` line for each old entry's token.
   - Through that entry, `search` and `repos` need a v0.3.0 server, so upgrade the server first. On a team, wait until the host runs v0.3.0: against an older server only `list` and `get` work, and `agent-memory mcp` says to upgrade it.
   - The old `server` and `servers` files need nothing. The CLI reads them as before, and the first `server`, `route`, `connect` or `connect --editor` moves them into `servers.toml`.
+- **From v0.3.0: the store, tokens and sign-in.** The commands here are for `setup`'s server, in its folder (`agent-memory setup --print-dir`). For a named server, use `-p agent-memory-server-<name>`, in the folder `agent-memory setup --print-dir --name <name>` prints. On a team host, use `-f compose.team.yaml` in place of `-p agent-memory-server`. In a clone, leave out `-p agent-memory-server` and `--no-build`.
+  - **Copy the store first.** Stop the server, which leaves the file whole, then copy it:
+
+    ```
+    docker compose -p agent-memory-server stop server
+    cp -p data/server/memories.sqlite data/server/memories-0.3.0.sqlite
+    ```
+
+    Then upgrade as usual. `setup` starts the server again. On a team host, download `compose.team.yaml` from the `v0.4.0` tag, then run `pull` and `up -d`.
+  - **Schema 5.** The first time v0.4.0 starts, it moves the file to schema 5. It builds the keyword index that hybrid search uses from every row, and it gives each token an end date, a resource, a source and a last-used time.
+  - **Tokens.** Every token that exists already keeps working with no end date, so no one needs a new one. Hand-made ones become `manual`, and the read tokens that `connect --editor` minted from them become `child`.
+  - **No way back on the same file.** A v0.3.0 server would open it without a word, but it would accept tokens past their end date, and its writes would leave the keyword index behind. Qdrant holds v0.4.0's chunks by then, too. To go back:
+    1. Stop the server, and put the copy back as `data/server/memories.sqlite`. Memories written since the upgrade aren't in it.
+    2. Go back to the v0.3.0 image. With `setup`, install the v0.3.0 CLI (with uv, `uv tool install roune-agent-memory==0.3.0`), then run `agent-memory setup --force`: without `--force`, v0.3.0 refuses a folder that runs a newer server. On a team host or a stack you set up by hand, download the compose file from the `v0.3.0` tag again.
+    3. Rebuild Qdrant from the rows, as in [If Qdrant won't start after an upgrade](#if-qdrant-wont-start-after-an-upgrade).
+  - **Chunks.** Memories embedded before the upgrade stay one chunk each. To split those over 1,500 characters, embed them all again once (see [`reindex`](server.md#commands)):
+
+    ```
+    docker compose -p agent-memory-server stop server
+    docker compose -p agent-memory-server run --rm --no-build -T server agent-memory-server reindex --rebuild
+    docker compose -p agent-memory-server up -d --no-build
+    ```
+
+  - **Sign-in** stays off until a team host turns it on: see [Sign-in with the organization's provider](#sign-in-with-the-organizations-provider). `connect --sign-in`, `login` and `setup-token` need a v0.4.0 server with sign-in on. Against an older server, they say it has no sign-in and to ask its owner for a token.
 - **A server you started another way** (the manual steps, a team host) is upgraded the way you started it.
 - **The hooks keep working.** They run the command as it was called, which Homebrew's `$(brew --prefix)/bin` and uv's and pipx's bin links keep across an upgrade; mise is the exception (see [mise](#other-ways-to-install-the-cli)). See [Git hooks in a folder Cursor manages](#git-hooks-in-a-folder-cursor-manages).
 
@@ -298,7 +322,7 @@ One host runs the server with auth on, behind a reverse proxy that adds HTTPS. E
 
 ```
 mkdir agent-memory-server && cd agent-memory-server
-curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.3.0/compose.team.yaml
+curl -fsSLO https://raw.githubusercontent.com/roune/agent-memory/v0.4.0/compose.team.yaml
 mkdir -p data/server data/qdrant
 cat > .env <<EOF
 AGENT_MEMORY_ALLOWED_HOSTS=memory.acme.internal
@@ -341,7 +365,7 @@ Send the token to its person by a private channel. `migrate` needs a separate ad
 
 Instead of an admin minting each token, people can sign in with the organization's own Google Workspace or Okta, through the browser. Hand-made tokens keep working beside it. Nothing in the image belongs to anyone else's provider: you register your own app, and its secret stays on this host. [server.md](server.md#sign-in) has the details.
 
-Sign-in needs the image and the `compose.team.yaml` of a release that has it. v0.3.0 has neither, and ignores the settings below without a word. On a host that runs an older release, download `compose.team.yaml` again from the new release's tag, and set `AGENT_MEMORY_IMAGE` in `.env` if you pin the image.
+Sign-in starts in v0.4.0, and needs that release's image and its `compose.team.yaml`. v0.3.0 has neither, and ignores the settings below without a word. On a host that runs an older release, download `compose.team.yaml` again from the `v0.4.0` tag, and set `AGENT_MEMORY_IMAGE` in `.env` if you pin the image. First read [From v0.3.0](#upgrades) in Upgrades.
 
 1. **Register an app** with the provider, as in [Sign-in with Google](#sign-in-with-google) or [Sign-in with Okta](#sign-in-with-okta). Its redirect URI is the server's public URL followed by `/oauth/callback`, such as `https://memory.acme.internal/oauth/callback`.
 2. **Save its client secret** in a file next to `compose.team.yaml`, owned by the user in `AGENT_MEMORY_UID`. Paste the secret, then press Ctrl-D, so it stays out of the shell's history:

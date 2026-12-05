@@ -1,6 +1,6 @@
 # Sign-in plan (SSO)
 
-Status: drafted on 4 December 2026 from Miguel's answers the same day. Changed after his review, and again after the independent review of this PR. Miguel approved it on 5 December 2026. This PR is the plan; the work is the PRs below.
+Status: drafted on 4 December 2026 from Miguel's answers the same day. Changed after his review, and again after the independent review of this PR. Miguel approved it on 5 December 2026. This PR is the plan; the work is the PRs below. The plan (#55) and its eleven PRs (#60 to #66 and #72 to #75) are merged (5 December 2026), and v0.4.0 ships them.
 
 Today an admin mints each person's token on the server host and sends it to them by a private channel ([deploy.md](deploy.md#tokens)). Tokens never expire. Every MCP client that isn't `agent-memory mcp` needs a token pasted into its config. Nobody can see who holds a token except on the host, with `token list`.
 
