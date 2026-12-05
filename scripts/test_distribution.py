@@ -242,6 +242,10 @@ class PyPITest(unittest.TestCase):
             for name in command.findall(path.read_text()):
                 if name.startswith(("git+", "--", ".", "$", "<", "{", '"')):
                     continue
+                # A pinned install, such as going back a release, names the distribution and a version.
+                name, pinned, version = name.partition("==")
+                if pinned:
+                    self.assertRegex(version, r"^\d+\.\d+\.\d+$", f"{path.name}: {name}=={version}")
                 self.assertEqual(name, agent_memory.DIST, f"{path.name}: {name}")
 
     def test_the_release_workflow_uploads_after_verify_with_a_pinned_action(self):
