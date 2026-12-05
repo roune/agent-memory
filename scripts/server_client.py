@@ -1,6 +1,6 @@
 """The CLI's side of the agent-memory server: its config files and its HTTP calls.
 
-Standard library only (urllib), so the CLI keeps no third-party dependencies.
+Standard library only (pooled http.client with urllib proxy fallback), so the CLI keeps no third-party dependencies.
 
 Config lives in ~/.config/agent-memory/:
 
@@ -24,6 +24,7 @@ Every request sends Content-Type: application/json (the server's browser rules
 refuse a POST without it) and never an Origin header.
 """
 
+import atexit
 import contextlib
 import fnmatch
 import hashlib
@@ -37,6 +38,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import http_pool
 
 TIMEOUT = 10.0
 HOOK_TIMEOUT = 2.0
@@ -582,12 +585,21 @@ class _NoRedirects(HTTPRedirectHandler):
 
 
 _OPENER = build_opener(_NoRedirects)
+_POOL = http_pool.ConnectionPool()
+
+
+def close_pool():
+    """Close idle HTTP keep-alive connections held by Client."""
+    _POOL.close()
+
+
+atexit.register(close_pool)
 
 
 class Client:
     """One server. Every call returns the decoded JSON or raises ServerError / ServerUnreachable."""
 
-    def __init__(self, url, token=None, timeout=TIMEOUT, opener=_OPENER.open):
+    def __init__(self, url, token=None, timeout=TIMEOUT, opener=None):
         self.url = clean_url(url)
         self.token = token
         self.timeout = timeout
@@ -601,33 +613,48 @@ class Client:
         headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        request = Request(target_url, data=data, method=method, headers=headers)
-        try:
-            with self._open(request, timeout=self.timeout) as response:
-                raw = response.read()
-        except HTTPError as error:
-            with contextlib.closing(error):
-                raw = error.read() or b""
+        opener = self._open
+        if opener is None and http_pool.uses_proxy(target_url):
+            opener = _OPENER.open
+        if opener is not None:
+            request = Request(target_url, data=data, method=method, headers=headers)
             try:
-                decoded = json.loads(raw)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                decoded = {}
-            message = decoded.get("error") if isinstance(decoded, dict) else None
-            if 300 <= error.code < 400:
-                message = (
-                    f"the server redirected to {error.headers.get('Location') or 'another URL'}, and agent-memory "
-                    "never follows a redirect; connect to the URL it should use instead"
+                with opener(request, timeout=self.timeout) as response:
+                    raw = response.read()
+            except HTTPError as error:
+                with contextlib.closing(error):
+                    raw = error.read() or b""
+                self._raise_http_error(error.code, error.reason, error.headers, raw)
+            except (URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+                reason = getattr(error, "reason", error)
+                raise ServerUnreachable(f"the server at {self.url} did not answer: {reason}") from None
+        else:
+            try:
+                status, reason, resp_headers, raw = _POOL.request(
+                    method, target_url, body=data, headers=headers, timeout=self.timeout
                 )
-            raise ServerError(
-                error.code, message or error.reason or "error", decoded if isinstance(decoded, dict) else {}, url=self.url
-            ) from None
-        except (URLError, TimeoutError, OSError, http.client.HTTPException) as error:
-            reason = getattr(error, "reason", error)
-            raise ServerUnreachable(f"the server at {self.url} did not answer: {reason}") from None
+            except (TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
+                raise ServerUnreachable(f"the server at {self.url} did not answer: {error}") from None
+            if status < 200 or status >= 300:
+                self._raise_http_error(status, reason, resp_headers, raw)
         try:
             return json.loads(raw) if raw else {}
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ServerUnreachable(f"{self.url}{path} did not answer with JSON; is that the agent-memory server?") from None
+
+    def _raise_http_error(self, status, reason, headers, raw):
+        try:
+            decoded = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            decoded = {}
+        message = decoded.get("error") if isinstance(decoded, dict) else None
+        if 300 <= status < 400:
+            location = headers.get("Location") if headers is not None else None
+            message = (
+                f"the server redirected to {location or 'another URL'}, and agent-memory "
+                "never follows a redirect; connect to the URL it should use instead"
+            )
+        raise ServerError(status, message or reason or "error", decoded if isinstance(decoded, dict) else {}, url=self.url) from None
 
     def health(self):
         return self.request("GET", "/v1/health")

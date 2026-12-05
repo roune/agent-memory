@@ -278,18 +278,24 @@ def run(
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     settings = Settings.from_env(environ)
     store = ServerStore(settings.db_path)
-    if args.command == "token":
-        return run_token(store, args, out=out, err=err)
-    if args.command in ("owner", "member"):
-        return member_cli.run(store, args, out=out, err=err)
-    if args.command == "client":
-        return client_cli.run(store, args, out=out, err=err, public_url=settings.public_url)
     try:
-        model = _embedder(settings, environ, model)
-    except embedders.EmbedderError as error:
-        print(f"agent-memory-server: {error}", file=err)
-        return 1
-    qdrant = Qdrant(settings.qdrant_url, settings.qdrant_api_key, transport=transport)
-    if args.command == "serve":
-        return serve(settings, store, model, qdrant, args.host, args.port, start=start, build=build, err=err)
-    return run_reindex(settings, store, model, qdrant, args, out=out, err=err)
+        if args.command == "token":
+            return run_token(store, args, out=out, err=err)
+        if args.command in ("owner", "member"):
+            return member_cli.run(store, args, out=out, err=err)
+        if args.command == "client":
+            return client_cli.run(store, args, out=out, err=err, public_url=settings.public_url)
+        try:
+            model = _embedder(settings, environ, model)
+        except embedders.EmbedderError as error:
+            print(f"agent-memory-server: {error}", file=err)
+            return 1
+        qdrant = Qdrant(settings.qdrant_url, settings.qdrant_api_key, transport=transport)
+        try:
+            if args.command == "serve":
+                return serve(settings, store, model, qdrant, args.host, args.port, start=start, build=build, err=err)
+            return run_reindex(settings, store, model, qdrant, args, out=out, err=err)
+        finally:
+            qdrant.close()
+    finally:
+        store.close()
