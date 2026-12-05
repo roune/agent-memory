@@ -712,7 +712,7 @@ Each embedder gets its own Qdrant collection, `memories-<provider>-<dimension>-<
 - **Qdrant down:** the row is still stored and the response says `embedded: false`. The server tries again at startup and every 30 seconds (`AGENT_MEMORY_EMBED_RETRY`). While Qdrant is unavailable, `search` falls back to SQLite FTS5 keyword results with a `notice` unless `AGENT_MEMORY_FTS_FALLBACK=off`.
 - **Mismatch:** at startup the server compares the configured embedder with `embedding_state`, and with the live collection's vector size. On any mismatch it refuses to start, and names the command that fixes it.
 
-In compose, the variables in the settings table below come from `.env`, but for the sign-in ones, which the compose files don't pass through yet. To switch models, set `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` there, then run `reindex` as below.
+In compose, the variables in the settings table below come from `.env`. Only `compose.team.yaml` passes the sign-in ones, as the table says. To switch models, set `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` there, then run `reindex` as below.
 
 ## Commands
 

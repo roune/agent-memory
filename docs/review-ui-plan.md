@@ -6,7 +6,7 @@ Status: drafted on 4 December 2026. The same day:
 - An independent design critique of the first Pico concept found its bugs and reshaped the design.
 - Miguel chose to keep Pico with the critique's changes.
 
-The plan as a whole is not approved yet; merging its PR approves it. That PR is the plan; the work is the PRs below. The plan (#52) and R1 to R4 (#53, #54, #56 and #58) are merged (4 December 2026), and v0.4.0 ships them.
+Merging its PR (#52) approved the plan as a whole. That PR is the plan; the work is the PRs below. R1 to R4 (#53, #54, #56 and #58) are merged too (4 December 2026), and v0.4.0 ships them.
 
 The review page is where a person decides what becomes a memory. Today it looks like a browser's defaults with a little colour, and it reads as a form to fill in. This plan restyles it on Pico CSS and reorders it as a queue to sort, with the note first and the filing details folded away.
 

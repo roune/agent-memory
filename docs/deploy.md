@@ -262,12 +262,30 @@ curl -s http://127.0.0.1:8766/v1/health
   - To switch, run `agent-memory connect --editor <tools>` once. It replaces them with the one [`agent-memory mcp`](server.md#connecting-editors) entry, and prints a `token revoke` line for each old entry's token.
   - Through that entry, `search` and `repos` need a v0.3.0 server, so upgrade the server first. On a team, wait until the host runs v0.3.0: against an older server only `list` and `get` work, and `agent-memory mcp` says to upgrade it.
   - The old `server` and `servers` files need nothing. The CLI reads them as before, and the first `server`, `route`, `connect` or `connect --editor` moves them into `servers.toml`.
-- **From v0.3.0: the store, tokens and sign-in.**
-  - Copy the store before you upgrade the server. In the server folder (`agent-memory setup --print-dir`), stop it with `docker compose -p agent-memory-server stop server`, which leaves the file whole, then copy `data/server/memories.sqlite`. `setup` starts the server again. The first time v0.4.0 starts, it moves the file to schema 5. It builds the keyword index that hybrid search uses from every row, and it adds an end date, a source and a last-used time to each token.
-  - Every token that exists already becomes a `manual` token with no end date, so no one needs a new one.
-  - There is no way back to v0.3.0 on the same file. A v0.3.0 server would open it without a word, but it would accept tokens past their end date, and its writes would leave the keyword index behind. To go back, restore the copy, then rebuild Qdrant from it with the v0.3.0 image, as in [If Qdrant won't start after an upgrade](#if-qdrant-wont-start-after-an-upgrade). Qdrant holds v0.4.0's chunks by then.
-  - Memories embedded before the upgrade stay one chunk each. To split those over 1,500 characters, stop the server and run `agent-memory-server reindex --rebuild` once, as in [server.md](server.md#embedding). In `setup`'s folder, add `-p agent-memory-server` and `--no-build`, as in the section below.
-  - Sign-in stays off until a team host turns it on: see [Sign-in with the organization's provider](#sign-in-with-the-organizations-provider). `connect --sign-in`, `login` and `setup-token` need a v0.4.0 server with sign-in on. Against an older server, they say it has no sign-in and to ask its owner for a token.
+- **From v0.3.0: the store, tokens and sign-in.** The commands here are for `setup`'s server, in its folder (`agent-memory setup --print-dir`). For a named server, use `-p agent-memory-server-<name>`, in the folder `agent-memory setup --print-dir --name <name>` prints. On a team host, use `-f compose.team.yaml` in place of `-p agent-memory-server`. In a clone, leave out `-p agent-memory-server` and `--no-build`.
+  - **Copy the store first.** Stop the server, which leaves the file whole, then copy it:
+
+    ```
+    docker compose -p agent-memory-server stop server
+    cp -p data/server/memories.sqlite data/server/memories-0.3.0.sqlite
+    ```
+
+    Then upgrade as usual. `setup` starts the server again. On a team host, download `compose.team.yaml` from the `v0.4.0` tag, then run `pull` and `up -d`.
+  - **Schema 5.** The first time v0.4.0 starts, it moves the file to schema 5. It builds the keyword index that hybrid search uses from every row, and it gives each token an end date, a resource, a source and a last-used time.
+  - **Tokens.** Every token that exists already keeps working with no end date, so no one needs a new one. Hand-made ones become `manual`, and the read tokens that `connect --editor` minted from them become `child`.
+  - **No way back on the same file.** A v0.3.0 server would open it without a word, but it would accept tokens past their end date, and its writes would leave the keyword index behind. Qdrant holds v0.4.0's chunks by then, too. To go back:
+    1. Stop the server, and put the copy back as `data/server/memories.sqlite`. Memories written since the upgrade aren't in it.
+    2. Go back to the v0.3.0 image. With `setup`, install the v0.3.0 CLI (with uv, `uv tool install roune-agent-memory==0.3.0`), then run `agent-memory setup --force`: without `--force`, v0.3.0 refuses a folder that runs a newer server. On a team host or a stack you set up by hand, download the compose file from the `v0.3.0` tag again.
+    3. Rebuild Qdrant from the rows, as in [If Qdrant won't start after an upgrade](#if-qdrant-wont-start-after-an-upgrade).
+  - **Chunks.** Memories embedded before the upgrade stay one chunk each. To split those over 1,500 characters, embed them all again once (see [`reindex`](server.md#commands)):
+
+    ```
+    docker compose -p agent-memory-server stop server
+    docker compose -p agent-memory-server run --rm --no-build -T server agent-memory-server reindex --rebuild
+    docker compose -p agent-memory-server up -d --no-build
+    ```
+
+  - **Sign-in** stays off until a team host turns it on: see [Sign-in with the organization's provider](#sign-in-with-the-organizations-provider). `connect --sign-in`, `login` and `setup-token` need a v0.4.0 server with sign-in on. Against an older server, they say it has no sign-in and to ask its owner for a token.
 - **A server you started another way** (the manual steps, a team host) is upgraded the way you started it.
 - **The hooks keep working.** They run the command as it was called, which Homebrew's `$(brew --prefix)/bin` and uv's and pipx's bin links keep across an upgrade; mise is the exception (see [mise](#other-ways-to-install-the-cli)). See [Git hooks in a folder Cursor manages](#git-hooks-in-a-folder-cursor-manages).
 
