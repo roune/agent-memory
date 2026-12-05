@@ -8,6 +8,7 @@ set of queries.
 
 import contextlib
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -112,9 +113,19 @@ CREATE TABLE IF NOT EXISTS memory_embedding (
   memory_id TEXT NOT NULL,
   collection TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (memory_id, collection)
 );
 CREATE INDEX IF NOT EXISTS memory_embedding_by_collection ON memory_embedding (collection);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  memory_id UNINDEXED,
+  text,
+  subject,
+  alarm,
+  look_at,
+  repo,
+  tokenize = 'unicode61 tokenchars ''_'''
+);
 CREATE TABLE IF NOT EXISTS token (
   id TEXT PRIMARY KEY,
   hash TEXT NOT NULL UNIQUE,
@@ -137,7 +148,8 @@ CREATE INDEX IF NOT EXISTS token_person ON token (person);
 # 2: memory.pull_request and memory_commit.
 # 3: memory.written_by, embedding_state and memory_embedding, for the server.
 #    The server's token table (PR 2c) is new, so SCHEMA creates it; no bump.
-SCHEMA_VERSION = 3
+# 4: memory_embedding.chunk_count and memory_fts (FTS5 lexical index).
+SCHEMA_VERSION = 4
 
 
 class StoreError(Exception):
@@ -253,6 +265,17 @@ def _migrate(connection):
                 )
             if "written_by" not in columns:
                 connection.execute("ALTER TABLE memory ADD COLUMN written_by TEXT NOT NULL DEFAULT ''")
+            if version < 4:
+                embed_columns = {row[1] for row in connection.execute("PRAGMA table_info(memory_embedding)")}
+                if "chunk_count" not in embed_columns:
+                    connection.execute("ALTER TABLE memory_embedding ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 1")
+                connection.execute("DELETE FROM memory_fts")
+                connection.execute(
+                    """
+                    INSERT INTO memory_fts (rowid, memory_id, text, subject, alarm, look_at, repo)
+                    SELECT rowid, id, text, subject, alarm, look_at, repo FROM memory
+                    """
+                )
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         connection.execute("COMMIT")
     except sqlite3.Error:
@@ -295,6 +318,45 @@ def _pull_request(value):
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+_FTS_TOKEN_RE = re.compile(r"[\w.\-]+", flags=re.UNICODE)
+MAX_FTS_TOKENS = 32
+
+
+def fts_query(raw):
+    """Turn arbitrary query text into a safe FTS5 MATCH expression, or "" when no tokens remain.
+
+    Each token is double-quoted so FTS5 operators (AND, OR, NOT, NEAR) and
+    punctuation like colons or hyphens stay literal. Joining with OR lets
+    natural-language questions match via BM25 even when stop words are absent.
+    """
+    seen = []
+    for match in _FTS_TOKEN_RE.findall(raw or ""):
+        token = match.strip(".-")
+        if not token:
+            continue
+        lowered = token.lower()
+        if lowered not in seen:
+            seen.append(lowered)
+            if len(seen) >= MAX_FTS_TOKENS:
+                break
+    if not seen:
+        return ""
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in seen)
+
+
+def _sync_fts(connection, row, is_insert=False):
+    found = connection.execute("SELECT rowid FROM memory WHERE id = ?", (row["id"],)).fetchone()
+    if found is None:
+        return
+    rowid = found[0]
+    if not is_insert:
+        connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (rowid,))
+    connection.execute(
+        "INSERT INTO memory_fts (rowid, memory_id, text, subject, alarm, look_at, repo) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (rowid, row["id"], row["text"], row["subject"], row["alarm"], row["look_at"], row["repo"]),
+    )
 
 
 def _write_commits(connection, memory_id, commits):
@@ -454,6 +516,7 @@ def _upsert_shared(connection, row, commits):
         [row[name] for name in COPY_COLUMNS],
     )
     _write_commits(connection, row["id"], commits)
+    _sync_fts(connection, row)
 
 
 class Store:
@@ -636,6 +699,7 @@ class Store:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(sql, values)
                 _write_commits(connection, row["id"], row["commits"])
+                _sync_fts(connection, row)
                 if row["supersedes"]:
                     connection.execute(
                         "UPDATE memory SET superseded_by = ?, updated_at = ? WHERE id = ?",

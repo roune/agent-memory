@@ -235,7 +235,8 @@ class SearchAndReposRouteTest(AppCase):
         answer = self.post("/v1/search", {"query": "deploy token", "repo": REPO, "limit": 5})
         self.assertEqual(answer.status_code, 200, answer.text)
         found = answer.json()
-        self.assertEqual(set(found), {"query", "filter", "results", "not_yet_searchable"})
+        self.assertEqual(set(found), {"query", "filter", "results", "not_yet_searchable", "search_mode"})
+        self.assertEqual(found["search_mode"], "hybrid")
         self.assertEqual((found["query"], found["filter"], found["not_yet_searchable"]), ("deploy token", {"repo": REPO}, 0))
         self.assertEqual([hit["document_id"] for hit in found["results"]], ["tester-learning-s1"])
         self.assertIn("score", found["results"][0])
@@ -280,17 +281,37 @@ class SearchAndReposRouteTest(AppCase):
         with self.assertRaisesRegex(mcp_tools.QueryRefused, "whole number"):
             mcp_tools.clamp_limit(float("inf"), (10, 50))
 
-    def test_server_trouble_is_a_503(self):
+    def test_server_trouble_falls_back_by_default_and_503s_when_disabled(self):
         self.post("/v1/memories", body())
         self.fake.down = True
         down = self.post("/v1/search", {"query": "a note"})
-        self.assertEqual(down.status_code, 503)
-        self.assertIn("get and list still work", down.json()["error"])
+        self.assertEqual(down.status_code, 200, down.text)
+        self.assertEqual(down.json()["search_mode"], "fts_fallback")
+        self.assertIn("get and list still work", down.json()["notice"])
+        self.assertEqual([hit["document_id"] for hit in down.json()["results"]], ["tester-learning-s1"])
+
         self.fake.down = False
         self.fake.collections.clear()
         missing = self.post("/v1/search", {"query": "a note"})
-        self.assertEqual(missing.status_code, 503)
-        self.assertIn("is not in Qdrant yet", missing.json()["error"])
+        self.assertEqual(missing.status_code, 200, missing.text)
+        self.assertEqual(missing.json()["search_mode"], "fts_fallback")
+        self.assertIn("is not in Qdrant yet", missing.json()["notice"])
+
+        # With AGENT_MEMORY_FTS_FALLBACK=off, Qdrant trouble returns 503 as before.
+        strict_settings = Settings(
+            data_dir=self.settings.data_dir, models_dir=self.settings.models_dir, auth="off", fts_fallback=False
+        )
+        strict_client = TestClient(
+            create_app(strict_settings, self.store, self.embedding, retry_seconds=0), base_url=BASE
+        )
+        self.fake.down = True
+        strict_down = strict_client.post("/v1/search", json={"query": "a note"})
+        self.assertEqual(strict_down.status_code, 503)
+        self.assertIn("get and list still work", strict_down.json()["error"])
+        self.fake.down = False
+        strict_missing = strict_client.post("/v1/search", json={"query": "a note"})
+        self.assertEqual(strict_missing.status_code, 503)
+        self.assertIn("is not in Qdrant yet", strict_missing.json()["error"])
 
     def test_repos_counts_each_repo_with_its_latest_occurred_at(self):
         self.assertEqual(self.client.get("/v1/repos").json(), {"repos": []})
