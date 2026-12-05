@@ -78,6 +78,12 @@ MCP_PATH = "/mcp"
 MCP_SCOPES = ("read",)
 # An MCP client's access token. Refresh tokens come with S3b; until then the client signs in again.
 ACCESS_FOR = timedelta(hours=1)
+# Why grants.issue refused, when something ended the sign-in while its token was being made.
+ENDED_MEANWHILE = {
+    "reused": "this refresh token was already used, so its sign-in is revoked",
+    "revoked": "this sign-in was revoked while the token was being made",
+    "withdrawn": "the approval for this app was withdrawn",
+}
 CONSENT_COOKIE = grants.COOKIE
 # The lifetimes the consent page offers, besides the server's default. A grant's lifetime ends its refresh family.
 LIFETIMES = (("1d", "a day"), ("7d", "a week"), ("30d", "30 days"), ("90d", "90 days"), ("365d", "a year"), ("never", "no end"))
@@ -760,12 +766,11 @@ def routes(settings, store, provider, documents=None):
                 token_id=token_id, person=member.person, org=org, team=member.team, role=member.role, expires_at=expires_at
             )
         else:
-            refresh, family = await run_in_threadpool(grants.new_refresh, store, grant, client.client_id, scopes, family_ends)
-            if not await run_in_threadpool(grants.link, store, grant["id"], token_id, family):
-                # Withdrawn while this token was being made: link revoked it.
-                raise OAuthError("invalid_grant", "the approval for this app was withdrawn")
+            issued, why = await run_in_threadpool(grants.issue, store, grant, token_id, client.client_id, scopes, family_ends)
+            if issued is None:
+                raise OAuthError("invalid_grant", ENDED_MEANWHILE[why])
             await run_in_threadpool(clients.used, store, client.client_id)
-            answer["refresh_token"] = refresh
+            answer["refresh_token"] = issued[0]
         return with_expiry(answer, expires_at)
 
     async def refresh_grant(form, client):
@@ -779,7 +784,7 @@ def routes(settings, store, provider, documents=None):
         asked = tuple(dict.fromkeys((form.get("scope") or " ".join(MCP_SCOPES)).split()))
         if set(asked) - set(MCP_SCOPES):
             raise OAuthError("invalid_scope", "an MCP client's refresh token is for read only")
-        row, reason = await run_in_threadpool(grants.use_refresh, store, form.get("refresh_token"), client.client_id)
+        row, reason = await run_in_threadpool(grants.check_refresh, store, form.get("refresh_token"), client.client_id)
         if reason == "reused":
             raise OAuthError("invalid_grant", "this refresh token was already used, so its sign-in is revoked")
         if reason == "ended":
@@ -816,13 +821,15 @@ def routes(settings, store, provider, documents=None):
                 audit=False,
             )
         )
-        refresh, _ = await run_in_threadpool(
-            grants.new_refresh, store, grant, client.client_id, row["scopes"], row["ends_at"], row["family"]
+        # The token is spent here, with every check made again in the same transaction.
+        issued, why = await run_in_threadpool(
+            grants.issue, store, grant, token_id, client.client_id, row["scopes"], row["ends_at"], row
         )
-        await run_in_threadpool(grants.link, store, grant["id"], token_id, row["family"])
+        if issued is None:
+            raise OAuthError("invalid_grant", ENDED_MEANWHILE[why])
         await run_in_threadpool(clients.used, store, client.client_id)
         return with_expiry(
-            {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes), "refresh_token": refresh}, expires_at
+            {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes), "refresh_token": issued[0]}, expires_at
         )
 
     async def active_member(person):
@@ -884,19 +891,30 @@ def routes(settings, store, provider, documents=None):
         return client
 
     async def revoke(request):
+        """RFC 7009. A token issued to a client is revoked only by that client, authenticated if it is confidential."""
         try:
             form = await read_form(request)
-            if form.get("client_id") is not None or request.headers.get("authorization"):
-                await client_of(form, request)
+            named = form.get("client_id") is not None or request.headers.get("authorization")
+            client = await client_of(form, request) if named else None
+            asking = (CLI_CLIENT if client is None else client.client_id) if named else None
             if not form.get("token"):
                 raise OAuthError("invalid_request", "send the token to revoke")
+            refresh = await run_in_threadpool(grants.refresh_of, store, form["token"])
+            row = None if refresh else await run_in_threadpool(lambda: store.token_for_secret(form["token"], include_expired=True))
+            owner = refresh["client_id"] if refresh else None
+            if row is not None:
+                owner = await run_in_threadpool(grants.client_of_token, store, row["id"])
+            if owner is not None:
+                if asking is not None and asking != owner:
+                    raise OAuthError("invalid_client", "this token was issued to another client", status=401)
+                registered = await run_in_threadpool(clients.get, store, owner)
+                if registered is not None and registered.get("secret_hash") and asking != owner:
+                    raise OAuthError("invalid_client", "this token's client is confidential: authenticate as it", status=401)
         except OAuthError as error:
             return _oauth_answer(error)
-        family = await run_in_threadpool(grants.family_of, store, form["token"])
-        if family is not None:
+        if refresh is not None:
             # A refresh token: its whole family ends, and the access tokens it gave.
-            await run_in_threadpool(grants.end_family, store, family)
-        row = await run_in_threadpool(lambda: store.token_for_secret(form["token"], include_expired=True))
+            await run_in_threadpool(grants.end_family, store, refresh["family"])
         if row is not None:
             await run_in_threadpool(store.revoke_token, row["id"], row["person"])
         # RFC 7009: the same answer whether or not the token was known.

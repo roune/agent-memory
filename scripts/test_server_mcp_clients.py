@@ -162,6 +162,107 @@ class RefreshTest(ClientCase):
         self.assertEqual(len(rows), 1)
         self.assertGreater(rows[0]["expires_at"], "2001")
 
+    def while_made(self, step):
+        """Run step() right after the access token of the next request is made, before it is answered."""
+        made = self.store.create_token
+
+        def then(*args, **kwargs):
+            found = made(*args, **kwargs)
+            self.store.create_token = made
+            step()
+            return found
+
+        self.store.create_token = then
+        self.addCleanup(setattr, self.store, "create_token", made)
+
+    def live_refresh_tokens(self):
+        return self.sql("SELECT * FROM refresh_token WHERE revoked_at IS NULL AND rotated_at IS NULL")
+
+    def test_a_sign_out_while_a_refresh_is_made_ends_it(self):
+        first = self.token()
+        self.while_made(lambda: members.sign_out_everywhere(self.store, "alice", "alice"))
+        refused = self.refresh(first["refresh_token"])
+        self.assertEqual(refused.json()["error"], "invalid_grant")
+        self.assertIn("revoked while the token was being made", refused.json()["error_description"])
+        self.assertEqual(self.live_refresh_tokens(), [])
+        self.assertEqual(self.sql("SELECT * FROM token WHERE source = 'oauth' AND revoked_at IS NULL"), [])
+
+    def test_a_withdrawal_while_a_refresh_is_made_ends_it(self):
+        first = self.token()
+        grant_id = self.sql("SELECT id FROM oauth_grant")[0]["id"]
+        self.while_made(lambda: grants.withdraw(self.store, grant_id, "alice"))
+        refused = self.refresh(first["refresh_token"])
+        self.assertEqual(refused.json()["error"], "invalid_grant")
+        self.assertEqual(self.live_refresh_tokens(), [])
+        self.assertEqual(self.sql("SELECT * FROM token WHERE source = 'oauth' AND revoked_at IS NULL"), [])
+
+    def test_a_sign_out_while_a_code_is_exchanged_starts_no_family(self):
+        code = self.first_time()
+        self.while_made(lambda: members.sign_out_everywhere(self.store, "alice", "alice"))
+        refused = self.exchange(code)
+        self.assertEqual(refused.json()["error"], "invalid_grant")
+        self.assertEqual(self.sql("SELECT * FROM refresh_token"), [])
+
+    def test_two_refreshes_with_one_token_at_once_end_the_family(self):
+        first = self.token()
+
+        def other_request_spends_it():
+            row, reason = grants.check_refresh(self.store, first["refresh_token"], APP)
+            self.assertIsNone(reason)
+            self.sql_write(f"UPDATE refresh_token SET rotated_at = '2030-01-01T00:00:00+00:00' WHERE hash = '{row['hash']}'")
+
+        self.while_made(other_request_spends_it)
+        refused = self.refresh(first["refresh_token"])
+        self.assertIn("already used", refused.json()["error_description"])
+        self.assertEqual(self.live_refresh_tokens(), [])
+        self.assertIn("refresh_reused", [row["action"] for row in self.sql("SELECT action FROM audit")])
+
+    def test_a_refresh_that_fails_before_its_token_is_spent_can_be_tried_again(self):
+        from store_core import StoreError
+
+        first = self.token()
+        made = self.store.create_token
+
+        def busy(*args, **kwargs):
+            self.store.create_token = made
+            raise StoreError("database is locked")
+
+        self.store.create_token = busy
+        self.addCleanup(setattr, self.store, "create_token", made)
+        failed = self.refresh(first["refresh_token"])
+        self.assertEqual(failed.status_code, 500, failed.text)
+        again = self.refresh(first["refresh_token"])
+        self.assertEqual(again.status_code, 200, again.text)
+
+    def test_a_reuse_after_the_rotated_token_was_swept(self):
+        first = self.token()
+        second = self.refresh(first["refresh_token"]).json()
+        self.sql_write("DELETE FROM refresh_token WHERE rotated_at IS NOT NULL")
+        reused = self.refresh(first["refresh_token"])
+        self.assertIn("already used", reused.json()["error_description"])
+        self.assertEqual(self.refresh(second["refresh_token"]).json()["error"], "invalid_grant")
+        self.assertEqual(self.mcp(second["access_token"]).status_code, 401)
+        # A made-up token naming no live family is just unknown, and ends nothing.
+        made_up = "amr_" + "0" * grants.FAMILY_HEX + "_x"
+        self.assertIn("unknown", self.refresh(made_up).json()["error_description"])
+
+    def test_token_revoke_person_ends_their_refresh_tokens(self):
+        first = self.token()
+        code, lines = self.run_host("token", "revoke", "--person", "alice")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.refresh(first["refresh_token"]).json()["error"], "invalid_grant")
+        self.assertEqual(self.live_refresh_tokens(), [])
+
+    def test_revoke_checks_whose_token_it_is(self):
+        first = self.token()
+        other = "https://other.example/client.json"
+        for token in (first["refresh_token"], first["access_token"]):
+            refused = self.client.post("/oauth/revoke", data={"token": token, "client_id": other})
+            self.assertEqual((refused.status_code, refused.json()["error"]), (401, "invalid_client"))
+        self.assertEqual(self.mcp(first["access_token"]).status_code, 200)
+        self.assertEqual(self.client.post("/oauth/revoke", data={"token": first["refresh_token"], "client_id": APP}).status_code, 200)
+        self.assertEqual(self.mcp(first["access_token"]).status_code, 401)
+
     def sql_write(self, query):
         import sqlite3
 
@@ -335,6 +436,34 @@ class RegisteredClientTest(ClientCase):
         again = self.refresh(made.json()["refresh_token"], client_id=client_id, client_secret=secret)
         self.assertEqual(again.status_code, 200, again.text)
         self.assertEqual(self.refresh(again.json()["refresh_token"], client_id=client_id).json()["error"], "invalid_client")
+        # Revoking a confidential client's token takes its credentials.
+        refused = self.client.post("/oauth/revoke", data={"token": again.json()["refresh_token"]})
+        self.assertEqual((refused.status_code, refused.json()["error"]), (401, "invalid_client"))
+        revoked = self.client.post(
+            "/oauth/revoke", data={"token": again.json()["refresh_token"], "client_id": client_id, "client_secret": secret}
+        )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+
+    def test_basic_credentials_are_form_encoded(self):
+        code, lines = self.run_host(
+            "client", "add", "--name", "Team Editor", "--redirect-uri", APP_REDIRECT, "--confidential", "--client-id", "team:editor.v2"
+        )
+        self.assertEqual(code, 0, lines)
+        secret = lines[1].split()[-1]
+        page = self.authorize(client_id="team:editor.v2")
+        code_value = self.code(self.at_provider(self.where(self.answer(page))))
+        # RFC 6749 2.3.1: each part form-encoded, then base64; ':' in the client ID must be encoded.
+        encoded = "".join(f"%{byte:02X}" for byte in secret.encode())
+        basic = base64.b64encode(f"team%3Aeditor.v2:{encoded}".encode()).decode()
+        data = {
+            "grant_type": "authorization_code",
+            "code": code_value,
+            "redirect_uri": APP_REDIRECT,
+            "code_verifier": self.verifier,
+            "resource": MCP,
+        }
+        made = self.client.post("/oauth/token", data=data, headers={"Authorization": f"Basic {basic}"})
+        self.assertEqual(made.status_code, 200, made.text)
 
     def test_a_public_client_with_a_pre_set_client_id(self):
         code, lines = self.run_host("client", "add", "--name", "Cursor", "--redirect-uri", APP_REDIRECT, "--client-id", "cursor-acme")
@@ -427,6 +556,14 @@ class BlockedClientTest(ClientCase):
         members.set_setting(self.store, "mcp_clients", "allowed", "miguel")
         self.run_host("client", "add", "--name", "Cursor", "--redirect-uri", APP_REDIRECT, "--client-id", "cursor-acme")
         self.assertEqual(self.authorize(client_id="cursor-acme").status_code, 200)
+
+    def test_a_metadata_document_client_can_be_allowed_before_it_asks(self):
+        members.set_setting(self.store, "mcp_clients", "allowed", "miguel")
+        self.assertEqual(self.run_host("client", "allow", "--client-id", APP)[0], 0)
+        page = self.authorize()
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Allow", page.text)
+        self.assertEqual(self.sql("SELECT kind, status FROM oauth_client"), [{"kind": "document", "status": "allowed"}])
 
     def test_a_metadata_document_client_can_be_blocked_before_it_asks(self):
         self.assertEqual(self.run_host("client", "block", "--client-id", "https://other.example/client.json")[0], 0)

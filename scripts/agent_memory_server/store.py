@@ -481,8 +481,10 @@ class ServerStore(Store):
         return self._transaction(work, "could not revoke the token")
 
     def revoke_person(self, person, actor="host"):
-        """Revoke every active token of this person, and their children. Returns how many were revoked."""
+        """Revoke every active token of this person, their children, and their MCP clients' refresh tokens.
 
+        Returns how many tokens were revoked.
+        """
         def work(connection):
             ids = [
                 row["id"]
@@ -491,6 +493,8 @@ class ServerStore(Store):
                 )
             ]
             count = self._revoke_ids(connection, ids, utc_now())
+            # An MCP client would otherwise refresh its way back in.
+            grants.end_refresh_of_person(connection, person)
             if count:
                 members.add_audit(connection, actor, "tokens_revoked", person, {"revoked": count})
             return count
