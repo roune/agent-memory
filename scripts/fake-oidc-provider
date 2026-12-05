@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""A stand-in OpenID Connect provider, for tests only: CI's end-to-end sign-in.
+
+It signs everyone in as the person its environment names, without asking.
+Never point a real server at it; it refuses an issuer that isn't a loopback
+address. It needs pyjwt[crypto], which the server image has:
+
+    docker run --entrypoint python -v "$PWD/scripts/fake-oidc-provider:/fake:ro" \
+        <server image> /fake
+
+FAKE_OIDC_ISSUER              its own URL, such as http://127.0.0.1:9100; it
+                              listens on that port
+FAKE_OIDC_BIND                the address it listens on (127.0.0.1; 0.0.0.0
+                              in a container whose port is published)
+FAKE_OIDC_CLIENT_ID           the one client it knows
+FAKE_OIDC_CLIENT_SECRET_FILE  a file holding that client's secret
+FAKE_OIDC_REDIRECT_URI        the one redirect URI it sends codes to
+FAKE_OIDC_EMAIL               who signs in
+FAKE_OIDC_NAME
+FAKE_OIDC_GROUPS              comma-separated; in the ID token only when the
+                              groups scope is asked for, as Okta does
+
+Endpoints: /.well-known/openid-configuration, /authorize (straight back with
+a code, state and iss), /token (client_secret_basic or client_secret_post,
+PKCE S256 checked) and /jwks. A code works once, for a minute.
+"""
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
+
+KID = "fake-1"
+CODE_SECONDS = 60
+ID_TOKEN_SECONDS = 300
+
+
+def config():
+    environ = os.environ
+    issuer = environ["FAKE_OIDC_ISSUER"].rstrip("/")
+    host = urlsplit(issuer).hostname or ""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise SystemExit(f"FAKE_OIDC_ISSUER must be a loopback address, such as http://127.0.0.1:9100, not {issuer}")
+    with open(environ["FAKE_OIDC_CLIENT_SECRET_FILE"], encoding="utf-8") as handle:
+        client_secret = handle.read().strip()
+    if not client_secret:
+        raise SystemExit("FAKE_OIDC_CLIENT_SECRET_FILE is empty")
+    return {
+        "issuer": issuer,
+        "bind": environ.get("FAKE_OIDC_BIND") or "127.0.0.1",
+        "port": urlsplit(issuer).port or 80,
+        "client_id": environ["FAKE_OIDC_CLIENT_ID"],
+        "client_secret": client_secret,
+        "redirect_uri": environ["FAKE_OIDC_REDIRECT_URI"],
+        "email": environ.get("FAKE_OIDC_EMAIL") or "someone@example.test",
+        "name": environ.get("FAKE_OIDC_NAME") or "Someone",
+        "groups": [group.strip() for group in (environ.get("FAKE_OIDC_GROUPS") or "").split(",") if group.strip()],
+    }
+
+
+def s256(verifier):
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+
+class Provider:
+    def __init__(self, settings):
+        self.settings = settings
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.codes = {}
+        self.lock = threading.Lock()
+
+    def discovery(self):
+        issuer = self.settings["issuer"]
+        return {
+            "issuer": issuer,
+            "authorization_endpoint": issuer + "/authorize",
+            "token_endpoint": issuer + "/token",
+            "jwks_uri": issuer + "/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["openid", "email", "profile", "groups"],
+            "authorization_response_iss_parameter_supported": True,
+        }
+
+    def jwks(self):
+        public = RSAAlgorithm.to_jwk(self.key.public_key(), as_dict=True)
+        return {"keys": [{**public, "kid": KID, "use": "sig", "alg": "RS256"}]}
+
+    def authorize(self, query):
+        """(status, location or message) for an authorization request."""
+        settings = self.settings
+        if query.get("client_id") != settings["client_id"]:
+            return 400, "unknown client_id"
+        if query.get("redirect_uri") != settings["redirect_uri"]:
+            return 400, "redirect_uri isn't the registered one"
+        answer = {"state": query.get("state", ""), "iss": settings["issuer"]}
+        if query.get("response_type") != "code" or "openid" not in (query.get("scope") or "").split():
+            answer.update(error="invalid_request", error_description="response_type=code and the openid scope are required")
+        elif query.get("code_challenge_method") != "S256" or not query.get("code_challenge"):
+            answer.update(error="invalid_request", error_description="PKCE with S256 is required")
+        else:
+            code = secrets.token_urlsafe(24)
+            with self.lock:
+                self.codes[code] = {
+                    "redirect_uri": query["redirect_uri"],
+                    "challenge": query["code_challenge"],
+                    "nonce": query.get("nonce"),
+                    "groups": "groups" in query["scope"].split(),
+                    "until": time.time() + CODE_SECONDS,
+                }
+            answer["code"] = code
+        return 302, settings["redirect_uri"] + "?" + urlencode(answer)
+
+    def client_ok(self, headers, form):
+        settings = self.settings
+        sent = headers.get("Authorization") or ""
+        if sent.startswith("Basic "):
+            try:
+                client_id, _, secret = base64.b64decode(sent[6:]).decode("utf-8").partition(":")
+            except ValueError:
+                return False
+            client_id, secret = unquote(client_id), unquote(secret)
+        else:
+            client_id, secret = form.get("client_id", ""), form.get("client_secret", "")
+        return client_id == settings["client_id"] and hmac.compare_digest(
+            secret.encode("utf-8"), settings["client_secret"].encode("utf-8")
+        )
+
+    def token(self, headers, form):
+        """(status, JSON body) for a token request."""
+        if not self.client_ok(headers, form):
+            return 401, {"error": "invalid_client"}
+        if form.get("grant_type") != "authorization_code":
+            return 400, {"error": "unsupported_grant_type"}
+        with self.lock:
+            found = self.codes.pop(form.get("code", ""), None)
+        if found is None or found["until"] < time.time():
+            return 400, {"error": "invalid_grant", "error_description": "unknown, used or expired code"}
+        if form.get("redirect_uri") != found["redirect_uri"]:
+            return 400, {"error": "invalid_grant", "error_description": "redirect_uri doesn't match"}
+        if not hmac.compare_digest(s256(form.get("code_verifier", "")), found["challenge"]):
+            return 400, {"error": "invalid_grant", "error_description": "code_verifier doesn't match"}
+        settings = self.settings
+        now = int(time.time())
+        email = settings["email"].strip().lower()
+        claims = {
+            "iss": settings["issuer"],
+            "sub": "fake-" + hashlib.sha256(email.encode("utf-8")).hexdigest()[:16],
+            "aud": settings["client_id"],
+            "iat": now,
+            "exp": now + ID_TOKEN_SECONDS,
+            "email": email,
+            "email_verified": True,
+            "name": settings["name"],
+        }
+        if found["nonce"]:
+            claims["nonce"] = found["nonce"]
+        if settings["groups"] and found["groups"]:
+            claims["groups"] = settings["groups"]
+        id_token = jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": KID})
+        return 200, {
+            "access_token": secrets.token_urlsafe(24),
+            "token_type": "Bearer",
+            "expires_in": ID_TOKEN_SECONDS,
+            "id_token": id_token,
+        }
+
+
+def handler(provider):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, form, *args):
+            # The path only: queries carry codes and states.
+            sys.stderr.write(f"fake-oidc-provider: {self.command} {urlsplit(self.path).path} {args[1] if len(args) > 1 else ''}\n")
+
+        def send_json(self, status, body):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def send_text(self, status, text):
+            raw = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            if parts.path == "/.well-known/openid-configuration":
+                self.send_json(200, provider.discovery())
+            elif parts.path == "/jwks":
+                self.send_json(200, provider.jwks())
+            elif parts.path == "/authorize":
+                query = {name: values[0] for name, values in parse_qs(parts.query).items()}
+                status, where = provider.authorize(query)
+                if status != 302:
+                    self.send_text(status, where)
+                    return
+                self.send_response(302)
+                self.send_header("Location", where)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_text(404, "not found")
+
+        def do_POST(self):
+            if urlsplit(self.path).path != "/token":
+                self.send_text(404, "not found")
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8") if length else ""
+            form = {name: values[0] for name, values in parse_qs(body).items()}
+            self.send_json(*provider.token(self.headers, form))
+
+    return Handler
+
+
+def main():
+    settings = config()
+    server = ThreadingHTTPServer((settings["bind"], settings["port"]), handler(Provider(settings)))
+    print(f"fake-oidc-provider: {settings['issuer']}, listening on {settings['bind']}:{settings['port']}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

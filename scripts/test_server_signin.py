@@ -7,6 +7,7 @@ test_server_app.py covers roles over HTTP, and test_server_core.py the
 start-up refusals. S2b adds the routes.
 """
 
+import contextlib
 import importlib.util
 import io
 import sqlite3
@@ -565,6 +566,38 @@ class HostCommandTest(Case):
         code, _, err = self.run_cli("member", "rebind", "--email", "nobody@acme.test")
         self.assertEqual(code, 1)
         self.assertIn("no member", err)
+
+    def test_signin_show_and_set_change_the_settings_without_the_panel(self):
+        code, out, _ = self.run_cli("signin", "show")
+        self.assertEqual(code, 0)
+        self.assertIn('provisioning: "invite"', out)
+        self.assertIn("domains: []", out)
+        self.assertNotIn("org:", out)
+        # A groups claim the provider won't send keeps everyone out; the host clears it.
+        members.set_setting(self.store, "groups_claim", "groups")
+        members.set_setting(self.store, "group_mappings", [{"group": "eng", "team": "Platform"}])
+        self.assertEqual(self.run_cli("signin", "set", "groups_claim", ""), (0, 'groups_claim: ""', ""))
+        self.assertEqual(members.settings(self.store)["groups_claim"], "")
+        self.assertEqual(self.run_cli("signin", "set", "group_mappings", "")[:2], (0, "group_mappings: []"))
+        code, out, _ = self.run_cli("signin", "set", "group_mappings", '[{"group": "eng", "role": "admin"}]')
+        self.assertEqual(code, 0)
+        self.assertEqual(members.settings(self.store)["group_mappings"], [{"group": "eng", "role": "admin"}])
+        self.assertEqual(self.run_cli("signin", "set", "domains", "Acme.test, example.test")[:2], (0, 'domains: ["acme.test", "example.test"]'))
+        self.assertEqual(self.run_cli("signin", "set", "provisioning", "automatic")[0], 0)
+        changed = members.audit_log(self.store, action="setting_changed")
+        self.assertEqual(changed[0]["actor"], "host")
+        for argv, words in (
+            (("signin", "set", "provisioning", "everyone"), "invite or automatic"),
+            (("signin", "set", "group_mappings", "eng,admin"), "JSON"),
+            (("signin", "set", "group_mappings", '{"group": "eng"}'), "JSON list"),
+        ):
+            with self.subTest(argv=argv):
+                code, _, err = self.run_cli(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn(words, err)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.run_cli("signin", "set", "org", "Other")
 
     def test_bad_input_is_named(self):
         code, _, err = self.run_cli("owner", "add", "--email", "not-an-email", "--person", "m", "--org", "Acme", "--team", "P")

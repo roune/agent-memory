@@ -411,6 +411,7 @@ They live in `memories.sqlite` and apply at the next sign-in. Owners change them
 ### What every sign-in checks
 
 - **Discovery:** the provider's discovery document names `AGENT_MEMORY_OIDC_ISSUER` exactly, and its endpoints are https.
+- **What the server asks for:** the scopes `openid email profile`, and `groups` too when a groups claim is set and the provider's discovery document lists that scope. Okta needs it to send groups; Google lists no such scope, and would refuse it. Keycloak lists every scope in its realm, and refuses one not given to this app: when the provider answers `invalid_scope` to a sign-in that asked for `groups`, the refusal says so, and names `signin set groups_claim ''`, below.
 - **The ID token:** signed with RS256 or ES256 (never `none` or HS256) by a key in the provider's JWKS, which is cached and fetched again for an unknown `kid` at most once a minute; `iss` exactly; the client ID in `aud`; `azp` equal to it whenever present, and required when `aud` names several clients; `exp`, and `iat` not in the future, within two minutes; and the `nonce`.
 - **`email_verified` is true.** Emails are compared without regard to case.
 - **The domain:** for Google, the `hd` claim must be one of the domains, since an email suffix alone doesn't prove a Workspace account. For other providers, the email's domain. Only when domains are set. The first owner is exempt, so a change of domains can't lock every owner out.
@@ -467,7 +468,18 @@ Rebind is for the same person only. When an email has passed to someone else, do
 
 Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider means every member, the first owner too, needs a rebind before their first sign-in there.
 
-`owner add`, `owner list`, `owner remove`, `member list` and `member rebind` (with or without `--undo`) work while the provider is down, so a server whose sign-in is broken can still be fixed.
+The panel's [sign-in settings](#sign-in-settings) can be read and changed on the host too, by name: `provisioning`, `domains`, `default_role`, `default_team`, `groups_claim`, `group_mappings`, `person_name`, `default_lifetime`, `mcp_clients` and `registration`, with the values `signin show` prints. Each change goes to the audit log as the host's. This is the way back in when a setting keeps everyone out, owners too, such as a groups claim the provider won't send:
+
+```
+docker compose exec server agent-memory-server signin show
+docker compose exec server agent-memory-server signin set groups_claim ''
+docker compose exec server agent-memory-server signin set domains acme.com,acme.io
+docker compose exec server agent-memory-server signin set group_mappings '[{"group": "agent-memory-admins", "role": "admin"}]'
+```
+
+`domains` takes names separated by commas, and `group_mappings` JSON; an empty value clears either. `org` isn't among them: the first owner sets it.
+
+`owner add`, `owner list`, `owner remove`, `member list`, `member rebind` (with or without `--undo`), `signin show` and `signin set` work while the provider is down, so a server whose sign-in is broken can still be fixed.
 
 ### Signing in from an MCP client
 
@@ -671,6 +683,7 @@ agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
 agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
 agent-memory-server owner add --email <e> --person <name> --org <org> --team <team> | list | remove --email <e>
 agent-memory-server member list | rebind [--undo] --email <e>
+agent-memory-server signin show | set <name> <value>
 agent-memory-server client add --name <n> --redirect-uri <u> [--confidential] [--client-id <id>] | list | allow | block | remove --client-id <id>
 ```
 
@@ -706,10 +719,11 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 | `AGENT_MEMORY_ALLOWED_HOSTS` | `127.0.0.1:8765,localhost:8765` | See the browser rules. `compose.yaml`'s default is `127.0.0.1:8765` plus `127.0.0.1` and `localhost` on `AGENT_MEMORY_PORT`. `compose.team.yaml` has no default: it puts `127.0.0.1:8765` in front of the names you set. If you set it yourself, keep `127.0.0.1:8765`, which the image's health check sends. |
 | `AGENT_MEMORY_ALLOWED_ORIGINS` | none | See the browser rules. |
 | `AGENT_MEMORY_MODELS_DIR` | `/opt/agent-memory/models` in the image | Where the baked checkpoint is. The image sets `HF_HUB_OFFLINE=1`, so the server never downloads a model. |
-| `AGENT_MEMORY_OIDC_ISSUER`, `AGENT_MEMORY_PUBLIC_URL`, `AGENT_MEMORY_OIDC_CLIENT_ID`, `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | none | Sign-in; see [Sign-in](#sign-in). |
+| `AGENT_MEMORY_OIDC_ISSUER`, `AGENT_MEMORY_PUBLIC_URL`, `AGENT_MEMORY_OIDC_CLIENT_ID`, `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | none | Sign-in; see [Sign-in](#sign-in). `compose.team.yaml` passes the first three from `.env`, and sets the last to its compose secret. |
+| `AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH` | `/dev/null` | Read by `compose.team.yaml`, not by the server: the file on the host that holds the provider app's secret, mounted as a compose secret at `/run/secrets/oidc_client_secret`. See [deploy.md](deploy.md#sign-in-with-the-organizations-provider). |
 | `AGENT_MEMORY_EMBEDDER`, `AGENT_MEMORY_EMBED_MODEL` | `fastembed`, `BAAI/bge-small-en-v1.5` | See [embedding-model.md](embedding-model.md). |
 | `AGENT_MEMORY_FTS_FALLBACK` | `on` | When `on` (default), `search` falls back to SQLite FTS5 keyword results with a `notice` if Qdrant or the embedder is unavailable. Set `off` to return `503` / `QueryUnavailable` instead. |
 
 ## Tests
 
-`python3 -m unittest discover -s scripts -p 'test_*.py'` runs everything that needs only the standard library. That includes the store, request rules, tokens and identity, embedding, reindex, lock, and CLI, with a `HashEmbedder` and an in-memory Qdrant. `test_server_client.py` checks the CLI's config files, `connect`, `migrate` and `list` against a stub server on `127.0.0.1` (`stub_server.py`), using real urllib requests. `test_cutover.py` checks Approve, Reject, the outbox and `sync`, `land`, the git hook's timing, the review page, `scripts/embed` and `scripts/setup` the same way, and the older CLI tests in `test_agent_memory.py` run against that stub too. `scripts/test-server` runs the same suite under `uv run --extra server`, which adds the HTTP route tests and `/mcp` through the SDK's session manager (`test_server_mcp.py`), and one `migrate` run against the real app. CI runs both. It also builds the image, checks that `/v1/health` answers with auth on and off, that `/v1/whoami` and `/mcp` need a token, and that a read token made with `token create` works for both. Last, the CLI on the runner runs `connect`, `migrate` (twice) and `list` against the image. The `package` job installs the CLI with `uv tool install` from this commit on GitHub and with `./scripts/install`, and checks the hooks it writes. The `release-image` job builds the image for amd64 and arm64 as the release workflow does, pushes it to a registry on the runner, and checks `/v1/health` on each platform with `scripts/image-health`, then runs the no-clone `compose.yaml` and `compose.team.yaml` against it.
+`python3 -m unittest discover -s scripts -p 'test_*.py'` runs everything that needs only the standard library. That includes the store, request rules, tokens and identity, embedding, reindex, lock, and CLI, with a `HashEmbedder` and an in-memory Qdrant. `test_server_client.py` checks the CLI's config files, `connect`, `migrate` and `list` against a stub server on `127.0.0.1` (`stub_server.py`), using real urllib requests. `test_cutover.py` checks Approve, Reject, the outbox and `sync`, `land`, the git hook's timing, the review page, `scripts/embed` and `scripts/setup` the same way, and the older CLI tests in `test_agent_memory.py` run against that stub too. `scripts/test-server` runs the same suite under `uv run --extra server`, which adds the HTTP route tests and `/mcp` through the SDK's session manager (`test_server_mcp.py`), and one `migrate` run against the real app. CI runs both. It also builds the image, checks that `/v1/health` answers with auth on and off, that `/v1/whoami` and `/mcp` need a token, and that a read token made with `token create` works for both. Last, the CLI on the runner runs `connect`, `migrate` (twice) and `list` against the image. The `package` job installs the CLI with `uv tool install` from this commit on GitHub and with `./scripts/install`, and checks the hooks it writes. The `release-image` job builds the image for amd64 and arm64 as the release workflow does, pushes it to a registry on the runner, and checks `/v1/health` on each platform with `scripts/image-health`, then runs the no-clone `compose.yaml` and `compose.team.yaml` against it. With sign-in on, `compose.team.yaml` then runs beside `scripts/fake-oidc-provider`, a stand-in provider started from the same image, and the CLI on the runner signs in end to end through `scripts/fake-browser`: `connect --sign-in`, the admin panel, `setup-token` and `logout`.

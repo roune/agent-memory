@@ -71,6 +71,10 @@ SESSION_COOKIE = "__Host-am_session"
 # with a browser session instead of a code.
 PANEL_CLIENT = "agent-memory-panel"
 PROVIDER_SCOPES = "openid email profile"
+# Okta puts groups in the ID token only when asked for this scope; Google
+# refuses it. So it is asked for only with a groups claim set and the
+# provider listing it in scopes_supported.
+GROUPS_SCOPE = "groups"
 CALLBACK_PATH = "/oauth/callback"
 CODE_PATH = "/oauth/code"
 LOGIN_LABEL = "agent-memory login"
@@ -429,14 +433,20 @@ def routes(settings, store, provider, documents=None):
         )
         return pages.page(f"Allow {client.name}?", body)
 
-    def provider_url(configuration, row, state):
+    def provider_scopes(configuration, current):
+        offered = configuration.get("scopes_supported")
+        if current["groups_claim"] and isinstance(offered, list) and GROUPS_SCOPE in offered:
+            return f"{PROVIDER_SCOPES} {GROUPS_SCOPE}"
+        return PROVIDER_SCOPES
+
+    def provider_url(configuration, row, state, scopes):
         return with_query(
             configuration["authorization_endpoint"],
             {
                 "response_type": "code",
                 "client_id": provider.client_id,
                 "redirect_uri": issuer + CALLBACK_PATH,
-                "scope": PROVIDER_SCOPES,
+                "scope": scopes,
                 "state": state,
                 "nonce": row["nonce"],
                 "code_challenge": challenge_of(row["verifier"]),
@@ -451,7 +461,8 @@ def routes(settings, store, provider, documents=None):
         except oidc.ProviderError as error:
             log.warning("sign-in: %s", error)
             return refuse(row, "temporarily_unavailable", "the sign-in provider can't be reached", after_form=after_form)
-        target = provider_url(configuration, row, state)
+        current = await run_in_threadpool(members.settings, store)
+        target = provider_url(configuration, row, state, provider_scopes(configuration, current))
         response = pages.forward(target) if after_form else pages.redirect(target)
         pages.set_cookie(response, SIGNIN_COOKIE, cookie, oauth_store.PENDING_FOR)
         return response
@@ -692,6 +703,17 @@ def routes(settings, store, provider, documents=None):
         if params.get("error"):
             refused = re.sub(r"[^a-z_]", "", params["error"].lower())[:64]
             await run_in_threadpool(members.record, store, "", "signin_refused", "provider", {"error": refused})
+            current = await run_in_threadpool(members.settings, store)
+            if refused == "invalid_scope" and GROUPS_SCOPE in provider_scopes(configuration, current).split():
+                # Keycloak lists every scope of its realm, and refuses one not
+                # given to this client. The panel needs a sign-in, so the way
+                # out is on the host.
+                return fail(
+                    "access_denied",
+                    "the provider answered invalid_scope, perhaps to the groups scope the server asks for while a "
+                    "groups claim is set. Give that scope to the app at the provider, or clear the claim on the host: "
+                    "agent-memory-server signin set groups_claim ''",
+                )
             return fail("access_denied", f"the provider answered {refused}")
         if not params.get("code"):
             return fail("invalid_request", "the provider sent no code")
