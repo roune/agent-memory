@@ -2,7 +2,10 @@
 
 **Curated, searchable memory for your coding agents—captured from sessions and git history, approved by you, and recalled on demand via MCP.**
 
-<!-- Optional badges: CI status, PyPI version (roune-agent-memory), Python 3.11+, PolyForm Small Business 1.0.0 -->
+[![CI](https://github.com/roune/agent-memory/actions/workflows/test.yml/badge.svg)](https://github.com/roune/agent-memory/actions/workflows/test.yml)
+[![PyPI](https://img.shields.io/pypi/v/roune-agent-memory)](https://pypi.org/project/roune-agent-memory/)
+[![Python](https://img.shields.io/pypi/pyversions/roune-agent-memory)](https://pypi.org/project/roune-agent-memory/)
+[![License: PolyForm Small Business 1.0.0](https://img.shields.io/badge/license-PolyForm%20Small%20Business%201.0.0-blue)](LICENSE)
 
 ![Captured sessions and commits flow into a review screen, where a person approves a few notes and deletes the rest. The approved notes join a brain whose regions are colored by domain.](docs/images/agent-memory-hero.png)
 
@@ -96,19 +99,21 @@ Once connected with `agent-memory connect --editor`, you can ask your coding age
 
 ## Features
 
-- **Human-in-the-loop review (`agent-memory review`)** — Local web UI on `127.0.0.1` (starting at port `4173`) with **Queue** (default-branch work + pinned items) and **All inbox** tabs, `j`/`k` navigation (no accidental approve/reject shortcut), and full functionality without JavaScript.
-- **Session capture across four editors** — Lightweight hooks for Cursor, Claude Code, Codex, and Pi record only metadata and a local pointer to the transcript, then return immediately.
-- **Git history backfill & hooks** — `agent-memory land` files recent default-branch commits grouped by pull request (via `Merge pull request #N`, `(#N)` subjects, or a single `gh` call). Optional `post-commit` and `post-merge` hooks file new default-branch commits automatically (with opt-in `auto_approve`, off by default).
-- **Pointers, not diffs** — Approved `change` notes record commit SHAs and PR numbers while keeping diffs in git. Rejected git commits are remembered so `land` and git hooks won't offer them again.
-- **Offline-first outbox** — If the server is unreachable or returns a `5xx`, approvals and rejections queue locally in `outbox/` (mode `0600`) and sync in order via `agent-memory sync`.
-- **Local source of truth & hybrid search** — Approved notes are stored in `data/server/memories.sqlite` and embedded on write with `BAAI/bge-small-en-v1.5` into an internal Qdrant container. Search combines Qdrant dense vectors and SQLite FTS5 keyword matching via Reciprocal Rank Fusion (with automatic FTS5 fallback if Qdrant is down). Raw transcripts are never embedded.
-- **Per-repo policy & multi-server routing** — Control `capture`, `repo`, `git_hooks`, and `auto_approve` per repo with `.agent-memory.toml` (`agent-memory config`). Route different repositories to different local or team servers—each repo writes to one home server and can read others (`agent-memory server`, `agent-memory route`).
+- **Human-in-the-loop review** — Edit, redact, approve, or reject drafts in a local web UI (`agent-memory review`) that works without JavaScript.
+- **Four coding-agent harnesses** — Lightweight hooks capture sessions from Cursor, Claude Code, Codex, and Pi without uploading transcripts.
+- **Git history & optional hooks** — Backfill default-branch commits grouped by PR (`agent-memory land`), or file new commits automatically with opt-in git hooks.
+- **Pointers, not diffs** — Approved `change` notes store commit SHAs and PR numbers while keeping diffs in git; rejected commits are remembered and skipped.
+- **Offline-first outbox** — Approvals and rejections queue locally (`outbox/`, mode `0600`) when the server is unreachable and replay in order via `agent-memory sync`.
+- **Hybrid search, local source of truth** — Combines dense vector search and SQLite FTS5 keyword search (with automatic FTS5 fallback if Qdrant is down).
+- **Per-repo policy & multi-server routing** — Configure capture/hooks per repo with `.agent-memory.toml` (`agent-memory config`), and route repos across local or team servers (`agent-memory server`, `agent-memory route`).
 
 ---
 
 ## How it works
 
-Editor and git hooks write draft bundles to a local inbox on your laptop. Nothing leaves your machine until you approve a note on the review page. Approving sends only the approved text and metadata (`POST /v1/memories`) to the `agent-memory-server` container in Docker, which persists it to SQLite and embeds it into Qdrant. Editors query approved notes read-only through `agent-memory mcp` (a local stdio server that fans out to every server a repo reads) or directly over the server's `/mcp` endpoint (`search`, `get`, `list`; this repo's `.mcp.json` registers it).
+Editor and git hooks write draft bundles (metadata + local transcript pointers) to an inbox on your laptop. Nothing leaves your machine until you approve a note on the review page. Approving sends only the approved text and metadata (`POST /v1/memories`) to `agent-memory-server` in Docker, which persists it to `data/server/memories.sqlite` and embeds it on write with `BAAI/bge-small-en-v1.5` into an internal Qdrant container (no published port). Raw transcripts are never embedded.
+
+Editors query approved notes read-only through `agent-memory mcp` (a local stdio server that fans out to every server a repo reads) or directly over `/mcp` (`search`, `get`, `list`; this repo's `.mcp.json` registers it). Search fuses Qdrant dense chunks and SQLite FTS5 BM25 results with Reciprocal Rank Fusion, falling back to FTS5 if Qdrant is unavailable.
 
 ```mermaid
 flowchart LR
