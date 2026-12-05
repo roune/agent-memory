@@ -1,6 +1,6 @@
 # roune-agent-memory
 
-Agent memory files a coding-agent session, or a slice of git history, and lets you choose what to keep. Only the notes you approve are saved, and only those notes are embedded for search. Transcripts stay on your laptop.
+Curated, searchable memory for your coding agents—captured from sessions and git history, approved by you, and recalled on demand via MCP. Only the notes you approve are saved and indexed; raw transcripts stay on your laptop.
 
 This package is the `agent-memory` command. It uses only the Python standard library. The server it talks to runs in Docker, and `agent-memory setup` starts it for you.
 
