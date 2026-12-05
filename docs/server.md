@@ -408,7 +408,7 @@ They live in `memories.sqlite` and apply at the next sign-in. Owners change them
 ### What every sign-in checks
 
 - **Discovery:** the provider's discovery document names `AGENT_MEMORY_OIDC_ISSUER` exactly, and its endpoints are https.
-- **What the server asks for:** the scopes `openid email profile`, and `groups` too when a groups claim is set and the provider's discovery document lists that scope. Okta needs it to send groups; Google lists no such scope, and would refuse it.
+- **What the server asks for:** the scopes `openid email profile`, and `groups` too when a groups claim is set and the provider's discovery document lists that scope. Okta needs it to send groups; Google lists no such scope, and would refuse it. Keycloak lists every scope in its realm, and refuses one not given to this app: when the provider answers `invalid_scope` to a sign-in that asked for `groups`, the refusal says so, and names `signin set groups_claim ''`, below.
 - **The ID token:** signed with RS256 or ES256 (never `none` or HS256) by a key in the provider's JWKS, which is cached and fetched again for an unknown `kid` at most once a minute; `iss` exactly; the client ID in `aud`; `azp` equal to it whenever present, and required when `aud` names several clients; `exp`, and `iat` not in the future, within two minutes; and the `nonce`.
 - **`email_verified` is true.** Emails are compared without regard to case.
 - **The domain:** for Google, the `hd` claim must be one of the domains, since an email suffix alone doesn't prove a Workspace account. For other providers, the email's domain. Only when domains are set. The first owner is exempt, so a change of domains can't lock every owner out.
@@ -465,7 +465,18 @@ Rebind is for the same person only. When an email has passed to someone else, do
 
 Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider means every member, the first owner too, needs a rebind before their first sign-in there.
 
-`owner add`, `owner list`, `owner remove`, `member list` and `member rebind` (with or without `--undo`) work while the provider is down, so a server whose sign-in is broken can still be fixed.
+The panel's [sign-in settings](#sign-in-settings) can be read and changed on the host too, by name: `provisioning`, `domains`, `default_role`, `default_team`, `groups_claim`, `group_mappings`, `person_name`, `default_lifetime`, `mcp_clients` and `registration`, with the values `signin show` prints. Each change goes to the audit log as the host's. This is the way back in when a setting keeps everyone out, owners too, such as a groups claim the provider won't send:
+
+```
+docker compose exec server agent-memory-server signin show
+docker compose exec server agent-memory-server signin set groups_claim ''
+docker compose exec server agent-memory-server signin set domains acme.com,acme.io
+docker compose exec server agent-memory-server signin set group_mappings '[{"group": "agent-memory-admins", "role": "admin"}]'
+```
+
+`domains` takes names separated by commas, and `group_mappings` JSON; an empty value clears either. `org` isn't among them: the first owner sets it.
+
+`owner add`, `owner list`, `owner remove`, `member list`, `member rebind` (with or without `--undo`), `signin show` and `signin set` work while the provider is down, so a server whose sign-in is broken can still be fixed.
 
 ### Signing in from an MCP client
 
@@ -669,6 +680,7 @@ agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
 agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
 agent-memory-server owner add --email <e> --person <name> --org <org> --team <team> | list | remove --email <e>
 agent-memory-server member list | rebind [--undo] --email <e>
+agent-memory-server signin show | set <name> <value>
 agent-memory-server client add --name <n> --redirect-uri <u> [--confidential] [--client-id <id>] | list | allow | block | remove --client-id <id>
 ```
 

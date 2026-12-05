@@ -113,8 +113,14 @@ def run(url):
     for _ in range(MAX_STEPS):
         print(f"fake-browser: {method} {origin_of(url)}{urlsplit(url).path}", file=sys.stderr)
         status, headers, text = browser.fetch(method, url, body, origin)
+        sent = (method, body, origin)
         method, body, origin = "GET", None, None
-        if status in (301, 302, 303, 307):
+        if status in (307, 308):
+            # The same request, to the new address, as a browser sends it.
+            method, body, origin = sent
+            url = urljoin(url, headers["Location"])
+            continue
+        if status in (301, 302, 303):
             url = urljoin(url, headers["Location"])
             continue
         if status >= 400:

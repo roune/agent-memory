@@ -17,17 +17,46 @@
   member rebind --undo --email E
                   bring the retired binding back, after a rebind by mistake,
                   while no new account has bound
+  signin show     the sign-in settings, as the panel's Sign-in page has them
+  signin set NAME VALUE
+                  change one, as an owner does on that page: the way back in
+                  when a setting keeps everyone out, such as a groups claim the
+                  provider won't send. domains takes names separated by commas,
+                  group_mappings JSON such as [{"group": "g", "team": "t"}];
+                  an empty VALUE clears either.
 
 They work without the provider, so a server whose sign-in is broken can still
 be fixed. Run them next to the server:
 docker compose exec server agent-memory-server owner add ...
 """
 
+import json
 import sys
 
 from store_core import StoreError
 
 from agent_memory_server import members
+
+
+# The panel's settings, which an owner changes; org is set by the first owner.
+SETTINGS = tuple(name for name in members.DEFAULTS if name != "org")
+
+
+def _setting_value(name, text):
+    """A setting's value from the command line."""
+    if name == "domains":
+        return text.replace(",", " ").split()
+    if name == "group_mappings":
+        if not text.strip():
+            return []
+        try:
+            value = json.loads(text)
+        except ValueError:
+            raise ValueError('group_mappings is JSON, such as [{"group": "agent-memory-admins", "role": "admin"}]') from None
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise ValueError("group_mappings is a JSON list of objects with group, role and team")
+        return value
+    return text
 
 
 def add_parsers(commands):
@@ -47,6 +76,12 @@ def add_parsers(commands):
     rebind = actions.add_parser("rebind", help="let the next sign-in with this email bind a new provider account")
     rebind.add_argument("--email", required=True)
     rebind.add_argument("--undo", action="store_true", help="bring back the binding a rebind retired by mistake")
+    signin = commands.add_parser("signin", help="show and change the sign-in settings, without the panel")
+    actions = signin.add_subparsers(dest="action", required=True)
+    actions.add_parser("show", help="every sign-in setting")
+    change = actions.add_parser("set", help="change one sign-in setting")
+    change.add_argument("name", choices=SETTINGS)
+    change.add_argument("value")
 
 
 def _line(member):
@@ -58,6 +93,15 @@ def _line(member):
 
 def run(store, args, out=print, err=sys.stderr):
     try:
+        if args.command == "signin":
+            if args.action == "set":
+                value = members.set_setting(store, args.name, _setting_value(args.name, args.value))
+                out(f"{args.name}: {json.dumps(value)}")
+                return 0
+            current = members.settings(store)
+            for name in SETTINGS:
+                out(f"{name}: {json.dumps(current[name])}")
+            return 0
         if args.command == "owner" and args.action == "add":
             member = members.add_owner(store, args.email, args.person.strip(), args.org, args.team)
             first = ", the first owner" if member.first_owner else ""

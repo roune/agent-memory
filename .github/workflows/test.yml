@@ -467,7 +467,7 @@ jobs:
           done
           cat health.json
           if [ -z "$ready" ]; then docker compose -p team -f compose.team.yaml logs; exit 1; fi
-          python3 -c "import json; h = json.load(open('health.json')); assert h['auth'] == 'on', h"
+          python3 -c "import json; h = json.load(open('health.json')); assert h['auth'] == 'on' and h['signin'] is False, h"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "$host" http://127.0.0.1:8765/v1/whoami)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: other.example.test' http://127.0.0.1:8765/v1/health)" = 421
           secret=$(docker compose -p team -f compose.team.yaml exec -T server agent-memory-server token create --person ci --org CI --team CI --scopes read | sed -n 2p)
@@ -483,6 +483,7 @@ jobs:
           test "$state" = healthy
           docker compose -p team -f compose.team.yaml down
       - name: compose.team.yaml with sign-in, against a stand-in provider
+        timeout-minutes: 10
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -492,7 +493,8 @@ jobs:
           # browser that signs in: the CLI opens it through BROWSER.
           set -o pipefail
           dir="$RUNNER_TEMP/team-signin"
-          mkdir -p "$dir/data/server" "$dir/data/qdrant"
+          out="$RUNNER_TEMP/team-signin-out"
+          mkdir -p "$dir/data/server" "$dir/data/qdrant" "$out"
           cp compose.team.yaml scripts/fake-oidc-provider "$dir/"
           cd "$dir"
           export AGENT_MEMORY_IMAGE="$IMAGE:$VERSION"
@@ -516,6 +518,9 @@ jobs:
               image: ${AGENT_MEMORY_IMAGE}
               network_mode: "service:server"
               user: "${AGENT_MEMORY_UID}:${AGENT_MEMORY_GID}"
+              init: true
+              healthcheck:
+                disable: true
               entrypoint: ["python", "/fake/fake-oidc-provider"]
               environment:
                 FAKE_OIDC_ISSUER: http://127.0.0.1:9100
@@ -524,56 +529,61 @@ jobs:
                 FAKE_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
                 FAKE_OIDC_REDIRECT_URI: http://127.0.0.1:8765/oauth/callback
                 FAKE_OIDC_EMAIL: ci@example.test
+                FAKE_OIDC_GROUPS: agent-memory-ci
               secrets:
                 - oidc_client_secret
               volumes:
                 - ./fake-oidc-provider:/fake/fake-oidc-provider:ro
           EOF
           compose="docker compose -p team-signin -f compose.team.yaml -f provider.yaml"
+          # On any exit: the logs if something failed, then the stack goes.
+          finish() { status=$?; cd "$dir"; if [ "$status" -ne 0 ]; then $compose logs; fi; $compose down; exit "$status"; }
+          trap finish EXIT
           $compose up -d
           ready=""
           for i in $(seq 1 120); do
-            if curl -sf http://127.0.0.1:8765/v1/health > health.json \
+            if curl -sf http://127.0.0.1:8765/v1/health > "$out/health.json" \
               && curl -sf http://127.0.0.1:9100/.well-known/openid-configuration > /dev/null; then
               ready=yes; break
             fi
             sleep 1
           done
-          cat health.json
-          if [ -z "$ready" ]; then $compose logs; exit 1; fi
-          python3 -c "import json; h = json.load(open('health.json')); assert h['signin'] is True and h['public_url'] == 'http://127.0.0.1:8765', h"
-          # The first owner, on the host, before anyone signs in.
+          cat "$out/health.json"
+          test -n "$ready"
+          python3 -c "import json, sys; h = json.load(open(sys.argv[1])); assert h['signin'] is True and h['public_url'] == 'http://127.0.0.1:8765', h" "$out/health.json"
+          # The first owner, on the host, before anyone signs in. Their team
+          # comes from a group, which the provider sends only for the groups
+          # scope: the server asks for it because a groups claim is set.
           $compose exec -T server agent-memory-server owner add --email ci@example.test --person ci --org CI --team CI
+          $compose exec -T server agent-memory-server signin set groups_claim groups
+          $compose exec -T server agent-memory-server signin set group_mappings '[{"group": "agent-memory-ci", "team": "CI-groups"}]'
 
           cd "$GITHUB_WORKSPACE"
           export HOME="$RUNNER_TEMP/signin-home" AGENT_MEMORY_DIR="$RUNNER_TEMP/signin-state" BROWSER="$GITHUB_WORKSPACE/scripts/fake-browser"
           mkdir -p "$HOME"
-          signin_failed() { cd "$dir" && $compose logs; exit 1; }
-          python3 scripts/agent_memory connect --url http://127.0.0.1:8765 --sign-in | tee login.txt || signin_failed
-          grep -q "signed in to default (http://127.0.0.1:8765) as ci in CI, team CI, owner; read and write" login.txt
+          timeout 120 python3 scripts/agent_memory connect --url http://127.0.0.1:8765 --sign-in | tee "$out/login.txt"
+          grep -q "signed in to default (http://127.0.0.1:8765) as ci in CI, team CI-groups, owner; read and write" "$out/login.txt"
           test "$(stat -c %a "$HOME/.config/agent-memory/tokens")" = 600
           test "$(stat -c %a "$HOME/.config/agent-memory/sign-in.json")" = 600
-          python3 scripts/agent_memory server list | tee list.txt
-          grep -q "(token agent-memory login); token until" list.txt
+          timeout 120 python3 scripts/agent_memory server list | tee "$out/list.txt"
+          grep -q "(token agent-memory login); token until" "$out/list.txt"
           token=$(awk '{print $3}' "$HOME/.config/agent-memory/tokens")
           curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:8765/v1/whoami \
             | python3 -c "import json, sys; w = json.load(sys.stdin); assert w['person'] == 'ci' and w['source'] == 'signin' and w['expires_at'], w"
           # The admin panel, signed in through the same provider.
-          scripts/fake-browser http://127.0.0.1:8765/admin | tee panel.txt || signin_failed
-          grep -q "Members" panel.txt
+          timeout 120 scripts/fake-browser http://127.0.0.1:8765/admin | tee "$out/panel.txt"
+          grep -q "Members" "$out/panel.txt"
           # A token for CI: printed, read only, saved nowhere.
-          python3 scripts/agent_memory setup-token http://127.0.0.1:8765 > setup.txt || signin_failed
+          timeout 120 python3 scripts/agent_memory setup-token http://127.0.0.1:8765 > "$out/setup.txt"
           # stdout is the token alone, though the browser printed on its way.
-          test "$(wc -l < setup.txt)" -eq 1
-          setup=$(cat setup.txt)
+          test "$(wc -l < "$out/setup.txt")" -eq 1
+          setup=$(cat "$out/setup.txt")
           curl -sf -H "Authorization: Bearer $setup" http://127.0.0.1:8765/v1/whoami \
             | python3 -c "import json, sys; w = json.load(sys.stdin); assert w['source'] == 'setup' and w['scopes'] == ['read'], w"
           # logout revokes the sign-in token.
-          python3 scripts/agent_memory logout > logout.txt
-          grep -q "revoked the token" logout.txt
+          timeout 120 python3 scripts/agent_memory logout > "$out/logout.txt"
+          grep -q "revoked the token" "$out/logout.txt"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:8765/v1/whoami)" = 401
-          cd "$dir"
-          $compose down
       - uses: astral-sh/setup-uv@v6
       - name: agent-memory setup, twice, from the built wheel and this image
         shell: bash

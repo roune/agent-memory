@@ -220,6 +220,26 @@ class FlowTest(OAuthCase):
         members.set_setting(self.store, "groups_claim", "")
         self.assertEqual(scope_sent(), "openid email profile")
 
+    def test_a_refused_groups_scope_names_the_way_back_in(self):
+        def provider_says(error):
+            state = query_of(self.to_provider())["state"]
+            answer = self.client.get("/oauth/callback", params={"error": error, "state": state, "iss": ISSUER})
+            self.assertEqual(answer.status_code, 302, answer.text)
+            return query_of(answer.headers["location"])
+
+        # Keycloak lists every scope in its realm, and refuses one the client wasn't given.
+        self.fake.extra_discovery["scopes_supported"] = ["openid", "email", "profile", "groups"]
+        self.provider._configuration_at = None
+        members.set_setting(self.store, "groups_claim", "groups")
+        answer = provider_says("invalid_scope")
+        self.assertEqual(answer["error"], "access_denied")
+        self.assertIn("groups scope", answer["error_description"])
+        self.assertIn("agent-memory-server signin set groups_claim ''", answer["error_description"])
+        # Without the groups scope asked for, the provider's words alone.
+        members.set_setting(self.store, "groups_claim", "")
+        self.assertEqual(provider_says("invalid_scope")["error_description"], "the provider answered invalid_scope")
+        self.assertEqual(provider_says("access_denied")["error_description"], "the provider answered access_denied")
+
     def test_the_confirmation_page_is_shown_at_every_sign_in(self):
         for _ in range(2):
             page = self.authorize()

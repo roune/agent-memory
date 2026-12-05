@@ -703,6 +703,17 @@ def routes(settings, store, provider, documents=None):
         if params.get("error"):
             refused = re.sub(r"[^a-z_]", "", params["error"].lower())[:64]
             await run_in_threadpool(members.record, store, "", "signin_refused", "provider", {"error": refused})
+            current = await run_in_threadpool(members.settings, store)
+            if refused == "invalid_scope" and GROUPS_SCOPE in provider_scopes(configuration, current).split():
+                # Keycloak lists every scope of its realm, and refuses one not
+                # given to this client. The panel needs a sign-in, so the way
+                # out is on the host.
+                return fail(
+                    "access_denied",
+                    "the provider answered invalid_scope, perhaps to the groups scope the server asks for while a "
+                    "groups claim is set. Give that scope to the app at the provider, or clear the claim on the host: "
+                    "agent-memory-server signin set groups_claim ''",
+                )
             return fail("access_denied", f"the provider answered {refused}")
         if not params.get("code"):
             return fail("invalid_request", "the provider sent no code")

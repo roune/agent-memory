@@ -1,4 +1,4 @@
-"""agent-memory-server serve | reindex | token | owner | member | client.
+"""agent-memory-server serve | reindex | token | owner | member | signin | client.
 
   serve    take the server lock, check the embedder, and answer on 0.0.0.0:8765
   reindex  with the server stopped: build the configured embedder's collection
@@ -9,6 +9,7 @@
   owner    add, list and remove the owners of a server with sign-in
   member   list the members, and rebind one whose provider account was
            created again (see member_cli.py)
+  signin   show and change the sign-in settings, without the panel
   client   register, list, allow, block and remove MCP clients (see client_cli.py)
 
 Settings come from environment variables (see settings.py).
@@ -280,7 +281,7 @@ def run(
     store = ServerStore(settings.db_path)
     if args.command == "token":
         return run_token(store, args, out=out, err=err)
-    if args.command in ("owner", "member"):
+    if args.command in ("owner", "member", "signin"):
         return member_cli.run(store, args, out=out, err=err)
     if args.command == "client":
         return client_cli.run(store, args, out=out, err=err, public_url=settings.public_url)
