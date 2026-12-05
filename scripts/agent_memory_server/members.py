@@ -563,12 +563,15 @@ def change(store, person, role=None, team=None, actor="host"):
 
 
 def _sign_out(store, connection, person):
+    from agent_memory_server import grants  # grants records its audit through this module
+
     # A code not yet exchanged would otherwise give a token after the sign-out.
     connection.execute("DELETE FROM oauth_code WHERE person = ? AND used_at IS NULL", (person,))
     ids = [
         row["id"]
         for row in connection.execute("SELECT id FROM token WHERE person = ? AND revoked_at IS NULL", (person,))
     ]
+    grants.end_refresh_of_person(connection, person)
     return store._revoke_ids(connection, ids, utc_now()), browser_session.end_person(connection, person)
 
 

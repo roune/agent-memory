@@ -35,7 +35,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth, browser_session, grants, members, oauth_store
+from agent_memory_server import auth, browser_session, clients, grants, members, oauth_store
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -70,13 +70,13 @@ def later_than(stamp, previous):
 class ServerStore(Store):
     def _open(self):
         connection = super()._open()
-        connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA)
+        connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA + clients.SCHEMA)
         return connection
 
     def _open_existing(self):
         connection = super()._open_existing()
         if connection is not None:
-            connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA)
+            connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA + grants.SCHEMA + clients.SCHEMA)
         return connection
 
     def _transaction(self, work, message):
@@ -358,6 +358,7 @@ class ServerStore(Store):
         resource=None,
         source=None,
         actor=None,
+        audit=True,
     ):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
@@ -370,7 +371,8 @@ class ServerStore(Store):
         source defaults to child for a child and manual otherwise; resource is
         a path (auth.clean_resource); expires_at is an ISO time or None.
         The audit log records it under actor: host for the host's commands,
-        the person otherwise.
+        the person otherwise. audit=False leaves it out, for the hourly
+        access tokens an MCP client's refresh makes.
         """
         source = source or ("child" if parent_id is not None else "manual")
         if source not in auth.SOURCES:
@@ -441,13 +443,14 @@ class ServerStore(Store):
                     source,
                 ),
             )
-            members.add_audit(
-                connection,
-                actor or ("host" if source == "manual" else person),
-                "token_created",
-                token_id,
-                {"person": person, "source": source, "scopes": list(scopes), "parent": parent_id, "label": label},
-            )
+            if audit:
+                members.add_audit(
+                    connection,
+                    actor or ("host" if source == "manual" else person),
+                    "token_created",
+                    token_id,
+                    {"person": person, "source": source, "scopes": list(scopes), "parent": parent_id, "label": label},
+                )
 
         self._transaction(work, "could not create the token")
         return token_id, secret

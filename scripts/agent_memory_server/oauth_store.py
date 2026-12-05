@@ -169,17 +169,18 @@ def cancel(store, pending_id, value):
     return _confirm(store, pending_id, value, cancel=True)
 
 
-def confirm(store, pending_id, value, approved_for=None):
+def confirm(store, pending_id, value, approved_for=None, lifetime=None):
     """Continue on the confirmation page, once. Returns (row, state, cookie) or None.
 
     row carries the nonce and the PKCE verifier for the provider. Only the
     hashes of state and cookie are kept. approved_for: for an MCP client,
-    whom Allow approved it for (a person, or "" for whoever signs in next).
+    whom Allow approved it for (a person, or "" for whoever signs in next),
+    and lifetime, the one chosen on its consent page.
     """
-    return _confirm(store, pending_id, value, cancel=False, approved_for=approved_for)
+    return _confirm(store, pending_id, value, cancel=False, approved_for=approved_for, lifetime=lifetime)
 
 
-def _confirm(store, pending_id, value, cancel, approved_for=None):
+def _confirm(store, pending_id, value, cancel, approved_for=None, lifetime=None):
     state = secrets.token_urlsafe(32)
     cookie = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(24)
@@ -202,12 +203,15 @@ def _confirm(store, pending_id, value, cancel, approved_for=None):
         connection.execute(
             """
             UPDATE oauth_pending SET confirmed_at = ?, state_hash = ?, cookie_hash = ?, nonce = ?, verifier = ?,
-                                     expires_at = ?, approved_for = ?
+                                     expires_at = ?, approved_for = ?, lifetime = coalesce(?, lifetime)
             WHERE id = ?
             """,
-            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, ends, approved_for, pending_id),
+            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, ends, approved_for, lifetime, pending_id),
         )
-        return {**_row(row), "nonce": nonce, "verifier": verifier, "approved_for": approved_for}
+        found = {**_row(row), "nonce": nonce, "verifier": verifier, "approved_for": approved_for}
+        if lifetime is not None:
+            found["lifetime"] = lifetime
+        return found
 
     found = store._transaction(work, "could not confirm the sign-in")
     if cancel or found is None:

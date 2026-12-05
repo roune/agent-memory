@@ -874,7 +874,7 @@ class RequestRulesTest(McpCase):
     def test_a_redirect_uri_the_document_doesnt_list(self):
         page = self.authorize(redirect_uri="https://evil.example/callback")
         self.assertEqual(page.status_code, 400)
-        self.assertIn("document lists", page.text)
+        self.assertIn("one the app registered", page.text)
         code = self.first_time()
         refused = self.exchange(code, redirect_uri="http://127.0.0.1:3001/callback")
         self.assertEqual(refused.json()["error"], "invalid_grant")
@@ -902,7 +902,7 @@ class RequestRulesTest(McpCase):
             with self.subTest(uri=uri):
                 page = self.authorize(redirect_uri=uri)
                 self.assertEqual(page.status_code, 400)
-                self.assertIn("document lists", page.text)
+                self.assertIn("app registered", page.text)
         self.assertFalse(oauth.is_loopback_redirect("http://evil.example\\@127.0.0.1/callback"))
         self.assertTrue(oauth.is_loopback_redirect("http://127.0.0.1:5123/callback"))
 
