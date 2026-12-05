@@ -59,7 +59,6 @@ log = logging.getLogger("agent_memory_server")
 
 CLI_CLIENT = "agent-memory-cli"
 CLI_SCOPES = ("read", "write")
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOOPBACK_PATH = "/callback"
 SIGNIN_COOKIE = "__Host-am_signin"
 SESSION_COOKIE = "__Host-am_session"
@@ -118,18 +117,15 @@ challenge_of = oauth_store.challenge_of
 
 
 def is_loopback_redirect(uri):
-    """http to 127.0.0.1, localhost or [::1], on any port, at /callback, with nothing else (RFC 8252)."""
-    parts = urlsplit(uri)
-    try:
-        parts.port
-    except ValueError:
+    """http to 127.0.0.1, localhost or [::1], on any port, at /callback, with nothing else (RFC 8252).
+
+    Matched by client_documents' strict pattern, not urlsplit alone, which
+    reads a backslash or a user name differently from a browser.
+    """
+    if client_documents.redirect_problem(uri) is not None or not client_documents.is_loopback(uri):
         return False
-    return (
-        parts.scheme == "http"
-        and parts.hostname in LOOPBACK_HOSTS
-        and parts.path == LOOPBACK_PATH
-        and not (parts.query or parts.fragment or parts.username or parts.password)
-    )
+    parts = urlsplit(uri)
+    return parts.path == LOOPBACK_PATH and not parts.query
 
 
 def with_query(uri, values):
@@ -190,9 +186,10 @@ def routes(settings, store, provider, documents=None):
         parts = urlsplit(uri)
         return parts.scheme in ("http", "https") and parts.hostname == own_host
 
-    async def lookup(client_id):
-        """An MCP client's metadata document. Raises DocumentError."""
-        return await run_in_threadpool(documents.get, client_id)
+    async def lookup(client_id, request=None):
+        """An MCP client's metadata document. Raises DocumentError. request: whose address counts against PER_CALLER."""
+        caller = request.client.host if request is not None and request.client is not None else None
+        return await run_in_threadpool(documents.get, client_id, caller)
 
     def back_to_client(redirect_uri, client_state, after_form=False, **values):
         """The answer to the client: a code, or error and error_description, with state and iss.
@@ -205,7 +202,7 @@ def routes(settings, store, provider, documents=None):
             return paste_page(values, client_state)
         url = with_query(redirect_uri, {**values, "state": client_state, "iss": issuer})
         if after_form:
-            return pages.forward(url, note="Going back to agent-memory login.")
+            return pages.forward(url, note="Going back to the app that asked you to sign in.")
         return pages.redirect(url)
 
     def paste_page(values, client_state):
@@ -365,7 +362,7 @@ def routes(settings, store, provider, documents=None):
         document = None
         if is_client_id_url(client_id):
             try:
-                document = await lookup(client_id)
+                document = await lookup(client_id, request)
             except DocumentError as error:
                 return no_redirect("This app can't sign in here", f"Its client ID, {client_id}, can't be used: {error}.")
         elif client_id != CLI_CLIENT:
@@ -606,7 +603,7 @@ def routes(settings, store, provider, documents=None):
             form = await read_form(request)
             if form.get("grant_type") != "authorization_code":
                 raise OAuthError("unsupported_grant_type", "only grant_type=authorization_code is supported")
-            document = await client_of(form)
+            document = await client_of(form, request)
             row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"), form.get("code_verifier"))
             if reason == "reused":
                 if row.get("token_id"):
@@ -660,8 +657,9 @@ def routes(settings, store, provider, documents=None):
                 # Presented again while this token was being made.
                 await run_in_threadpool(store.revoke_token, token_id, "oauth")
                 raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
-            if grant is not None:
-                await run_in_threadpool(grants.link, store, grant["id"], token_id)
+            if grant is not None and not await run_in_threadpool(grants.link, store, grant["id"], token_id):
+                # Withdrawn while this token was being made: link revoked it.
+                raise OAuthError("invalid_grant", "the approval for this app was withdrawn")
         except OAuthError as error:
             return _oauth_answer(error)
         answer = {"access_token": secret, "token_type": "Bearer", "scope": " ".join(scopes)}
@@ -675,14 +673,14 @@ def routes(settings, store, provider, documents=None):
             answer["expires_in"] = max(0, int(seconds))
         return JSONResponse(answer, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
-    async def client_of(form):
+    async def client_of(form, request=None):
         """The token or revoke request's client: None for agent-memory-cli, else its Document. Raises OAuthError."""
         client_id = form.get("client_id")
         if client_id == CLI_CLIENT:
             document = None
         elif is_client_id_url(client_id):
             try:
-                document = await lookup(client_id)
+                document = await lookup(client_id, request)
             except DocumentError as error:
                 raise OAuthError("invalid_client", f"the client's metadata document can't be used: {error}", status=401) from None
         else:
@@ -695,7 +693,7 @@ def routes(settings, store, provider, documents=None):
         try:
             form = await read_form(request)
             if form.get("client_id") is not None:
-                await client_of(form)
+                await client_of(form, request)
             if not form.get("token"):
                 raise OAuthError("invalid_request", "send the token to revoke")
         except OAuthError as error:

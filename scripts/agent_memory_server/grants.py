@@ -124,14 +124,23 @@ def approve(store, person, document, redirect_uri, lifetime):
 
 
 def link(store, grant_id, token_id):
-    """Record that grant_id gave token_id, and when the grant was last used."""
+    """Record that grant_id gave token_id, and when the grant was last used.
+
+    False, with the token revoked, when the grant was withdrawn after it was
+    read: withdraw revokes only linked tokens, so this is where the two meet.
+    """
     now = auth.stamp(_now())
 
     def work(connection):
+        live = connection.execute("SELECT 1 FROM oauth_grant WHERE id = ? AND withdrawn_at IS NULL", (grant_id,)).fetchone()
+        if live is None:
+            store._revoke_ids(connection, [token_id], now)
+            return False
         connection.execute("INSERT OR REPLACE INTO grant_token (token_id, grant_id) VALUES (?, ?)", (token_id, grant_id))
         connection.execute("UPDATE oauth_grant SET used_at = ? WHERE id = ?", (now, grant_id))
+        return True
 
-    store._transaction(work, "could not link the token to its grant")
+    return store._transaction(work, "could not link the token to its grant")
 
 
 def withdraw(store, grant_id, actor):

@@ -16,6 +16,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 import threading
@@ -335,10 +336,188 @@ class DocumentKeepTest(DocumentCase):
         self.documents.get("https://app.example/2.json")
 
     def test_fetches_at_once_are_capped(self):
-        self.documents._running = threading.BoundedSemaphore(1)
-        self.documents._running.acquire()
+        self.documents._running = client_documents.AT_ONCE
         self.host.serve(APP)
         self.assertIn("busy", self.refused())
+
+    def test_one_fetch_a_host_at_once(self):
+        self.documents._hosts.add("app.example")
+        self.host.serve(APP)
+        self.assertIn("already fetching a document from app.example", self.refused())
+        self.host.serve(OTHER_APP)
+        self.assertEqual(self.documents.get(OTHER_APP).client_id, OTHER_APP)
+
+    def test_fetches_from_one_address_are_capped(self):
+        self.addCleanup(setattr, client_documents, "PER_CALLER", client_documents.PER_CALLER)
+        client_documents.PER_CALLER = 2
+        for number in range(3):
+            self.host.serve(f"https://app.example/{number}.json")
+        for number in range(2):
+            self.documents.get(f"https://app.example/{number}.json", "198.51.100.7")
+        with self.assertRaises(DocumentError) as caught:
+            self.documents.get("https://app.example/2.json", "198.51.100.7")
+        self.assertIn("you asked for too many", str(caught.exception))
+        # Another address still gets its fetch, and the first one does a minute later.
+        self.documents.get("https://app.example/2.json", "198.51.100.8")
+        self.documents.forget()
+        self.clock.now += 61
+        self.documents.get("https://app.example/2.json", "198.51.100.7")
+
+    def test_a_known_document_is_used_when_a_limit_stops_its_refresh(self):
+        self.host.serve(APP)
+        first = self.documents.get(APP)
+        self.clock.now += client_documents.KEEP_DEFAULT + 1
+        self.documents._running = client_documents.AT_ONCE
+        self.assertIs(self.documents.get(APP), first)
+        self.assertEqual(len(self.host.requests), 1)
+        # An app it never fetched still waits.
+        self.host.serve(OTHER_APP)
+        self.assertIn("busy", self.refused(OTHER_APP))
+
+    def test_lookups_that_outlive_their_fetch_hold_their_places(self):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+
+        def slow(host):
+            stuck.wait(10)
+            return [PUBLIC_ADDRESS]
+
+        documents = Documents(resolve=slow, connect=self.host.connect, clock=self.clock, timeout=0.2)
+        for number in range(client_documents.AT_ONCE):
+            with self.assertRaises(DocumentError) as caught:
+                documents.get(f"https://app.example/{number}.json")
+            self.assertIn("didn't resolve in time", str(caught.exception))
+        started = time.monotonic()
+        with self.assertRaises(DocumentError) as caught:
+            documents.get("https://other.example/client.json")
+        self.assertIn("busy", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 0.1)
+        stuck.set()
+        deadline = time.monotonic() + 5
+        while client_documents._lookups_running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(client_documents._lookups_running, 0)
+        self.host.serve(OTHER_APP)
+        self.assertEqual(self.documents.get(OTHER_APP).client_id, OTHER_APP)
+
+    def test_a_host_name_that_cant_be_one(self):
+        self.assertIn("valid name", self.refused("https://" + "a" * 64 + ".example/client.json"))
+        self.assertIn("valid name", self.refused("https://app..example/client.json"))
+
+        def bad(host):
+            raise UnicodeError("label empty or too long")
+
+        documents = Documents(resolve=bad, connect=self.host.connect, clock=self.clock)
+        with self.assertRaises(DocumentError) as caught:
+            documents.get(APP)
+        self.assertIn("doesn't resolve", str(caught.exception))
+
+    def test_ipv4_compatible_and_site_local_ipv6_are_refused(self):
+        for address in ("::7f00:1", "::a00:8", "fec0::1"):
+            with self.subTest(address=address):
+                self.assertFalse(client_documents.address_ok(address))
+
+    def test_a_name_loses_format_characters_and_a_host_shows_as_ascii(self):
+        self.host.serve(APP, document(client_name="Good\u202eppA\u2066 Tool"))
+        self.assertEqual(self.documents.get(APP).name, "Good ppA Tool")
+        look_alike = "https://\u0430pp.example/client.json"
+        self.host.addresses["\u0430pp.example"] = [PUBLIC_ADDRESS]
+        self.host.serve(look_alike, document(client_id=look_alike, client_name=None))
+        found = self.documents.get(look_alike)
+        self.assertTrue(found.host.startswith("xn--"), found.host)
+        self.assertEqual(found.name, found.host)
+
+
+def _openssl(*args, cwd):
+    import subprocess
+
+    subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True, timeout=30)
+
+
+class RealConnectTest(unittest.TestCase):
+    """client_documents.connect itself, against a local TLS server with a CA made for the test."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        if shutil.which("openssl") is None:
+            raise unittest.SkipTest("needs the openssl command to make a test CA")
+        cls.folder = tempfile.TemporaryDirectory()
+        where = cls.folder.name
+        Path(where, "leaf.ext").write_text(
+            "subjectAltName=DNS:app.example\n"
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid\n"
+        )
+        Path(where, "ca.ext").write_text(
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+        )
+        key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+        try:
+            _openssl("req", "-new", *key, "-keyout", "ca.key", "-out", "ca.csr", "-subj", "/CN=agent-memory test CA", cwd=where)
+            _openssl(
+                "x509", "-req", "-in", "ca.csr", "-signkey", "ca.key", "-out", "ca.pem", "-days", "2",
+                "-extfile", "ca.ext", cwd=where,
+            )
+            _openssl("req", "-new", *key, "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=app.example", cwd=where)
+            _openssl(
+                "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "2",
+                "-out", "leaf.pem", "-days", "2", "-extfile", "leaf.ext", cwd=where,
+            )
+        except Exception as error:  # an openssl too old for these flags
+            cls.folder.cleanup()
+            raise unittest.SkipTest(f"openssl couldn't make a test CA: {error}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def setUp(self):
+        where = self.folder.name
+        trusting = ssl.create_default_context(cafile=str(Path(where, "ca.pem")))
+        self.addCleanup(setattr, client_documents, "_TLS", client_documents._TLS)
+        client_documents._TLS = trusting
+        self.names = []
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(str(Path(where, "leaf.pem")), str(Path(where, "leaf.key")))
+        server.sni_callback = lambda sock, name, context: self.names.append(name)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(self.listener.close)
+        self.port = self.listener.getsockname()[1]
+
+        def serve():
+            while True:
+                try:
+                    raw, _ = self.listener.accept()
+                except OSError:
+                    return
+                try:
+                    with server.wrap_socket(raw, server_side=True) as tls:
+                        tls.recv(1)
+                except (OSError, ssl.SSLError):
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def test_it_verifies_the_host_and_sends_it_as_sni(self):
+        sock = client_documents.connect("127.0.0.1", "app.example", 2.0, port=self.port)
+        sock.close()
+        self.assertEqual(self.names, ["app.example"])
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            client_documents.connect("127.0.0.1", "other.example", 2.0, port=self.port)
+        self.assertEqual(self.names, ["app.example", "other.example"])
+
+    def test_the_handshake_shares_the_connections_time(self):
+        silent = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        started = time.monotonic()
+        with self.assertRaises((TimeoutError, OSError)):
+            client_documents.connect("127.0.0.1", "app.example", 0.4, port=silent.getsockname()[1])
+        self.assertLess(time.monotonic() - started, 0.7)
 
 
 class RedirectRulesTest(unittest.TestCase):
@@ -350,6 +529,33 @@ class RedirectRulesTest(unittest.TestCase):
         self.assertFalse(client_documents.redirect_registered("http://localhost:3000/callback", registered))
         self.assertFalse(client_documents.redirect_registered("https://app.example:8443/callback", registered))
         self.assertEqual(client_documents.redirect_key("http://[::1]:5000/cb?x=1"), "http://[::1]/cb?x=1")
+
+    def test_addresses_a_browser_reads_differently_never_match(self):
+        registered = (APP_REDIRECT, WEB_REDIRECT, "http://localhost/cb")
+        for uri in (
+            "http://evil.example\\@127.0.0.1/callback",
+            "http://evil.example\\@127.0.0.1:3000/callback",
+            "http://127.0.0.1:3000\\@evil.example/callback",
+            "http://evil.example@127.0.0.1:3000/callback",
+            "http://127.0.0.1:3000@evil.example/callback",
+            "http://127.0.0.1:3000/callback#x",
+            "http://127.0.0.1:3000/callback\\..\\x",
+            "http://127.0.0.1:99999/callback",
+            "http://127.0.0.1:3000/callback\u00e9",
+            "http://localhost.evil.example/cb",
+            "http://localhost:80.evil.example/cb",
+            "https://app.example@evil.example/callback",
+            "https://app.example/callback " + "x",
+        ):
+            with self.subTest(uri=uri):
+                self.assertFalse(client_documents.redirect_registered(uri, registered))
+                self.assertFalse(client_documents.redirect_registered(uri, registered + (uri,)))
+        self.assertTrue(client_documents.redirect_registered("http://localhost:8123/cb", registered))
+
+    def test_a_document_cant_list_an_address_a_browser_reads_differently(self):
+        for uri in ("http://evil.example\\@127.0.0.1/callback", "https://good.example@evil.example/", "http://127.0.0.1:x/cb"):
+            with self.subTest(uri=uri):
+                self.assertIsNotNone(client_documents.redirect_problem(uri))
 
 
 @unittest.skipUnless(HAVE_SERVER, "needs the server extra (scripts/test-server)")
@@ -690,6 +896,34 @@ class RequestRulesTest(McpCase):
         page = self.authorize()
         self.assertEqual(page.status_code, 400)
         self.assertIn("can&#x27;t be used", page.text)
+
+    def test_a_backslash_redirect_uri_is_a_page(self):
+        for uri in ("http://evil.example\\@127.0.0.1:3000/callback", "http://evil.example\\@127.0.0.1/callback"):
+            with self.subTest(uri=uri):
+                page = self.authorize(redirect_uri=uri)
+                self.assertEqual(page.status_code, 400)
+                self.assertIn("document lists", page.text)
+        self.assertFalse(oauth.is_loopback_redirect("http://evil.example\\@127.0.0.1/callback"))
+        self.assertTrue(oauth.is_loopback_redirect("http://127.0.0.1:5123/callback"))
+
+    def test_a_withdrawal_while_the_token_is_made_revokes_it(self):
+        code = self.first_time()
+        found = grants.find
+
+        def then_withdrawn(*args):
+            grant = found(*args)
+            if grant is not None:
+                grants.withdraw(self.store, grant["id"], "alice")
+            return grant
+
+        self.addCleanup(setattr, grants, "find", found)
+        grants.find = then_withdrawn
+        answer = self.exchange(code)
+        self.assertEqual(answer.json()["error"], "invalid_grant")
+        self.assertIn("withdrawn", answer.json()["error_description"])
+        tokens = self.sql("SELECT revoked_at FROM token WHERE source = 'oauth'")
+        self.assertEqual(len(tokens), 1)
+        self.assertIsNotNone(tokens[0]["revoked_at"])
 
     def test_a_redirect_uri_on_this_server_is_refused(self):
         self.host.serve(APP, document(redirect_uris=[PUBLIC + "/oauth/code"]))
