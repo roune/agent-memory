@@ -62,22 +62,14 @@ def later_than(stamp, previous):
 
 class ServerStore(Store):
     def _transaction(self, work, message):
-        connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            result = work(connection)
-            connection.execute("COMMIT")
-            return result
+            with self._connection(create=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                result = work(connection)
+                connection.execute("COMMIT")
+                return result
         except sqlite3.Error as error:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
             raise StoreError(f"{message}: {error}") from error
-        except BaseException:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-        finally:
-            connection.close()
 
     def write_memory(self, document, written_by):
         """Keep a new approved memory. Returns (outcome, stored).
@@ -169,9 +161,6 @@ class ServerStore(Store):
 
     def pending_for(self, collection, limit=None):
         """Rows the collection lacks, or holds at an older updated_at, oldest first."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
         sql = """
             SELECT m.* FROM memory m
             LEFT JOIN memory_embedding e ON e.memory_id = m.id AND e.collection = ?
@@ -182,18 +171,17 @@ class ServerStore(Store):
         if limit:
             sql += " LIMIT ?"
             params.append(int(limit))
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(sql, params).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return [document_from_row(row, commits[row["id"]]) for row in rows]
 
     def count_pending(self, collection):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute(
                 """
                 SELECT count(*) FROM memory m
@@ -202,8 +190,6 @@ class ServerStore(Store):
                 """,
                 (collection,),
             ).fetchone()[0]
-        finally:
-            connection.close()
 
     def mark_embedded_in(self, collection, pairs):
         """Record that the collection holds these rows, unless a row changed since it was read."""
@@ -224,10 +210,9 @@ class ServerStore(Store):
         self._transaction(work, "could not mark embedded")
 
     def is_embedded(self, memory_id, collection):
-        connection = self._open_existing()
-        if connection is None:
-            return False
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return False
             found = connection.execute(
                 """
                 SELECT 1 FROM memory m JOIN memory_embedding e
@@ -236,8 +221,6 @@ class ServerStore(Store):
                 """,
                 (collection, memory_id),
             ).fetchone()
-        finally:
-            connection.close()
         return found is not None
 
     def forget_collection(self, collection):
@@ -250,27 +233,21 @@ class ServerStore(Store):
         )
 
     def count_memories(self):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute("SELECT count(*) FROM memory").fetchone()[0]
-        finally:
-            connection.close()
 
     def repo_counts(self):
         """[{repo, memories, last_occurred_at}] for each repo that has a memory, by repo. Reads only.
 
         The (repo, occurred_at) index covers this, so it doesn't read the rows."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(
                 "SELECT repo, count(*), max(occurred_at) FROM memory GROUP BY repo ORDER BY repo"
             ).fetchall()
-        finally:
-            connection.close()
         return [{"repo": repo, "memories": count, "last_occurred_at": last} for repo, count, last in rows]
 
     def memories_by_ids(self, ids):
@@ -282,26 +259,20 @@ class ServerStore(Store):
         wanted = [memory_id for memory_id in dict.fromkeys(ids) if memory_id]
         if not wanted:
             return {}
-        connection = self._open_existing()
-        if connection is None:
-            return {}
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return {}
             marks = ", ".join("?" for _ in wanted)
             rows = connection.execute(f"SELECT * FROM memory WHERE id IN ({marks})", wanted).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return {row["id"]: hit_from_row(row, commits[row["id"]]) for row in rows}
 
     def embedding_state(self):
         """The active embedder and its collection, or None before the first one."""
-        connection = self._open_existing()
-        if connection is None:
-            return None
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return None
             row = connection.execute("SELECT * FROM embedding_state WHERE id = 1").fetchone()
-        finally:
-            connection.close()
         if row is None:
             return None
         return {name: row[name] for name in (*STATE_FIELDS, "activated_at")}
@@ -414,10 +385,9 @@ class ServerStore(Store):
 
     def token_for_secret(self, secret):
         """The active token with this secret, or None. A token whose parent is revoked is not active."""
-        connection = self._open_existing()
-        if connection is None:
-            return None
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return None
             row = connection.execute(
                 """
                 SELECT t.* FROM token t LEFT JOIN token p ON p.id = t.parent_id
@@ -426,16 +396,13 @@ class ServerStore(Store):
                 """,
                 (auth.hash_secret(secret),),
             ).fetchone()
-        finally:
-            connection.close()
         return None if row is None else dict(row)
 
     def list_tokens(self):
         """Every token, oldest first, without hashes."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(
                 """
                 SELECT id, parent_id, label, person, org, team, allowed_orgs, allowed_teams,
@@ -443,15 +410,10 @@ class ServerStore(Store):
                 FROM token ORDER BY created_at, id
                 """
             ).fetchall()
-        finally:
-            connection.close()
         return [dict(row) for row in rows]
 
     def count_active_tokens(self):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute("SELECT count(*) FROM token WHERE revoked_at IS NULL").fetchone()[0]
-        finally:
-            connection.close()
