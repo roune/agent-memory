@@ -459,14 +459,14 @@ A Member or Reader gets 403, with a button to sign in with another account.
 
 | Page | |
 | --- | --- |
-| Members | Each person's role, teams, how they joined (invited or joined), status, last sign-in and active tokens. Filters by role and team, and a CSV export. Invite an email under a person name, role and team; no mail is sent, so tell them to sign in. Change the role or team of one person, or of everyone ticked. Sign out everywhere: revoke their tokens and end their sessions, and keep them a member. Reconnect sign-in: the panel's `member rebind`. Remove: sign them out everywhere, and refuse their sign-in until they're invited again. |
+| Members | Each person's role, teams, how they joined (invited or joined), status, last sign-in and active tokens. Filters by role and team, and a CSV export. Invite an email under a person name, role and team; no mail is sent, so tell them to sign in. Change the role or team of one person, or of everyone ticked. Sign out everywhere: revoke their tokens, end their sessions, spend any sign-in code they haven't exchanged yet, and keep them a member. Reconnect sign-in: the panel's `member rebind`. Remove: sign them out everywhere, and refuse their sign-in until they're invited again. |
 | Sign-in | Owners only. The provider from the server's environment, read-only, and the [sign-in settings](#sign-in-settings). Group mappings are one per line: `group, role, team`, where the role and the team may be left out. A value that doesn't check saves nothing. |
 | Audit log | The newest 500 entries, with filters on what, who and on what, and a CSV export of every match. The log keeps a year. |
 
 **Who may do what:**
 
 - Owners manage everyone but the first owner, and change the sign-in settings.
-- Admins manage Members and Readers, and may make someone only a Member or a Reader. They see the audit log.
+- Admins manage Members and Readers, and may make someone only a Member or a Reader. They can't pass on a removed owner's or admin's email. They see the audit log.
 - Nobody can demote, remove or rebind the first owner from the panel, nor change their team. Only the host can: `owner remove`, then the panel.
 
 Every change goes to the audit log, under the person who made it. The CSV exports put `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return, so a spreadsheet doesn't run it as a formula.

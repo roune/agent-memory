@@ -380,6 +380,8 @@ def invite(store, email, person, role, team, actor="host", provisioning="invited
     <name>@removed.invalid. The first owner's role is changed only on the host.
     """
     email = clean_email(email)
+    if email.endswith(".invalid"):
+        raise ValueError(f"{email} can't be invited: .invalid addresses are kept for removed members")
     person = check_person(person)
     role = check_role(role)
     team = _check_team(team)
@@ -561,6 +563,8 @@ def change(store, person, role=None, team=None, actor="host"):
 
 
 def _sign_out(store, connection, person):
+    # A code not yet exchanged would otherwise give a token after the sign-out.
+    connection.execute("DELETE FROM oauth_code WHERE person = ? AND used_at IS NULL", (person,))
     ids = [
         row["id"]
         for row in connection.execute("SELECT id FROM token WHERE person = ? AND revoked_at IS NULL", (person,))

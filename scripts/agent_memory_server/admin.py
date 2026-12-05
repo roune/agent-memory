@@ -315,9 +315,14 @@ def routes(settings, store, provider):
                 role = one(form, "role")
                 if not may_give(actor, role):
                     raise Refusal(f"only an owner can make someone an {role}", status=403)
-                existing = await run_in_threadpool(members.member_by_person, store, one(form, "person"))
-                if existing is not None and not may_manage(actor, existing):
-                    raise Refusal(f"you can't change {existing.person}", status=403)
+                # The name's member, and the email's: inviting a removed member's email under
+                # another name changes their record too (members.invite).
+                for existing in (
+                    await run_in_threadpool(members.member_by_person, store, one(form, "person")),
+                    await run_in_threadpool(members.member_by_email, store, one(form, "email")),
+                ):
+                    if existing is not None and not may_manage(actor, existing):
+                        raise Refusal(f"you can't change {existing.person}", status=403)
                 await run_in_threadpool(
                     lambda: members.invite(store, one(form, "email"), one(form, "person"), role, one(form, "team"), actor=actor.person)
                 )

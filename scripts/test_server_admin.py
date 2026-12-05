@@ -11,6 +11,7 @@ import re
 import sqlite3
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from agent_memory_server import members
+from agent_memory_server import auth, members
 from test_server_oauth import HAVE_SERVER, LOOPBACK, PUBLIC, OAuthCase, query_of
 
 if HAVE_SERVER:
@@ -163,6 +164,31 @@ class PermissionTest(AdminCase):
         self.client.cookies.clear()
         self.assertEqual(self.post("/admin/members/change", form="x", person="alice", role="reader").status_code, 403)
 
+    def test_an_admin_cant_take_a_removed_owners_or_admins_email(self):
+        members.remove(self.store, "olga", actor="miguel")
+        members.remove(self.store, "ada", actor="miguel")
+        self.panel_sign_in("ana")
+        for email, person in (("olga@acme.test", "olga2"), ("ada@acme.test", "ada2")):
+            with self.subTest(email=email):
+                response = self.post("/admin/members/invite", email=email, person=person, role="member", team="Platform")
+                self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual((self.member("olga").email, self.member("ada").email), ("olga@acme.test", "ada@acme.test"))
+        self.assertIsNone(self.member("olga2"))
+        # A removed Member's email is the admin's to pass on.
+        members.remove(self.store, "alice", actor="miguel")
+        response = self.post("/admin/members/invite", email="alice@acme.test", person="alice2", role="member", team="Platform")
+        self.assertEqual(response.status_code, 302, response.text)
+
+    def test_a_bulk_change_that_includes_an_owner_changes_nobody(self):
+        self.panel_sign_in("ana")
+        response = self.post("/admin/members/change", person=["alice", "olga"], role="reader")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual((self.member("alice").role, self.member("olga").role), ("member", "owner"))
+
+    def test_a_form_value_that_isnt_ascii_is_refused(self):
+        self.panel_sign_in("miguel")
+        self.assertEqual(self.post("/admin/members/change", form="é", person="alice", role="reader").status_code, 403)
+
     def test_a_demotion_applies_at_the_next_request(self):
         self.panel_sign_in("ana")
         self.assertEqual(self.client.get("/admin/members").status_code, 200)
@@ -193,6 +219,18 @@ class MemberActionTest(AdminCase):
         self.assertEqual(self.client.get("/v1/whoami", headers={"Authorization": f"Bearer {token}"}).status_code, 401)
         self.assertFalse(self.sql("SELECT 1 FROM browser_session WHERE person = 'alice' AND ended_at IS NULL"))
         self.code(self.sign_in())
+
+    def test_sign_out_everywhere_spends_a_code_not_yet_exchanged(self):
+        code = self.code(self.sign_in())
+        self.panel_sign_in("miguel")
+        self.assertEqual(self.post("/admin/members/sign-out", person="alice").status_code, 302)
+        answer = self.exchange(code)
+        self.assertEqual((answer.status_code, answer.json()["error"]), (400, "invalid_grant"))
+        self.assertFalse(self.sql("SELECT 1 FROM token WHERE person = 'alice' AND revoked_at IS NULL"))
+
+    def test_an_invalid_address_cant_be_invited(self):
+        with self.assertRaisesRegex(ValueError, ".invalid"):
+            members.invite(self.store, "alice@removed.invalid", "zed", "member", "Platform")
 
     def test_reconnect_sign_in(self):
         self.code(self.sign_in(sub="sub-old"))
@@ -316,6 +354,29 @@ class SessionTest(AdminCase):
         self.panel_sign_in("miguel")
         self.sql("UPDATE browser_session SET last_seen_at = '2000-01-01T00:00:00+00:00'")
         self.assertIn('action="/oauth/consent"', self.client.get("/admin/members").text)
+
+    def test_a_post_from_an_idle_session_is_refused(self):
+        self.panel_sign_in("miguel")
+        form = self.form_value()
+        self.sql("UPDATE browser_session SET last_seen_at = '2000-01-01T00:00:00+00:00'")
+        self.assertEqual(self.post("/admin/members/change", form=form, person="alice", role="reader").status_code, 403)
+        self.assertEqual(self.member("alice").role, "member")
+
+    def test_a_sign_in_comes_back_to_the_page_asked_for(self):
+        back = self.panel_sign_in("miguel", path="/admin/audit")
+        self.assertEqual(back.headers["location"], PUBLIC + "/admin/audit")
+
+    def test_a_locked_database_doesnt_stop_a_page(self):
+        self.panel_sign_in("miguel")
+        # Long enough ago to be written again, not long enough to be idle.
+        self.sql("UPDATE browser_session SET last_seen_at = ?", auth.stamp(datetime.now(timezone.utc) - timedelta(minutes=5)))
+        locker = sqlite3.connect(self.store.path, isolation_level=None)
+        self.addCleanup(locker.close)
+        locker.execute("BEGIN IMMEDIATE")
+        self.addCleanup(locker.execute, "ROLLBACK")
+        with self.assertLogs("agent_memory_server", "WARNING") as logged:
+            self.assertEqual(self.client.get("/admin/members").status_code, 200)
+        self.assertIn("could not record a browser session's use", logged.output[0])
 
     def test_authorize_reuses_a_provider_sign_in_for_an_hour(self):
         self.code(self.sign_in())

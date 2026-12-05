@@ -16,7 +16,9 @@ secret, so only a page that browser loaded can post as it.
 
 import hashlib
 import hmac
+import logging
 import secrets
+import sqlite3
 from datetime import timedelta
 
 from store_core import utc_now
@@ -28,6 +30,9 @@ IDLE_FOR = timedelta(hours=1)
 REUSE_FOR = timedelta(hours=1)
 # last_seen_at is written at most this often, so a page view is rarely a write.
 SEEN_EVERY = timedelta(minutes=1)
+# How long a page view waits for the write lock to record a use; then it goes on without.
+SEEN_WAIT_MS = 250
+log = logging.getLogger("agent_memory_server")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS browser_session (
@@ -53,7 +58,11 @@ def form_value(cookie):
 
 
 def form_ok(cookie, value):
-    return bool(cookie) and isinstance(value, str) and hmac.compare_digest(form_value(cookie), value)
+    return (
+        bool(cookie)
+        and isinstance(value, str)
+        and hmac.compare_digest(form_value(cookie).encode("utf-8"), value.encode("utf-8", "replace"))
+    )
 
 
 def create(store, person):
@@ -106,16 +115,26 @@ def find(store, cookie):
 
 
 def seen(store, session):
-    """Record a use of the panel, at most once per SEEN_EVERY."""
+    """Record a use of the panel, at most once per SEEN_EVERY.
+
+    It waits at most SEEN_WAIT_MS for the write lock. A use it can't record
+    is logged, and the page is shown anyway: at worst the session looks idle
+    an hour after its last recorded use.
+    """
     now = _now()
     if auth.parse_time(session["last_seen_at"]) > now - SEEN_EVERY:
         return
-    store._transaction(
-        lambda connection: connection.execute(
-            "UPDATE browser_session SET last_seen_at = ? WHERE hash = ?", (auth.stamp(now), session["hash"])
-        ),
-        "could not record the session's use",
-    )
+    connection = None
+    try:
+        connection = store._open()
+        connection.execute(f"PRAGMA busy_timeout = {SEEN_WAIT_MS}")
+        with connection:
+            connection.execute("UPDATE browser_session SET last_seen_at = ? WHERE hash = ?", (auth.stamp(now), session["hash"]))
+    except sqlite3.Error as error:
+        log.warning("could not record a browser session's use: %s", error)
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def end(store, cookie):
