@@ -309,18 +309,26 @@ class Tools:
             all_failed(failed, "search")
         per_server = [[{**hit, "server": name} for hit in found.get("results") or []] for name, _url, (_c, found) in answers]
         collections = {collection for _name, _url, (collection, _found) in answers}
-        if len(collections) == 1 and None not in collections:
-            # One embedder everywhere: the scores compare.
+        # Servers older than v0.4.0 omit search_mode and return cosine scores (0..1),
+        # which must not be compared directly against RRF scores (<= 2/(k+1)).
+        modes = {found.get("search_mode") or "dense" for _name, _url, (_c, found) in answers}
+        notices = [
+            {"server": name, "notice": found["notice"]}
+            for name, _url, (_c, found) in answers
+            if found.get("notice")
+        ]
+        if len(collections) == 1 and None not in collections and len(modes) == 1:
+            # One embedder and search mode everywhere: the scores compare.
             merged = sorted((hit for hits in per_server for hit in hits), key=lambda hit: -float(hit.get("score") or 0))
         else:
-            # Different embedders: their scores don't compare, so take each server's best in turn.
+            # Different embedders or search modes: their scores don't compare, so take each server's best in turn.
             merged = [hit for rank in zip_longest_hits(per_server) for hit in rank]
         merged = store_core.supersedes_first(
             merged,
             key=lambda hit: (hit["server"], hit["document_id"]),
             newer=lambda hit: (hit["server"], hit["superseded_by"]) if hit.get("superseded_by") else None,
         )[:limit]
-        return {
+        result = {
             "query": query.strip(),
             "filter": filters,
             "results": merged,
@@ -329,6 +337,9 @@ class Tools:
             "servers": [name for name, _url in servers],
             "unavailable": failed,
         }
+        if notices:
+            result["notices"] = notices
+        return result
 
     def get(self, arguments):
         document_id = arguments.get("document_id")

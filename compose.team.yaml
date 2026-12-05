@@ -45,6 +45,7 @@ services:
       AGENT_MEMORY_EMBEDDER: ${AGENT_MEMORY_EMBEDDER:-fastembed}
       AGENT_MEMORY_EMBED_MODEL: ${AGENT_MEMORY_EMBED_MODEL:-BAAI/bge-small-en-v1.5}
       AGENT_MEMORY_QDRANT_API_KEY: ${AGENT_MEMORY_QDRANT_API_KEY:-}
+      AGENT_MEMORY_FTS_FALLBACK: ${AGENT_MEMORY_FTS_FALLBACK:-on}
       # Sign-in with the organization's own provider, off while
       # AGENT_MEMORY_OIDC_ISSUER is empty (docs/deploy.md, "Sign-in with
       # Google" and "Sign-in with Okta"). The app's secret is never in the

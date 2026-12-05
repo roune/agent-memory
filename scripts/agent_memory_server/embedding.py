@@ -77,25 +77,44 @@ def ensure_collection(qdrant, description):
     return created
 
 
+def chunked_points_for(doc_chunks, vectors, description):
+    """Build Qdrant points for [(document, [chunk_text, ...]), ...] and their flat vectors."""
+    total_chunks = sum(len(chunks) for _doc, chunks in doc_chunks)
+    if len(vectors) != total_chunks:
+        raise EmbedderError(f"{total_chunks} chunks but {len(vectors)} vectors")
+    points = []
+    offset = 0
+    for document, chunks in doc_chunks:
+        count = len(chunks)
+        for index, chunk in enumerate(chunks):
+            vector = vectors[offset]
+            offset += 1
+            if len(vector) != description["dimension"]:
+                raise EmbedderError(
+                    f"{document['id']} got a vector of length {len(vector)}, expected {description['dimension']}"
+                )
+            points.append(
+                {
+                    "id": memory_points.point_id(document["id"], index),
+                    "vector": list(vector),
+                    "payload": memory_points.payload_for(
+                        document,
+                        description["model"],
+                        description["revision"],
+                        description["provider"],
+                        chunk_index=index,
+                        chunk_count=count,
+                        chunk_text_value=chunk,
+                    ),
+                }
+            )
+    return points
+
+
 def points_for(documents, vectors, description):
     if len(vectors) != len(documents):
         raise EmbedderError(f"{len(documents)} documents but {len(vectors)} vectors")
-    points = []
-    for document, vector in zip(documents, vectors):
-        if len(vector) != description["dimension"]:
-            raise EmbedderError(
-                f"{document['id']} got a vector of length {len(vector)}, expected {description['dimension']}"
-            )
-        points.append(
-            {
-                "id": memory_points.point_id(document["id"]),
-                "vector": list(vector),
-                "payload": memory_points.payload_for(
-                    document, description["model"], description["revision"], description["provider"]
-                ),
-            }
-        )
-    return points
+    return chunked_points_for([(doc, [doc["text"]]) for doc in documents], vectors, description)
 
 
 class Embedding:
@@ -166,10 +185,26 @@ class Embedding:
             if not documents or seen.issuperset(pairs):
                 return done
             seen.update(pairs)
+            doc_chunks = [(document, memory_points.chunk_text(document["text"])) for document in documents]
+            previous_counts = self.store.chunk_counts_for(self.collection, [document["id"] for document in documents])
+            chunk_texts = [chunk for _doc, chunks in doc_chunks for chunk in chunks]
             with self._model_lock:
-                vectors = self.embedder.embed_documents([document["text"] for document in documents])
-            self.qdrant.upsert(self.collection, points_for(documents, vectors, self.description))
-            self.store.mark_embedded_in(self.collection, pairs)
+                vectors = self.embedder.embed_documents(chunk_texts)
+            points = chunked_points_for(doc_chunks, vectors, self.description)
+            # Upsert first so deterministic chunk IDs overwrite in place with no visibility or crash gap,
+            # then delete any stale tail chunk IDs if a re-embedded note shrank.
+            self.qdrant.upsert(self.collection, points)
+            stale_ids = [
+                memory_points.point_id(document["id"], index)
+                for document, chunks in doc_chunks
+                for index in range(len(chunks), previous_counts.get(document["id"], 0))
+            ]
+            if stale_ids:
+                self.qdrant.delete_points(self.collection, stale_ids)
+            self.store.mark_embedded_in(
+                self.collection,
+                [(document["id"], document["updated_at"], len(chunks)) for document, chunks in doc_chunks],
+            )
             done += len(documents)
         return done
 
