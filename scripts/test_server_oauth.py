@@ -205,6 +205,21 @@ class FlowTest(OAuthCase):
         self.assertEqual(sent["scope"], "openid email profile")
         self.assertNotEqual(sent["code_challenge"], oauth.challenge_of(self.verifier))
 
+    def test_the_groups_scope_is_asked_for_only_with_a_groups_claim_the_provider_offers(self):
+        def scope_sent():
+            self.code(self.sign_in())
+            return self.fake.authorize_requests[-1]["scope"]
+
+        # Google: no groups scope in its discovery document, so never asked for.
+        members.set_setting(self.store, "groups_claim", "groups")
+        self.assertEqual(scope_sent(), "openid email profile")
+        # Okta lists it; it is asked for once a groups claim is set.
+        self.fake.extra_discovery["scopes_supported"] = ["openid", "email", "profile", "groups"]
+        self.provider._configuration_at = None
+        self.assertEqual(scope_sent(), "openid email profile groups")
+        members.set_setting(self.store, "groups_claim", "")
+        self.assertEqual(scope_sent(), "openid email profile")
+
     def test_the_confirmation_page_is_shown_at_every_sign_in(self):
         for _ in range(2):
             page = self.authorize()

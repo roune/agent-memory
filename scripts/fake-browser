@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""A scripted browser, for tests only: CI's end-to-end sign-in. Standard library only.
+
+    fake-browser <url>
+
+It opens the URL and goes where a person signing in would: it follows
+redirects and meta refreshes, keeps cookies (Secure ones too, as a browser
+does on a loopback address), and sends the sign-in forms (those posting to
+/oauth/consent) with their primary button, so Continue, Sign in and Allow.
+It sends no other form, so it stops on the page the sign-in ends at: the
+CLI's loopback page, or the panel page asked for. It prints each address's
+path and that last page's title, and exits 1 on an error page.
+
+Set it as BROWSER, and Python's webbrowser opens it for agent-memory login.
+"""
+
+import html
+import http.client
+import re
+import sys
+from html.parser import HTMLParser
+from urllib.parse import urlencode, urljoin, urlsplit
+
+MAX_STEPS = 20
+SIGN_IN_FORM = "/oauth/consent"
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.title = ""
+        self.refresh = None
+        self.forms = []
+        self._form = None
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta" and (attrs.get("http-equiv") or "").lower() == "refresh":
+            found = re.search(r"url=(.+)$", attrs.get("content") or "", re.IGNORECASE)
+            if found:
+                self.refresh = found.group(1).strip()
+        elif tag == "form":
+            self._form = {"action": attrs.get("action") or "", "method": (attrs.get("method") or "get").lower(), "fields": [], "buttons": []}
+            self.forms.append(self._form)
+        elif self._form is not None and tag == "input" and attrs.get("name") and (attrs.get("type") or "text") == "hidden":
+            self._form["fields"].append((attrs["name"], attrs.get("value") or ""))
+        elif self._form is not None and tag == "button":
+            self._form["buttons"].append(attrs)
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        elif tag == "form":
+            self._form = None
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+
+
+class Browser:
+    def __init__(self):
+        self.cookies = {}
+
+    def fetch(self, method, url, body=None, origin=None):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            raise SystemExit(f"fake-browser: won't open {parts.scheme}: addresses")
+        place = (parts.hostname, parts.port)
+        connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(
+            parts.hostname, parts.port, timeout=30
+        )
+        headers = {"Accept": "text/html"}
+        jar = self.cookies.get(place, {})
+        if jar:
+            headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in jar.items())
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if origin:
+            headers["Origin"] = origin
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        connection.request(method, target, body=body, headers=headers)
+        response = connection.getresponse()
+        for line in response.headers.get_all("Set-Cookie") or []:
+            pair, _, attributes = line.partition(";")
+            name, _, value = pair.strip().partition("=")
+            ending = re.search(r"max-age=(-?\d+)", attributes, re.IGNORECASE)
+            if ending and int(ending.group(1)) <= 0 or "1970" in attributes:
+                self.cookies.setdefault(place, {}).pop(name, None)
+            else:
+                self.cookies.setdefault(place, {})[name] = value
+        text = response.read().decode("utf-8", "replace")
+        connection.close()
+        return response.status, response.headers, text
+
+
+def origin_of(url):
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def visible_text(text):
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text))).strip()
+
+
+def run(url):
+    browser = Browser()
+    method, body, origin = "GET", None, None
+    for _ in range(MAX_STEPS):
+        print(f"fake-browser: {method} {origin_of(url)}{urlsplit(url).path}", file=sys.stderr)
+        status, headers, text = browser.fetch(method, url, body, origin)
+        method, body, origin = "GET", None, None
+        if status in (301, 302, 303, 307):
+            url = urljoin(url, headers["Location"])
+            continue
+        if status >= 400:
+            print(f"fake-browser: {status} at {urlsplit(url).path}: {visible_text(text)[:500]}", file=sys.stderr)
+            return 1
+        page = Page()
+        page.feed(text)
+        if page.refresh:
+            url = urljoin(url, page.refresh)
+            continue
+        form = next((form for form in page.forms if form["action"] == SIGN_IN_FORM and form["method"] == "post"), None)
+        if form is None:
+            print(f"{urlsplit(url).path}\t{page.title.strip()}")
+            return 0
+        button = next((b for b in form["buttons"] if "primary" in (b.get("class") or "").split()), None)
+        fields = list(form["fields"])
+        if button and button.get("name"):
+            fields.append((button["name"], button.get("value") or ""))
+        origin = origin_of(url)
+        url, method, body = urljoin(url, form["action"]), "POST", urlencode(fields)
+    print("fake-browser: too many steps", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: fake-browser <url>")
+    sys.exit(run(sys.argv[1]))

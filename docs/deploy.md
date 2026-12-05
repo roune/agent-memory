@@ -337,6 +337,68 @@ docker compose -f compose.team.yaml exec server agent-memory-server token revoke
 
 Send the token to its person by a private channel. `migrate` needs a separate admin token; see [server.md](server.md#auth-and-tokens).
 
+### Sign-in with the organization's provider
+
+Instead of an admin minting each token, people can sign in with the organization's own Google Workspace or Okta, through the browser. Hand-made tokens keep working beside it. Nothing in the image belongs to anyone else's provider: you register your own app, and its secret stays on this host. [server.md](server.md#sign-in) has the details.
+
+1. **Register an app** with the provider, as in [Sign-in with Google](#sign-in-with-google) or [Sign-in with Okta](#sign-in-with-okta). Its redirect URI is the server's public URL followed by `/oauth/callback`, such as `https://memory.acme.internal/oauth/callback`.
+2. **Save its client secret** in a file next to `compose.team.yaml`, owned by the user in `AGENT_MEMORY_UID`. Paste the secret, then press Ctrl-D, so it stays out of the shell's history:
+
+   ```
+   (umask 077 && cat > oidc_client_secret)
+   ```
+
+3. **Add the settings to `.env`**, then start the server again:
+
+   ```
+   AGENT_MEMORY_PUBLIC_URL=https://memory.acme.internal
+   AGENT_MEMORY_OIDC_ISSUER=https://accounts.google.com
+   AGENT_MEMORY_OIDC_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
+   AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH=./oidc_client_secret
+   ```
+
+   ```
+   docker compose -f compose.team.yaml up -d
+   ```
+
+   - `AGENT_MEMORY_PUBLIC_URL` is the https address people use, with no path. Its host joins the allowed hosts.
+   - `AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH` is the file's path on this host, never the secret. Compose mounts it as a secret at `/run/secrets/oidc_client_secret`, and the server reads it from there. Without it, the secret is `/dev/null`, which a server without sign-in never reads.
+   - If a setting is missing or wrong, the server doesn't start, and `docker compose -f compose.team.yaml logs server` names the problem.
+4. **Add the first owner** on the host, before anyone signs in. Their first sign-in completes it, and their org becomes the server's:
+
+   ```
+   docker compose -f compose.team.yaml exec server agent-memory-server owner add \
+     --email miguel@acme.com --person miguel --org acme --team platform
+   ```
+
+5. **Choose who gets in.** The first owner opens `https://memory.acme.internal/admin`, signs in, and goes to the panel's Sign-in page. By default only the owners get in. Invite people on the Members page, or choose Automatic and list the domains, and set the default role, team and lifetime. See [server.md](server.md#sign-in-settings).
+6. **Sign in from each laptop**, with `agent-memory connect --url https://memory.acme.internal --sign-in` (see [On each laptop](#on-each-laptop)). Later, `agent-memory login` renews the token.
+
+**How long a token lasts.** The default lifetime is 30 days, and an owner changes it on the Sign-in page. Each person can choose another with `--lifetime`, up to `never`. There is no maximum, so a token may never end. Removing someone in the panel is how their access ends: it revokes every token and session they hold at once. Removing them in Google or Okta only stops their next sign-in. The panel's Tokens page shows each token's age and last use.
+
+### Sign-in with Google
+
+For a Google Workspace organization, in the [Google Cloud console](https://console.cloud.google.com/), in a project the organization owns:
+
+1. Under **Google Auth Platform** (**OAuth consent screen** in older consoles), set the audience to **Internal**, so only the Workspace's own accounts can sign in.
+2. Under **Clients**, create an OAuth client of type **Web application**. Add the redirect URI, `https://memory.acme.internal/oauth/callback`, under **Authorized redirect URIs**. It needs no JavaScript origins.
+3. Copy the client ID into `AGENT_MEMORY_OIDC_CLIENT_ID`, and the client secret into `oidc_client_secret`.
+
+The issuer is `https://accounts.google.com`. The server asks for `openid email profile`, which need no review by Google. Google sends no groups, so roles and teams are set on the Members page. On the Sign-in page, set the domains to the Workspace's: for Google the server checks the `hd` claim, which only a Workspace account carries.
+
+### Sign-in with Okta
+
+In the Okta Admin Console:
+
+1. Go to **Applications**, then **Create App Integration**. Choose **OIDC - OpenID Connect**, then **Web Application**.
+2. Keep the **Authorization Code** grant. Set the **Sign-in redirect URI** to `https://memory.acme.internal/oauth/callback`, and leave the sign-out redirect empty.
+3. Under **Assignments**, give it the people or groups who may use agent-memory.
+4. Copy the client ID into `AGENT_MEMORY_OIDC_CLIENT_ID`, and the client secret into `oidc_client_secret`.
+
+The issuer is the organization's Okta URL, such as `https://acme.okta.com`. A custom authorization server's issuer, such as `https://acme.okta.com/oauth2/default`, works as well. Either way it must match the `issuer` in its discovery document exactly. The server asks for `openid email profile`.
+
+To set roles and teams from Okta groups, open the app's **Sign On** tab. Under **OpenID Connect ID Token**, set a **Groups claim filter** named `groups`, such as "Starts with" `agent-memory-`. Then, on the panel's Sign-in page, set the groups claim to `groups`, and map each group to a role, a team or both. With a groups claim set, the server also asks for the `groups` scope, which Okta needs before it sends them.
+
 ### On each laptop
 
 ```

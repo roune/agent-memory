@@ -9,6 +9,9 @@
 #   docker compose -f compose.team.yaml pull
 #   docker compose -f compose.team.yaml up -d
 #
+# For sign-in with Google or Okta, see "Sign-in with the organization's
+# provider" in docs/deploy.md.
+#
 # Qdrant has no ports: only the server reaches it, on the compose network.
 
 services:
@@ -42,6 +45,16 @@ services:
       AGENT_MEMORY_EMBEDDER: ${AGENT_MEMORY_EMBEDDER:-fastembed}
       AGENT_MEMORY_EMBED_MODEL: ${AGENT_MEMORY_EMBED_MODEL:-BAAI/bge-small-en-v1.5}
       AGENT_MEMORY_QDRANT_API_KEY: ${AGENT_MEMORY_QDRANT_API_KEY:-}
+      # Sign-in with the organization's own provider, off while
+      # AGENT_MEMORY_OIDC_ISSUER is empty (docs/deploy.md, "Sign-in with
+      # Google" and "Sign-in with Okta"). The app's secret is never in the
+      # environment: the server reads it from the compose secret below.
+      AGENT_MEMORY_PUBLIC_URL: ${AGENT_MEMORY_PUBLIC_URL:-}
+      AGENT_MEMORY_OIDC_ISSUER: ${AGENT_MEMORY_OIDC_ISSUER:-}
+      AGENT_MEMORY_OIDC_CLIENT_ID: ${AGENT_MEMORY_OIDC_CLIENT_ID:-}
+      AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+    secrets:
+      - oidc_client_secret
     ports:
       # Loopback, for a reverse proxy on this host. Set AGENT_MEMORY_BIND to
       # publish on another address, and only behind TLS: tokens are sent on
@@ -50,3 +63,11 @@ services:
       - "${AGENT_MEMORY_BIND:-127.0.0.1}:${AGENT_MEMORY_PORT:-8765}:8765"
     volumes:
       - ./data/server:/data
+
+secrets:
+  oidc_client_secret:
+    # The provider app's secret, in a file on this host that you create, owned
+    # by AGENT_MEMORY_UID with mode 0600. Name its path in .env as
+    # AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH=./oidc_client_secret: the path, never
+    # the secret. Without sign-in it is /dev/null, which the server never reads.
+    file: ${AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH:-/dev/null}

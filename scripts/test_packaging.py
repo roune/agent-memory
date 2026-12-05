@@ -690,6 +690,19 @@ class ComposeFilesTest(unittest.TestCase):
         qdrant = text.split("\n  qdrant:\n", 1)[1].split("\n  server:\n")[0]
         self.assertNotIn("ports:", qdrant)
 
+    def test_compose_team_yaml_passes_sign_in_and_reads_the_secret_from_a_file(self):
+        text = (ROOT / "compose.team.yaml").read_text()
+        server = self.service("compose.team.yaml", "server")
+        for name in ("AGENT_MEMORY_PUBLIC_URL", "AGENT_MEMORY_OIDC_ISSUER", "AGENT_MEMORY_OIDC_CLIENT_ID"):
+            self.assertIn(f"{name}: ${{{name}:-}}", server)
+        self.assertIn("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret", server)
+        self.assertIn("    secrets:\n      - oidc_client_secret\n", server)
+        # The secret comes from a file on the host, never from the environment;
+        # without sign-in that file is /dev/null, so an existing team server starts as before.
+        self.assertIn("\nsecrets:\n  oidc_client_secret:\n", text)
+        self.assertIn("file: ${AGENT_MEMORY_OIDC_CLIENT_SECRET_PATH:-/dev/null}", text)
+        self.assertNotRegex(text, r"AGENT_MEMORY_OIDC_CLIENT_SECRET:")
+
 
 if __name__ == "__main__":
     unittest.main()
