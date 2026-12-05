@@ -202,10 +202,13 @@ class FakeProvider:
         }
         self.published = ["k1", "e1"]
         self.discovery_issuer = issuer
+        # More discovery fields, for a test.
+        self.extra_discovery = {}
         self.auth_methods = ["client_secret_basic", "client_secret_post"]
         self.fetched = []
         self.codes = {}
         self.token_requests = []
+        self.authorize_requests = []
 
     def add_key(self, kid, algorithm="RS256"):
         from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -232,6 +235,7 @@ class FakeProvider:
                 "jwks_uri": f"{self.issuer}/jwks",
                 "token_endpoint_auth_methods_supported": list(self.auth_methods),
                 "id_token_signing_alg_values_supported": ["RS256", "ES256"],
+                **self.extra_discovery,
             }
         if url == f"{self.issuer}/jwks":
             return {"keys": [self._jwk(kid) for kid in self.published]}
@@ -256,9 +260,39 @@ class FakeProvider:
         if (client_id, secret) != (self.client_id, self.client_secret):
             raise ProviderError(f"{self.issuer}/token answered 401: invalid_client")
         grant = self.codes.pop(fields.get("code"), None)
-        if grant is None or grant["verifier"] != fields.get("code_verifier") or grant["redirect_uri"] != fields.get("redirect_uri"):
+        verifier = fields.get("code_verifier") or ""
+        if grant is not None and "challenge" in grant:
+            digest = __import__("hashlib").sha256(verifier.encode("ascii")).digest()
+            proved = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii") == grant["challenge"]
+        else:
+            proved = grant is not None and grant["verifier"] == verifier
+        if grant is None or not proved or grant["redirect_uri"] != fields.get("redirect_uri"):
             raise ProviderError(f"{self.issuer}/token answered 400: invalid_grant")
         return {"access_token": "provider-access", "token_type": "Bearer", "id_token": grant["id_token"]}
+
+    def authorize(self, url, iss=True, **claims):
+        """Play the provider's /authorize for the server's redirect URL: sign in, and answer the callback URL.
+
+        claims change the ID token (its nonce is the one the server sent).
+        iss=False leaves iss off the answer; a string sends that iss.
+        """
+        from urllib.parse import parse_qs, urlencode, urlsplit
+
+        parts = urlsplit(url)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == f"{self.issuer}/authorize", url
+        query = {name: values[0] for name, values in parse_qs(parts.query).items()}
+        assert query["client_id"] == self.client_id and query["code_challenge_method"] == "S256", query
+        self.authorize_requests.append(query)
+        code = f"provider-code-{len(self.authorize_requests)}"
+        self.codes[code] = {
+            "challenge": query["code_challenge"],
+            "redirect_uri": query["redirect_uri"],
+            "id_token": self.id_token(**{"nonce": query["nonce"], **claims}),
+        }
+        answer = {"code": code, "state": query["state"]}
+        if iss:
+            answer["iss"] = self.issuer if iss is True else iss
+        return query["redirect_uri"] + "?" + urlencode(answer)
 
     def grant(self, code, verifier, redirect_uri, id_token):
         """Make code redeemable once for id_token, as the provider's /authorize would."""

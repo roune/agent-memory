@@ -9,6 +9,8 @@
 - token: hashed bearer tokens, their scopes and identity (auth.py).
 - member, signin_identity, signin_setting and audit: the people who sign in
   with the organization's provider, and the rules (members.py).
+- oauth_pending and oauth_code: sign-ins in progress and authorization
+  codes (oauth_store.py).
 
 Standard library only.
 """
@@ -34,7 +36,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth, members
+from agent_memory_server import auth, members, oauth_store
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -67,7 +69,7 @@ def later_than(stamp, previous):
 
 
 class ServerStore(Store):
-    EXTRA_SCHEMA = members.SCHEMA
+    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA
 
     def _transaction(self, work, message):
         try:

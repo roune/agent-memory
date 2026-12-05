@@ -1,0 +1,502 @@
+"""The authorization endpoints, for the built-in CLI client (docs/sso-plan.md, S2b). Needs the server extra.
+
+The server is an OAuth 2.1 authorization server for itself. It sends people
+to the organization's provider to sign in, applies members.admit, and issues
+its own am_ tokens. The only client here is agent-memory-cli, the public
+client `agent-memory login` uses; S3a adds MCP clients.
+
+  GET  /.well-known/oauth-authorization-server   RFC 8414 metadata
+  GET  /.well-known/oauth-protected-resource     RFC 9728, for the whole server
+  GET  /oauth/authorize   checks the request, shows the confirmation page
+  POST /oauth/consent     Continue: to the provider, with __Host-am_signin
+  GET  /oauth/callback    the provider's answer: checks, admit, a code to the client
+  GET  /oauth/code        the redirect URI for login --no-browser; the code
+                          itself is shown by the page that ends the sign-in
+  POST /oauth/token       the code and its PKCE verifier, for an am_ token
+  POST /oauth/revoke      RFC 7009, from a public client with no secret
+
+They are the server's own handlers rather than the MCP SDK's: the SDK matches
+redirect URIs exactly (a loopback port must be free), drops the token
+request's resource, has no iss on its redirects, and asks a revoke for a
+client secret.
+
+Every redirect back to the client carries iss (RFC 9207). Errors before the
+redirect URI is known are an HTML page, never a redirect. The consent form's
+answers move on by pages.forward(), not a redirect (see pages.py).
+"""
+
+import logging
+import re
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from agent_memory_server import auth, members, oauth_store, oidc, pages
+
+log = logging.getLogger("agent_memory_server")
+
+CLI_CLIENT = "agent-memory-cli"
+CLI_SCOPES = ("read", "write")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+LOOPBACK_PATH = "/callback"
+SIGNIN_COOKIE = "__Host-am_signin"
+PROVIDER_SCOPES = "openid email profile"
+CALLBACK_PATH = "/oauth/callback"
+CODE_PATH = "/oauth/code"
+LOGIN_LABEL = "agent-memory login"
+MAX_FORM = 16 * 1024
+# The longest client state and redirect URI /oauth/authorize keeps.
+MAX_STATE = 512
+MAX_REDIRECT = 512
+_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43,128}")
+_ONE_OF_EACH = (
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "code_challenge",
+    "code_challenge_method",
+    "state",
+    "scope",
+    "resource",
+    "lifetime",
+)
+
+# For BrowserRules: these take any Origin (they use no cookie), and these take form posts.
+ANY_ORIGIN_PATHS = frozenset(
+    {
+        "/oauth/token",
+        "/oauth/revoke",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+    }
+)
+FORM_PATHS = frozenset({"/oauth/token", "/oauth/revoke", "/oauth/consent"})
+
+
+class OAuthError(Exception):
+    """An answer from /oauth/token or /oauth/revoke, as RFC 6749 section 5.2 JSON."""
+
+    def __init__(self, error, description, status=400):
+        super().__init__(description)
+        self.error = error
+        self.status = status
+
+
+challenge_of = oauth_store.challenge_of
+
+
+def is_loopback_redirect(uri):
+    """http to 127.0.0.1, localhost or [::1], on any port, at /callback, with nothing else (RFC 8252)."""
+    parts = urlsplit(uri)
+    try:
+        parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and parts.hostname in LOOPBACK_HOSTS
+        and parts.path == LOOPBACK_PATH
+        and not (parts.query or parts.fragment or parts.username or parts.password)
+    )
+
+
+def with_query(uri, values):
+    joiner = "&" if urlsplit(uri).query else "?"
+    return uri + joiner + urlencode({name: value for name, value in values.items() if value is not None})
+
+
+async def read_form(request):
+    """An application/x-www-form-urlencoded body as a dict. A repeated or oversized one is invalid_request."""
+    raw = await request.body()
+    if len(raw) > MAX_FORM:
+        raise OAuthError("invalid_request", "the request body is too large")
+    try:
+        parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True, strict_parsing=False)
+    except UnicodeDecodeError:
+        raise OAuthError("invalid_request", "the body must be UTF-8") from None
+    repeated = sorted(name for name, values in parsed.items() if len(values) > 1)
+    if repeated:
+        raise OAuthError("invalid_request", f"{', '.join(repeated)} may appear only once")
+    return {name: values[0] for name, values in parsed.items()}
+
+
+def _day(stamp_text):
+    moment = auth.parse_time(stamp_text)
+    return f"{moment.day} {moment:%B %Y}"
+
+
+def _oauth_answer(error):
+    headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+    if error.status == 401:
+        headers["WWW-Authenticate"] = 'Basic realm="agent-memory"'
+    return JSONResponse({"error": error.error, "error_description": str(error)}, status_code=error.status, headers=headers)
+
+
+def routes(settings, store, provider):
+    """The /oauth and metadata routes for this server's settings, store and oidc.Provider."""
+    issuer = settings.public_url
+    whole_server = settings.public_url
+
+    def resource_of(value):
+        """The CLI may ask only for the whole server. None for anything else."""
+        if value is None:
+            return whole_server
+        return whole_server if value.rstrip("/") == whole_server else None
+
+    def redirect_ok(uri):
+        return uri == issuer + CODE_PATH or is_loopback_redirect(uri)
+
+    def back_to_client(redirect_uri, client_state, after_form=False, **values):
+        """The answer to the client: a code, or error and error_description, with state and iss.
+
+        For login --no-browser, this server shows it, so a code never sits in
+        a URL and no link can make the paste page show its own text. After
+        the consent form, a forward page rather than a redirect.
+        """
+        if redirect_uri == issuer + CODE_PATH:
+            return paste_page(values, client_state)
+        url = with_query(redirect_uri, {**values, "state": client_state, "iss": issuer})
+        if after_form:
+            return pages.forward(url, note="Going back to agent-memory login.")
+        return pages.redirect(url)
+
+    def paste_page(values, client_state):
+        if values.get("error"):
+            return pages.page(
+                "The sign-in didn't finish",
+                f"<p>{pages.escape(values.get('error_description') or values['error'])}</p>"
+                "<p>Run agent-memory login --no-browser again.</p>",
+                status=400,
+            )
+        pasted = f"{values['code']}#{client_state}" if client_state else values["code"]
+        body = (
+            "<p>Paste this into the terminal where you just ran <code>agent-memory login</code>, "
+            "and nowhere else. It works once, for five minutes.</p>"
+            f"<p class=\"code\">{pages.escape(pasted)}</p>"
+            "<p class=\"note\">If you didn't just run agent-memory login, close this page: someone may be "
+            "trying to sign in as you.</p>"
+        )
+        return pages.page("Your sign-in code", body)
+
+    def no_redirect(title, message, status=400):
+        return pages.page(title, f"<p>{pages.escape(message)}</p>", status=status)
+
+    async def authorize(request):
+        params = request.query_params
+        if any(len(params.getlist(name)) > 1 for name in _ONE_OF_EACH):
+            return no_redirect("This sign-in can't start", "A parameter appears more than once.")
+        if params.get("client_id") != CLI_CLIENT:
+            return no_redirect("Unknown app", "This server doesn't know the app that sent you here.")
+        redirect_uri = params.get("redirect_uri")
+        if not redirect_uri or len(redirect_uri) > MAX_REDIRECT or not redirect_ok(redirect_uri):
+            return no_redirect("This sign-in can't start", "Its redirect address isn't one agent-memory login uses.")
+        client_state = params.get("state")
+        if client_state is not None and len(client_state) > MAX_STATE:
+            return no_redirect("This sign-in can't start", f"Its state is longer than {MAX_STATE} characters.")
+
+        def fail(error, description):
+            return back_to_client(redirect_uri, client_state, error=error, error_description=description)
+
+        if params.get("response_type") != "code":
+            return fail("unsupported_response_type", "only response_type=code is supported")
+        challenge = params.get("code_challenge") or ""
+        if params.get("code_challenge_method") != "S256" or not _CHALLENGE.fullmatch(challenge):
+            return fail("invalid_request", "PKCE with code_challenge_method=S256 is required")
+        resource = resource_of(params.get("resource"))
+        if resource is None:
+            return fail("invalid_target", f"agent-memory-cli may ask only for {whole_server}")
+        requested = tuple(dict.fromkeys((params.get("scope") or " ".join(CLI_SCOPES)).split()))
+        if not requested or set(requested) - set(CLI_SCOPES):
+            return fail("invalid_scope", "agent-memory-cli may ask for read and write")
+        current = await run_in_threadpool(members.settings, store)
+        lifetime = (params.get("lifetime") or current["default_lifetime"]).strip().lower()
+        try:
+            ends = auth.expires_after(auth.parse_lifetime(lifetime))
+        except ValueError as error:
+            return fail("invalid_request", str(error))
+        try:
+            await run_in_threadpool(provider.configuration)
+        except oidc.ProviderError as error:
+            log.warning("sign-in: %s", error)
+            return fail("temporarily_unavailable", "the sign-in provider can't be reached")
+        pending_id, value = await run_in_threadpool(
+            oauth_store.start, store, CLI_CLIENT, redirect_uri, client_state, challenge, resource, requested, lifetime
+        )
+        what = " and ".join(requested)
+        until = f"until {_day(ends)}" if ends else "with no end date"
+        if redirect_uri == issuer + CODE_PATH:
+            handoff = "The next page shows a code to paste into that terminal."
+        else:
+            handoff = f"It hands the sign-in back to the terminal on this computer (port {urlsplit(redirect_uri).port or 80})."
+        body = (
+            f"<p><strong>agent-memory login</strong>, on a terminal, asks to <strong>{pages.escape(what)}</strong> "
+            f"the memories on this server as the person who signs in next, {pages.escape(until)}.</p>"
+            f"<p>{pages.escape(handoff)}</p>"
+            "<p class=\"note\">If you didn't just run agent-memory login, close this page.</p>"
+            "<form method=\"post\" action=\"/oauth/consent\">"
+            f"<input type=\"hidden\" name=\"pending\" value=\"{pages.escape(pending_id)}\">"
+            f"<input type=\"hidden\" name=\"value\" value=\"{pages.escape(value)}\">"
+            "<button class=\"primary\" name=\"action\" value=\"continue\">Continue</button>"
+            "<button name=\"action\" value=\"cancel\">Cancel</button>"
+            "</form>"
+        )
+        return pages.page("Sign in to agent-memory", body)
+
+    async def consent(request):
+        if (request.headers.get("origin") or "").lower() != pages.origin(issuer).lower():
+            return no_redirect("Refused", "This form can only be sent from this server's own page.", status=403)
+        try:
+            form = await read_form(request)
+        except OAuthError as error:
+            return no_redirect("Refused", str(error), status=400)
+        pending_id, value, action = form.get("pending"), form.get("value"), form.get("action")
+        if action == "cancel":
+            row = await run_in_threadpool(oauth_store.cancel, store, pending_id, value)
+            if row is None:
+                return no_redirect("This page has expired", "Run agent-memory login again.", status=403)
+            return back_to_client(
+                row["redirect_uri"],
+                row["client_state"],
+                after_form=True,
+                error="access_denied",
+                error_description="the sign-in was cancelled",
+            )
+        if action != "continue":
+            return no_redirect("Refused", "Choose Continue or Cancel.", status=400)
+        found = await run_in_threadpool(oauth_store.confirm, store, pending_id, value)
+        if found is None:
+            return no_redirect(
+                "This page has expired", "It was already used, or is more than ten minutes old. Run agent-memory login again.", status=403
+            )
+        row, state, cookie = found
+        try:
+            configuration = await run_in_threadpool(provider.configuration)
+        except oidc.ProviderError as error:
+            log.warning("sign-in: %s", error)
+            return back_to_client(
+                row["redirect_uri"],
+                row["client_state"],
+                after_form=True,
+                error="temporarily_unavailable",
+                error_description="the sign-in provider can't be reached",
+            )
+        target = with_query(
+            configuration["authorization_endpoint"],
+            {
+                "response_type": "code",
+                "client_id": provider.client_id,
+                "redirect_uri": issuer + CALLBACK_PATH,
+                "scope": PROVIDER_SCOPES,
+                "state": state,
+                "nonce": row["nonce"],
+                "code_challenge": challenge_of(row["verifier"]),
+                "code_challenge_method": "S256",
+            },
+        )
+        response = pages.forward(target)
+        response.set_cookie(
+            SIGNIN_COOKIE,
+            cookie,
+            max_age=int(oauth_store.PENDING_FOR.total_seconds()),
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    def _clear(response):
+        response.delete_cookie(SIGNIN_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        return response
+
+    async def callback(request):
+        params = request.query_params
+        row, reason = await run_in_threadpool(oauth_store.finish, store, params.get("state"), request.cookies.get(SIGNIN_COOKIE))
+        if row is None:
+            if reason == "cookie":
+                return no_redirect(
+                    "This sign-in belongs to another browser",
+                    "It was started in another browser, or this one dropped its cookie. Run agent-memory login again, "
+                    "and finish it in the browser it opens.",
+                )
+            return no_redirect(
+                "This sign-in has expired", "It was already used, or is more than ten minutes old. Run agent-memory login again."
+            )
+
+        def fail(error, description):
+            return _clear(back_to_client(row["redirect_uri"], row["client_state"], error=error, error_description=description))
+
+        try:
+            configuration = await run_in_threadpool(provider.configuration)
+        except oidc.ProviderError as error:
+            log.warning("sign-in: %s", error)
+            return fail("temporarily_unavailable", "the sign-in provider can't be reached")
+        sent_issuer = params.get("iss")
+        if sent_issuer is not None and sent_issuer != provider.issuer:
+            return fail("access_denied", "the answer came from another issuer")
+        if sent_issuer is None and configuration.get("authorization_response_iss_parameter_supported") is True:
+            return fail("access_denied", "the provider's answer had no iss")
+        if params.get("error"):
+            refused = re.sub(r"[^a-z_]", "", params["error"].lower())[:64]
+            await run_in_threadpool(members.record, store, "", "signin_refused", "provider", {"error": refused})
+            return fail("access_denied", f"the provider answered {refused}")
+        if not params.get("code"):
+            return fail("invalid_request", "the provider sent no code")
+        try:
+            answer = await run_in_threadpool(
+                provider.exchange_code, params["code"], issuer + CALLBACK_PATH, row["verifier"], settings.client_secret()
+            )
+            claims = await run_in_threadpool(provider.verify_id_token, answer["id_token"], row["nonce"])
+            member = await run_in_threadpool(members.admit, store, claims, provider.issuer)
+        except oidc.ProviderError as error:
+            log.warning("sign-in: %s", error)
+            return fail("temporarily_unavailable", "the sign-in provider couldn't finish the sign-in; try again")
+        except oidc.InvalidToken as error:
+            log.warning("sign-in refused: %s%s", error, error.clock_note)
+            await run_in_threadpool(members.record, store, "", "signin_refused", error.reason, {"message": str(error)})
+            return fail("access_denied", str(error))
+        except members.Refused as refused:
+            return fail("access_denied", str(refused))
+        except OSError as error:
+            log.error("sign-in: can't read the client secret file: %s", error)
+            return fail("server_error", "the server can't read its client secret")
+        scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
+        if not scopes:
+            return fail("access_denied", f"a {member.role} can't {' or '.join(row['scopes'])}")
+        code = await run_in_threadpool(oauth_store.issue_code, store, row, member.person, scopes)
+        return _clear(back_to_client(row["redirect_uri"], row["client_state"], code=code))
+
+    async def code_page(request):
+        # The code is shown by the page that ends the sign-in, never read from this URL.
+        return no_redirect("No code here", "Run agent-memory login --no-browser: the sign-in it opens shows the code.")
+
+    async def token(request):
+        try:
+            form = await read_form(request)
+            if form.get("grant_type") != "authorization_code":
+                raise OAuthError("unsupported_grant_type", "only grant_type=authorization_code is supported")
+            if form.get("client_id") != CLI_CLIENT:
+                raise OAuthError("invalid_client", "unknown client", status=401)
+            if form.get("client_secret"):
+                raise OAuthError("invalid_client", "agent-memory-cli is a public client and has no secret", status=401)
+            row, reason = await run_in_threadpool(oauth_store.redeem, store, form.get("code"), form.get("code_verifier"))
+            if reason == "reused":
+                if row.get("token_id"):
+                    await run_in_threadpool(store.revoke_token, row["token_id"], "oauth")
+                raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
+            if reason == "verifier":
+                raise OAuthError("invalid_grant", "the code_verifier doesn't match the code_challenge")
+            if row is None or reason:
+                raise OAuthError("invalid_grant", "the code is unknown or has expired")
+            if row["client_id"] != form["client_id"]:
+                raise OAuthError("invalid_grant", "the code was issued to another client")
+            if form.get("redirect_uri") != row["redirect_uri"]:
+                raise OAuthError("invalid_grant", "redirect_uri differs from the authorization request's")
+            if "resource" in form and resource_of(form["resource"]) != row["resource"]:
+                raise OAuthError("invalid_target", "resource differs from the authorization request's")
+            member = await run_in_threadpool(members.member_by_person, store, row["person"])
+            if member is None or member.status != "active":
+                raise OAuthError("invalid_grant", "this person is not an active member of this server")
+            scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
+            if not scopes:
+                raise OAuthError("invalid_grant", f"a {member.role} can't {' or '.join(row['scopes'])}")
+            org = (await run_in_threadpool(members.settings, store))["org"]
+            if not org:
+                raise OAuthError("invalid_grant", "this server has no org yet; its owner runs agent-memory-server owner add")
+            expires_at = auth.expires_after(auth.parse_lifetime(row["lifetime"]))
+            token_id, secret = await run_in_threadpool(
+                lambda: store.create_token(
+                    member.person,
+                    org,
+                    member.team,
+                    scopes,
+                    allowed_teams=member.other_teams,
+                    label=LOGIN_LABEL,
+                    expires_at=expires_at,
+                    resource="/",
+                    source="signin",
+                )
+            )
+            if await run_in_threadpool(oauth_store.code_issued, store, row["hash"], token_id):
+                # Presented again while this token was being made.
+                await run_in_threadpool(store.revoke_token, token_id, "oauth")
+                raise OAuthError("invalid_grant", "this code was already used, so the token it gave is revoked")
+        except OAuthError as error:
+            return _oauth_answer(error)
+        answer = {
+            "access_token": secret,
+            "token_type": "Bearer",
+            "scope": " ".join(scopes),
+            "token_id": token_id,
+            "person": member.person,
+            "org": org,
+            "team": member.team,
+            "role": member.role,
+            "expires_at": expires_at,
+        }
+        if expires_at:
+            seconds = (auth.parse_time(expires_at) - datetime.now(timezone.utc)).total_seconds()
+            answer["expires_in"] = max(0, int(seconds))
+        return JSONResponse(answer, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    async def revoke(request):
+        try:
+            form = await read_form(request)
+            if form.get("client_id") not in (None, CLI_CLIENT):
+                raise OAuthError("invalid_client", "unknown client", status=401)
+            if not form.get("token"):
+                raise OAuthError("invalid_request", "send the token to revoke")
+        except OAuthError as error:
+            return _oauth_answer(error)
+        row = await run_in_threadpool(lambda: store.token_for_secret(form["token"], include_expired=True))
+        if row is not None:
+            await run_in_threadpool(store.revoke_token, row["id"], row["person"])
+        # RFC 7009: the same answer whether or not the token was known.
+        return Response(status_code=200, headers={"Cache-Control": "no-store"})
+
+    async def server_metadata(request):
+        return JSONResponse(
+            {
+                "issuer": issuer,
+                "authorization_endpoint": issuer + "/oauth/authorize",
+                "token_endpoint": issuer + "/oauth/token",
+                "revocation_endpoint": issuer + "/oauth/revoke",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query"],
+                "grant_types_supported": ["authorization_code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "revocation_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": list(CLI_SCOPES),
+                "authorization_response_iss_parameter_supported": True,
+            }
+        )
+
+    async def resource_metadata(request):
+        return JSONResponse(
+            {
+                "resource": whole_server,
+                "authorization_servers": [issuer],
+                "scopes_supported": list(CLI_SCOPES),
+                "bearer_methods_supported": ["header"],
+                "resource_name": "agent-memory",
+            }
+        )
+
+    async def style(request):
+        return Response(pages.STYLE, media_type="text/css", headers={"Cache-Control": "max-age=3600"})
+
+    return [
+        Route("/.well-known/oauth-authorization-server", server_metadata, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource", resource_metadata, methods=["GET"]),
+        Route("/oauth/authorize", authorize, methods=["GET"]),
+        Route("/oauth/consent", consent, methods=["POST"]),
+        Route(CALLBACK_PATH, callback, methods=["GET"]),
+        Route(CODE_PATH, code_page, methods=["GET"]),
+        Route("/oauth/token", token, methods=["POST"]),
+        Route("/oauth/revoke", revoke, methods=["POST"]),
+        Route(pages.STYLE_PATH, style, methods=["GET"]),
+    ]

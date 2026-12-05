@@ -147,7 +147,7 @@ Approve asks again for a git bundle stored as a change: it reads the outbox, the
 
 | Route | Scope | Purpose |
 | --- | --- | --- |
-| `GET /v1/health` | none | Liveness, the server's `version` (the installed package's, for example `0.2.0`). A server with no `version` field is older than 0.2.0, Qdrant readiness, auth on or off, the embedder and its collection, and the counts of memories and pending rows. |
+| `GET /v1/health` | none | Liveness, the server's `version` (the installed package's, for example `0.2.0`). A server with no `version` field is older than 0.2.0, Qdrant readiness, auth on or off, whether sign-in is on (`signin`) and the `public_url`, the embedder and its collection, and the counts of memories and pending rows. |
 | `GET /v1/whoami` | any token that works on `/v1` | The token's id, label, person, org, team, the orgs and teams it may write as, its scopes, when it expires (`expires_at`, its parent's when that comes first, or null), its `resource` and its `source`. With auth off, it says identity comes from the request body. |
 | `GET /v1/memories?team&org&repo&person&kind&domain&tool&session_id&since&until&limit&offset` | read | Metadata query. `since` and `until` are ISO-8601 times with a zone, or a date; they are compared in UTC, and anything else is a 400. |
 | `GET /v1/memories/{id}` | read | One memory with its commits. 404 when missing. |
@@ -336,7 +336,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, and the checks every sign-in passes. The routes that use them come with the plan's next PRs.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, and the endpoints `agent-memory login` will use. MCP clients, the admin panel and the CLI's own commands come with the plan's next PRs.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -398,6 +398,36 @@ They live in `memories.sqlite` and apply at the next sign-in. The admin panel wi
 - **The binding:** the provider's `(iss, sub)` is bound to the member at their first sign-in, so a later sign-in with the same `sub` is the same person even after an email change.
 
 Every sign-in, every refusal with its reason, every token created or revoked, and every setting changed goes to the `audit` table.
+
+### Signing in from the CLI
+
+With sign-in on, the server is an OAuth 2.1 authorization server for itself. It sends a person to the provider to sign in, applies the checks above, and issues its own `am_` token. Its only client so far is `agent-memory-cli`, the built-in public client `agent-memory login` will use.
+
+| Route | |
+| --- | --- |
+| `GET /.well-known/oauth-authorization-server` | The authorization server metadata (RFC 8414). The issuer is the public URL. |
+| `GET /.well-known/oauth-protected-resource` | The protected resource metadata for the whole server (RFC 9728). |
+| `GET /oauth/authorize` | Checks the request and shows the confirmation page. |
+| `POST /oauth/consent` | The confirmation page's Continue, which goes to the provider, or Cancel. |
+| `GET /oauth/callback` | The provider's answer. |
+| `GET /oauth/code` | The redirect URI for `login --no-browser`. The page that ends such a sign-in shows the code itself, so the code never sits in a URL, and this route shows only a note. |
+| `GET /oauth/style.css` | The pages' stylesheet. |
+| `POST /oauth/token` | Trades the code and its PKCE verifier for an `am_` token. |
+| `POST /oauth/revoke` | Revokes a token (RFC 7009). A public client sends no secret. |
+
+1. **The request.** The CLI asks `/oauth/authorize` for:
+   - a loopback redirect, `http://127.0.0.1:<any port>/callback` (or `localhost`, or `[::1]`), or `<public URL>/oauth/code`;
+   - PKCE S256;
+   - the whole server as the `resource`;
+   - `read` and `write`;
+   - optionally a `lifetime` (`<n>h`, `<n>d` or `never`). Without one, it gets the default lifetime.
+   Anything else is refused. Before the redirect URI is known to be good, the refusal is a page; after, it goes back to the client with `error`, `state` and `iss`.
+2. **The confirmation page** is shown at every sign-in. It says what asks, for which scopes, and until when. Its form carries a one-time value, and its POST must come from the public URL's `Origin`.
+3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie. Two sign-ins started at once in one browser share that cookie, so only the later one can finish.
+4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes after Continue. It checks the provider's `iss` (which must be there when the provider's discovery says it sends one), exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`. For `login --no-browser`, the callback's page shows the code and state to paste instead.
+5. **The token request.** The code works once, for five minutes, with the verifier, the same redirect URI, and the same resource. A wrong verifier spends nothing. A code presented again with its verifier, within its five minutes, revokes the token its first use gave, even when the two arrive together. The token is a `signin` token for the whole server, with the scopes the role allows now and the chosen lifetime. The answer also gives the person, org, team, role and `expires_at`.
+
+Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'`, plus `Referrer-Policy: same-origin`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Not `no-referrer`: with it, a browser sends `Origin: null` on the form's POST. Continue and Cancel answer with a page that moves on by meta refresh, not a redirect, because Chrome checks `form-action` on every redirect after a form's POST, and providers that hand off to another sign-in service redirect through other origins. Redirects send `no-referrer`. A page has no script, and every value on it is escaped. A server without `AGENT_MEMORY_OIDC_ISSUER` has none of these routes.
 
 ### A recreated account
 
@@ -467,6 +497,12 @@ flowchart TD
 - A `Host` that isn't in `AGENT_MEMORY_ALLOWED_HOSTS` gets a 421. The default is `127.0.0.1:8765,localhost:8765`.
 - A request with an `Origin` that isn't in `AGENT_MEMORY_ALLOWED_ORIGINS` gets a 403. The default allows none. The CLI sends no `Origin`.
 - A `POST`, `PUT` or `PATCH` without `Content-Type: application/json` gets a 415. `DELETE` has no body: an MCP client ends its session with one, often without a `Content-Type`, and a browser can't send it cross-site without a preflight, which the server never answers.
+- With [sign-in](#signing-in-from-the-cli) on, a few routes differ:
+  - The metadata documents, `/oauth/token` and `/oauth/revoke` take any `Origin`. They use no cookie, so another web page gains nothing from calling them.
+  - `/oauth/token`, `/oauth/revoke` and `/oauth/consent` take `application/x-www-form-urlencoded` POSTs, and only that.
+  - `/oauth/consent` also needs the public URL's own `Origin` and the page's one-time value.
+  - `/oauth/authorize`, `/oauth/callback` and `/oauth/code` are GET only.
+  - The `Host` rule applies to all of them.
 
 ## Embedding
 
