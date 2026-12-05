@@ -159,18 +159,31 @@ class SearchTest(StoreCase):
         self.assertEqual([hit["document_id"] for hit in found["results"]], ["miguel-learning-s1"])
         self.assertEqual(found["results"][0]["superseded_by"], "miguel-learning-s2")
 
-    def test_qdrant_down_missing_collection_and_mismatch_are_query_errors(self):
+    def test_qdrant_down_missing_collection_and_mismatch_fall_back_or_error(self):
         self.keep()
         self.fake.down = True
+        # Default (fts_fallback=True): falls back to FTS5 lexical results with a notice.
+        fallback = mcp_tools.search(self.store, self.embedding, "note")
+        self.assertEqual(fallback["search_mode"], "fts_fallback")
+        self.assertIn("notice", fallback)
+        self.assertIn("get and list still work", fallback["notice"])
+        self.assertEqual([hit["document_id"] for hit in fallback["results"]], ["miguel-learning-s1"])
+        # Opt-out (fts_fallback=False): raises QueryError as before.
         with self.assertRaisesRegex(QueryError, "get and list still work"):
-            mcp_tools.search(self.store, self.embedding, "note")
+            mcp_tools.search(self.store, self.embedding, "note", fts_fallback=False)
         self.fake.down = False
         del self.fake.collections[self.embedding.collection]
+        missing_fb = mcp_tools.search(self.store, self.embedding, "note")
+        self.assertEqual(missing_fb["search_mode"], "fts_fallback")
+        self.assertIn("not in Qdrant yet", missing_fb["notice"])
         with self.assertRaisesRegex(QueryError, "not in Qdrant yet"):
-            mcp_tools.search(self.store, self.embedding, "note")
+            mcp_tools.search(self.store, self.embedding, "note", fts_fallback=False)
         self.embedding.state, self.embedding.error = "mismatch", "run reindex"
+        mismatch_fb = mcp_tools.search(self.store, self.embedding, "note")
+        self.assertEqual(mismatch_fb["search_mode"], "fts_fallback")
+        self.assertIn("run reindex", mismatch_fb["notice"])
         with self.assertRaisesRegex(QueryError, "run reindex"):
-            mcp_tools.search(self.store, self.embedding, "note")
+            mcp_tools.search(self.store, self.embedding, "note", fts_fallback=False)
 
     def test_blank_and_long_queries(self):
         for query in ("", "   ", None, "x" * (mcp_tools.MAX_QUERY + 1)):
@@ -305,9 +318,19 @@ class McpHttpTest(McpCase):
         self.keep()
         session, _ = self.open_session()
         self.fake.down = True
-        failed = self.call(session, "search", query="note")
-        self.assertTrue(failed["isError"])
-        self.assertIn("get and list still work", failed["content"][0]["text"])
+        # With default FTS5 fallback on, Qdrant down still answers lexically with a notice.
+        degraded = self.call(session, "search", query="note")
+        self.assertFalse(degraded.get("isError"))
+        self.assertEqual(degraded["structuredContent"]["search_mode"], "fts_fallback")
+        self.assertIn("notice", degraded["structuredContent"])
+        self.assertEqual(
+            [hit["document_id"] for hit in degraded["structuredContent"]["results"]],
+            ["miguel-learning-s1"],
+        )
+        # Blank query still produces a tool error and the server keeps answering.
+        blank = self.call(session, "search", query="   ")
+        self.assertTrue(blank["isError"])
+        self.assertIn("query is blank", blank["content"][0]["text"])
         self.assertEqual(self.call(session, "get", document_id="miguel-learning-s1")["structuredContent"]["text"], "a note")
         bad_time = self.call(session, "list", since="yesterday")
         self.assertTrue(bad_time["isError"])

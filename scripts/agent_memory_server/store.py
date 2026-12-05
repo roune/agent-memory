@@ -27,9 +27,11 @@ from store_core import (
     StoreError,
     _commits_by_id,
     _sha,
+    _sync_fts,
     _text,
     _write_commits,
     document_from_row,
+    fts_query,
     hit_from_row,
     normalize_document,
     utc_now,
@@ -68,34 +70,17 @@ def later_than(stamp, previous):
 
 
 class ServerStore(Store):
-    def _open(self):
-        connection = super()._open()
-        connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA)
-        return connection
-
-    def _open_existing(self):
-        connection = super()._open_existing()
-        if connection is not None:
-            connection.executescript(members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA)
-        return connection
+    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA
 
     def _transaction(self, work, message):
-        connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            result = work(connection)
-            connection.execute("COMMIT")
-            return result
+            with self._connection(create=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                result = work(connection)
+                connection.execute("COMMIT")
+                return result
         except sqlite3.Error as error:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
             raise StoreError(f"{message}: {error}") from error
-        except BaseException:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-        finally:
-            connection.close()
 
     def write_memory(self, document, written_by):
         """Keep a new approved memory. Returns (outcome, stored).
@@ -122,6 +107,7 @@ class ServerStore(Store):
                 [*(row[name] for name in COPY_COLUMNS), written_by],
             )
             _write_commits(connection, row["id"], row["commits"])
+            _sync_fts(connection, row, is_insert=True)
             old = None
             if row["supersedes"]:
                 old = connection.execute(
@@ -169,6 +155,7 @@ class ServerStore(Store):
                 cursor = connection.execute(sql, [*(row[name] for name in COPY_COLUMNS), written_by])
                 if cursor.rowcount:
                     _write_commits(connection, row["id"], row["commits"])
+                    _sync_fts(connection, row)
                     written += 1
                     continue
                 held = connection.execute("SELECT updated_at FROM memory WHERE id = ?", (row["id"],)).fetchone()
@@ -187,9 +174,6 @@ class ServerStore(Store):
 
     def pending_for(self, collection, limit=None):
         """Rows the collection lacks, or holds at an older updated_at, oldest first."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
         sql = """
             SELECT m.* FROM memory m
             LEFT JOIN memory_embedding e ON e.memory_id = m.id AND e.collection = ?
@@ -200,18 +184,17 @@ class ServerStore(Store):
         if limit:
             sql += " LIMIT ?"
             params.append(int(limit))
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(sql, params).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return [document_from_row(row, commits[row["id"]]) for row in rows]
 
     def count_pending(self, collection):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute(
                 """
                 SELECT count(*) FROM memory m
@@ -220,32 +203,95 @@ class ServerStore(Store):
                 """,
                 (collection,),
             ).fetchone()[0]
-        finally:
-            connection.close()
 
     def mark_embedded_in(self, collection, pairs):
-        """Record that the collection holds these rows, unless a row changed since it was read."""
+        """Record that the collection holds these rows, unless a row changed since it was read.
+
+        Each entry is (memory_id, updated_at) or (memory_id, updated_at, chunk_count).
+        """
         if not pairs:
             return
 
         def work(connection):
-            for memory_id, updated_at in pairs:
+            for entry in pairs:
+                if len(entry) == 3:
+                    memory_id, updated_at, chunk_count = entry
+                else:
+                    memory_id, updated_at = entry
+                    chunk_count = 1
                 connection.execute(
                     """
-                    INSERT INTO memory_embedding (memory_id, collection, updated_at)
-                    SELECT id, ?, updated_at FROM memory WHERE id = ? AND updated_at = ?
-                    ON CONFLICT(memory_id, collection) DO UPDATE SET updated_at = excluded.updated_at
+                    INSERT INTO memory_embedding (memory_id, collection, updated_at, chunk_count)
+                    SELECT id, ?, updated_at, ? FROM memory WHERE id = ? AND updated_at = ?
+                    ON CONFLICT(memory_id, collection) DO UPDATE SET
+                      updated_at = excluded.updated_at,
+                      chunk_count = excluded.chunk_count
                     """,
-                    (collection, memory_id, updated_at),
+                    (collection, max(int(chunk_count), 1), memory_id, updated_at),
                 )
 
         self._transaction(work, "could not mark embedded")
 
+    def expected_points(self, collection):
+        """(embedded_rows, total_chunk_points) recorded for collection."""
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0, 0
+            row = connection.execute(
+                "SELECT count(*), COALESCE(SUM(chunk_count), 0) FROM memory_embedding WHERE collection = ?",
+                (collection,),
+            ).fetchone()
+            return int(row[0]), int(row[1])
+
+    def chunk_counts_for(self, collection, memory_ids):
+        """{memory_id: chunk_count} already recorded for collection."""
+        wanted = [memory_id for memory_id in dict.fromkeys(memory_ids) if memory_id]
+        if not wanted:
+            return {}
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return {}
+            marks = ", ".join("?" for _ in wanted)
+            rows = connection.execute(
+                f"SELECT memory_id, chunk_count FROM memory_embedding WHERE collection = ? AND memory_id IN ({marks})",
+                [collection, *wanted],
+            ).fetchall()
+            return {row["memory_id"]: int(row["chunk_count"]) for row in rows}
+
+    def search_fts(self, query, limit=40, **filters):
+        """Lexical FTS5 search, ordered best BM25 match first. Returns [document_id, ...]."""
+        match = fts_query(query)
+        if not match:
+            return []
+        clauses = ["memory_fts MATCH ?"]
+        params = [match]
+        for name in ("repo", "domain", "kind", "org", "team", "person"):
+            value = filters.get(name)
+            if value:
+                clauses.append(f"m.{name} = ?")
+                params.append(value)
+        where = " AND ".join(clauses)
+        sql = f"""
+            SELECT f.memory_id
+            FROM memory_fts f
+            JOIN memory m ON m.id = f.memory_id
+            WHERE {where}
+            ORDER BY bm25(memory_fts) ASC, m.occurred_at DESC, m.id DESC
+            LIMIT ?
+        """
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
+            try:
+                rows = connection.execute(sql, [*params, max(int(limit), 1)]).fetchall()
+            except sqlite3.Error as error:
+                raise StoreError(f"lexical search failed: {error}") from error
+        return [row["memory_id"] for row in rows]
+
     def is_embedded(self, memory_id, collection):
-        connection = self._open_existing()
-        if connection is None:
-            return False
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return False
             found = connection.execute(
                 """
                 SELECT 1 FROM memory m JOIN memory_embedding e
@@ -254,8 +300,6 @@ class ServerStore(Store):
                 """,
                 (collection, memory_id),
             ).fetchone()
-        finally:
-            connection.close()
         return found is not None
 
     def forget_collection(self, collection):
@@ -268,27 +312,21 @@ class ServerStore(Store):
         )
 
     def count_memories(self):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute("SELECT count(*) FROM memory").fetchone()[0]
-        finally:
-            connection.close()
 
     def repo_counts(self):
         """[{repo, memories, last_occurred_at}] for each repo that has a memory, by repo. Reads only.
 
         The (repo, occurred_at) index covers this, so it doesn't read the rows."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(
                 "SELECT repo, count(*), max(occurred_at) FROM memory GROUP BY repo ORDER BY repo"
             ).fetchall()
-        finally:
-            connection.close()
         return [{"repo": repo, "memories": count, "last_occurred_at": last} for repo, count, last in rows]
 
     def memories_by_ids(self, ids):
@@ -300,26 +338,20 @@ class ServerStore(Store):
         wanted = [memory_id for memory_id in dict.fromkeys(ids) if memory_id]
         if not wanted:
             return {}
-        connection = self._open_existing()
-        if connection is None:
-            return {}
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return {}
             marks = ", ".join("?" for _ in wanted)
             rows = connection.execute(f"SELECT * FROM memory WHERE id IN ({marks})", wanted).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return {row["id"]: hit_from_row(row, commits[row["id"]]) for row in rows}
 
     def embedding_state(self):
         """The active embedder and its collection, or None before the first one."""
-        connection = self._open_existing()
-        if connection is None:
-            return None
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return None
             row = connection.execute("SELECT * FROM embedding_state WHERE id = 1").fetchone()
-        finally:
-            connection.close()
         if row is None:
             return None
         return {name: row[name] for name in (*STATE_FIELDS, "activated_at")}
@@ -526,10 +558,9 @@ class ServerStore(Store):
         to answer 401 with code expired (auth.check_live) rather than
         "unknown"; every other lookup gets None for an expired token.
         """
-        connection = self._open_existing()
-        if connection is None:
-            return None
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return None
             row = connection.execute(
                 """
                 SELECT t.*, p.expires_at AS parent_expires_at, p.source AS parent_source,
@@ -541,8 +572,6 @@ class ServerStore(Store):
                 """,
                 (auth.hash_secret(secret),),
             ).fetchone()
-        finally:
-            connection.close()
         if row is None:
             return None
         row = dict(row)
@@ -550,10 +579,9 @@ class ServerStore(Store):
 
     def list_tokens(self):
         """Every token, oldest first, without hashes."""
-        connection = self._open_existing()
-        if connection is None:
-            return []
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(
                 """
                 SELECT t.id, t.parent_id, t.label, t.person, t.org, t.team, t.allowed_orgs, t.allowed_teams,
@@ -562,18 +590,13 @@ class ServerStore(Store):
                 FROM token t LEFT JOIN token p ON p.id = t.parent_id ORDER BY t.created_at, t.id
                 """
             ).fetchall()
-        finally:
-            connection.close()
         return [dict(row) for row in rows]
 
     def count_active_tokens(self):
-        connection = self._open_existing()
-        if connection is None:
-            return 0
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return 0
             return connection.execute(
                 "SELECT count(*) FROM token WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
                 (utc_now(),),
             ).fetchone()[0]
-        finally:
-            connection.close()

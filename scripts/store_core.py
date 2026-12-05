@@ -6,7 +6,13 @@ server opens its own file with the same class, so both use one schema and one
 set of queries.
 """
 
+import contextlib
+import os
+import re
 import sqlite3
+import stat
+import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,9 +113,19 @@ CREATE TABLE IF NOT EXISTS memory_embedding (
   memory_id TEXT NOT NULL,
   collection TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (memory_id, collection)
 );
 CREATE INDEX IF NOT EXISTS memory_embedding_by_collection ON memory_embedding (collection);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  memory_id UNINDEXED,
+  text,
+  subject,
+  alarm,
+  look_at,
+  repo,
+  tokenize = 'unicode61 tokenchars ''_'''
+);
 CREATE TABLE IF NOT EXISTS token (
   id TEXT PRIMARY KEY,
   hash TEXT NOT NULL UNIQUE,
@@ -136,12 +152,13 @@ CREATE INDEX IF NOT EXISTS token_person ON token (person);
 # 2: memory.pull_request and memory_commit.
 # 3: memory.written_by, embedding_state and memory_embedding, for the server.
 #    The server's token table (PR 2c) is new, so SCHEMA creates it; no bump.
-# 4: token.expires_at, resource, source and last_used_at (docs/sso-plan.md, S1).
+# 4: memory_embedding.chunk_count and memory_fts (FTS5 lexical index).
+# 5: token.expires_at, resource, source and last_used_at (docs/sso-plan.md, S1).
 #    New tables need no bump: SCHEMA creates them. New columns do.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
-# The columns version 4 adds to token, with their definitions for ALTER TABLE.
-TOKEN_COLUMNS_V4 = (
+# The columns version 5 adds to token, with their definitions for ALTER TABLE.
+TOKEN_COLUMNS_V5 = (
     ("expires_at", "TEXT"),
     ("resource", "TEXT"),
     ("source", "TEXT NOT NULL DEFAULT 'manual'"),
@@ -157,16 +174,81 @@ def utc_now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def connect(path, create=True):
+BUSY_TIMEOUT_MS = 5000
+
+
+def _configure(connection):
+    connection.row_factory = sqlite3.Row
+    connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    return connection
+
+
+def ensure_schema(connection):
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.executescript(SCHEMA)
+    _migrate(connection)
+
+
+def _file_key(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _close_conn(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _is_transient_lock_error(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    message = str(error).lower()
+    return "locked" in message or "busy" in message
+
+
+class _Handle:
+    """Thread-owned SQLite connection wrapper with checkout tracking and GC finalizer."""
+
+    __slots__ = ("conn", "file_key", "gen", "in_use", "retired", "_finalizer", "__weakref__")
+
+    def __init__(self, conn, file_key, gen):
+        self.conn = conn
+        self.file_key = file_key
+        self.gen = gen
+        self.in_use = False
+        self.retired = False
+        self._finalizer = weakref.finalize(self, _close_conn, conn)
+
+    def close_now(self):
+        self.retired = True
+        self._finalizer()
+
+
+def connect(path, create=True, init_schema=True):
     if not create and not path.is_file():
         raise FileNotFoundError(path)
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.executescript(SCHEMA)
-    _migrate(connection)
+    # check_same_thread=False lets Store.close() on the main thread close
+    # thread-local connections created by worker threads. Each thread still
+    # uses only its own handle through Store._local.
+    connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    try:
+        _configure(connection)
+        if init_schema:
+            ensure_schema(connection)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -201,8 +283,19 @@ def _migrate(connection):
             if "written_by" not in columns:
                 connection.execute("ALTER TABLE memory ADD COLUMN written_by TEXT NOT NULL DEFAULT ''")
             if version < 4:
+                embed_columns = {row[1] for row in connection.execute("PRAGMA table_info(memory_embedding)")}
+                if "chunk_count" not in embed_columns:
+                    connection.execute("ALTER TABLE memory_embedding ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 1")
+                connection.execute("DELETE FROM memory_fts")
+                connection.execute(
+                    """
+                    INSERT INTO memory_fts (rowid, memory_id, text, subject, alarm, look_at, repo)
+                    SELECT rowid, id, text, subject, alarm, look_at, repo FROM memory
+                    """
+                )
+            if version < 5:
                 token_columns = {row[1] for row in connection.execute("PRAGMA table_info(token)")}
-                for name, definition in TOKEN_COLUMNS_V4:
+                for name, definition in TOKEN_COLUMNS_V5:
                     if name not in token_columns:
                         connection.execute(f"ALTER TABLE token ADD COLUMN {name} {definition}")
                 if "source" not in token_columns:
@@ -249,6 +342,45 @@ def _pull_request(value):
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+_FTS_TOKEN_RE = re.compile(r"[\w.\-]+", flags=re.UNICODE)
+MAX_FTS_TOKENS = 32
+
+
+def fts_query(raw):
+    """Turn arbitrary query text into a safe FTS5 MATCH expression, or "" when no tokens remain.
+
+    Each token is double-quoted so FTS5 operators (AND, OR, NOT, NEAR) and
+    punctuation like colons or hyphens stay literal. Joining with OR lets
+    natural-language questions match via BM25 even when stop words are absent.
+    """
+    seen = []
+    for match in _FTS_TOKEN_RE.findall(raw or ""):
+        token = match.strip(".-")
+        if not token:
+            continue
+        lowered = token.lower()
+        if lowered not in seen:
+            seen.append(lowered)
+            if len(seen) >= MAX_FTS_TOKENS:
+                break
+    if not seen:
+        return ""
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in seen)
+
+
+def _sync_fts(connection, row, is_insert=False):
+    found = connection.execute("SELECT rowid FROM memory WHERE id = ?", (row["id"],)).fetchone()
+    if found is None:
+        return
+    rowid = found[0]
+    if not is_insert:
+        connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (rowid,))
+    connection.execute(
+        "INSERT INTO memory_fts (rowid, memory_id, text, subject, alarm, look_at, repo) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (rowid, row["id"], row["text"], row["subject"], row["alarm"], row["look_at"], row["repo"]),
+    )
 
 
 def _write_commits(connection, memory_id, commits):
@@ -408,22 +540,181 @@ def _upsert_shared(connection, row, commits):
         [row[name] for name in COPY_COLUMNS],
     )
     _write_commits(connection, row["id"], commits)
+    _sync_fts(connection, row)
 
 
 class Store:
-    """One memories.sqlite file. Reads of a missing file return nothing; writes create it."""
+    """One memories.sqlite file. Reads of a missing file return nothing; writes create it.
+
+    Schema initialization runs once per file identity, and each thread reuses
+    its own connection until close(), thread exit, or the underlying file is replaced.
+    """
+
+    # Tables a subclass adds, such as the server's sign-in tables: created
+    # with the schema, on every connection that initializes it.
+    EXTRA_SCHEMA = ""
 
     def __init__(self, path):
         self.path = Path(path)
+        self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._handles = weakref.WeakSet()
+        self._initialized_key = None
+        self._generation = 0
+
+    def _acquire(self, create=True):
+        """Checkout this thread's reusable handle, or None when create=False and missing."""
+        stale = None
+        while True:
+            with self._conn_lock:
+                key = _file_key(self.path)
+                if key is None:
+                    self._initialized_key = None
+                    handle = getattr(self._local, "handle", None)
+                    if handle is not None:
+                        self._local.handle = None
+                        handle.retired = True
+                        self._handles.discard(handle)
+                        stale = handle
+                    if not create:
+                        break
+                else:
+                    handle = getattr(self._local, "handle", None)
+                    if handle is not None:
+                        if not handle.retired and handle.gen == self._generation and handle.file_key == key:
+                            handle.in_use = True
+                            return handle
+                        self._local.handle = None
+                        handle.retired = True
+                        self._handles.discard(handle)
+                        stale = handle
+
+                need_schema = key is None or self._initialized_key != key
+                gen = self._generation
+                if need_schema:
+                    # Serialize first-open schema init so concurrent threads do not race migrations.
+                    conn = connect(self.path, create=create, init_schema=True)
+                    if self.EXTRA_SCHEMA:
+                        try:
+                            conn.executescript(self.EXTRA_SCHEMA)
+                        except BaseException:
+                            _close_conn(conn)
+                            raise
+                    key = _file_key(self.path)
+                    self._initialized_key = key
+                    handle = _Handle(conn, key, gen)
+                    handle.in_use = True
+                    self._handles.add(handle)
+                    self._local.handle = handle
+                    if stale is not None:
+                        stale.close_now()
+                    return handle
+
+            if stale is not None:
+                stale.close_now()
+                stale = None
+
+            # Schema is already initialized; open outside _conn_lock so busy_timeout
+            # never stalls unrelated threads.
+            try:
+                conn = connect(self.path, create=create, init_schema=False)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                raise
+
+            with self._conn_lock:
+                current_key = _file_key(self.path)
+                if self._generation != gen or current_key != key or self._initialized_key != current_key:
+                    _close_conn(conn)
+                    continue
+                handle = _Handle(conn, current_key, gen)
+                handle.in_use = True
+                self._handles.add(handle)
+                self._local.handle = handle
+                return handle
+
+        if stale is not None:
+            stale.close_now()
+        return None
+
+    @contextlib.contextmanager
+    def _connection(self, create=True):
+        """Yield this thread's reusable connection (or None when missing and create=False)."""
+        handle = self._acquire(create=create)
+        if handle is None:
+            yield None
+            return
+        conn = handle.conn
+        evict = False
+        try:
+            yield conn
+        except sqlite3.Error as error:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                evict = True
+            if not _is_transient_lock_error(error):
+                evict = True
+            raise
+        except BaseException:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                evict = True
+            raise
+        finally:
+            should_close = False
+            with self._conn_lock:
+                handle.in_use = False
+                if evict or handle.retired:
+                    handle.retired = True
+                    self._handles.discard(handle)
+                    if getattr(self._local, "handle", None) is handle:
+                        self._local.handle = None
+                    should_close = True
+            if should_close:
+                handle.close_now()
+
+    def close(self):
+        """Close idle connections immediately and retire active ones to close on release."""
+        to_close = []
+        with self._conn_lock:
+            self._generation += 1
+            self._initialized_key = None
+            for handle in list(self._handles):
+                handle.retired = True
+                if not handle.in_use:
+                    self._handles.discard(handle)
+                    to_close.append(handle)
+            local = getattr(self._local, "handle", None)
+            if local is not None and local.retired:
+                self._local.handle = None
+        for handle in to_close:
+            handle.close_now()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _open(self):
-        return connect(self.path)
+        connection = connect(self.path)
+        if self.EXTRA_SCHEMA:
+            connection.executescript(self.EXTRA_SCHEMA)
+        return connection
 
     def _open_existing(self):
         """A connection, or None when the file is missing."""
         if not self.path.is_file():
             return None
-        return connect(self.path, create=False)
+        connection = connect(self.path, create=False)
+        if self.EXTRA_SCHEMA:
+            connection.executescript(self.EXTRA_SCHEMA)
+        return connection
 
     def save_approved(self, document):
         """Insert or replace one approved memory. Does not touch the inbox or Qdrant."""
@@ -443,22 +734,20 @@ class Store:
               flushed_at=NULL
         """
         values = [row[name] for name in COPY_COLUMNS]
-        connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(sql, values)
-            _write_commits(connection, row["id"], row["commits"])
-            if row["supersedes"]:
-                connection.execute(
-                    "UPDATE memory SET superseded_by = ?, updated_at = ? WHERE id = ?",
-                    (row["id"], row["updated_at"], row["supersedes"]),
-                )
-            connection.execute("COMMIT")
+            with self._connection(create=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(sql, values)
+                _write_commits(connection, row["id"], row["commits"])
+                _sync_fts(connection, row)
+                if row["supersedes"]:
+                    connection.execute(
+                        "UPDATE memory SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                        (row["id"], row["updated_at"], row["supersedes"]),
+                    )
+                connection.execute("COMMIT")
         except sqlite3.Error as error:
-            connection.execute("ROLLBACK")
             raise StoreError(f"could not store memory: {error}") from error
-        finally:
-            connection.close()
         return row
 
     def memory_exists_for_commit(self, sha):
@@ -478,14 +767,13 @@ class Store:
         needle = _sha(sha)
         if not needle:
             return False
-        connection = self._open_existing()
-        if connection is None:
-            return False
         prefixes = [needle[:size] for size in range(7, len(needle) + 1)]
         marks = ", ".join("?" for _ in prefixes)
         where_repo = "" if repo is None else "repo = ? AND "
         params = ([] if repo is None else [repo]) + [*prefixes, needle, needle + "g"]
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return False
             # Every hex string that starts with needle sorts between needle and
             # needle + "g", because "g" is above every hex digit.
             found = connection.execute(
@@ -496,8 +784,6 @@ class Store:
                 """,
                 params,
             ).fetchone()
-        finally:
-            connection.close()
         return found is not None
 
     def reject_commits(self, repo, shas):
@@ -507,19 +793,16 @@ class Store:
         if not found:
             return 0
         stamp = utc_now()
-        connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.executemany(
-                "INSERT OR REPLACE INTO rejected_commit (repo, sha, rejected_at) VALUES (?, ?, ?)",
-                [(repo, sha, stamp) for sha in found],
-            )
-            connection.execute("COMMIT")
+            with self._connection(create=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.executemany(
+                    "INSERT OR REPLACE INTO rejected_commit (repo, sha, rejected_at) VALUES (?, ?, ?)",
+                    [(repo, sha, stamp) for sha in found],
+                )
+                connection.execute("COMMIT")
         except sqlite3.Error as error:
-            connection.execute("ROLLBACK")
             raise StoreError(f"could not record rejection: {error}") from error
-        finally:
-            connection.close()
         return len(found)
 
     def query_memories(
@@ -571,9 +854,6 @@ class Store:
             params.append(until_text)
         limit = min(max(int(limit or 20), 1), 100)
         offset = max(int(offset or 0), 0)
-        connection = self._open_existing()
-        if connection is None:
-            return []
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
             SELECT id, kind, domain, repo, tool, session_id, commit_sha, pull_request,
@@ -584,11 +864,11 @@ class Store:
             ORDER BY occurred_at DESC, id DESC
             LIMIT ? OFFSET ?
         """
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(sql, [*params, limit, offset]).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return [hit_from_row(row, commits[row["id"]]) for row in rows]
 
     def get_memory(self, document_id):
@@ -599,16 +879,13 @@ class Store:
         wanted = _reject_blank("document_id", document_id)
         if wanted is None:
             raise ValueError("document_id is required")
-        connection = self._open_existing()
-        if connection is None:
-            return None
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return None
             row = connection.execute("SELECT * FROM memory WHERE id = ?", (wanted,)).fetchone()
             if row is None:
                 return None
             commits = _commits_by_id(connection, [row["id"]])[row["id"]]
-        finally:
-            connection.close()
         return hit_from_row(row, commits)
 
     def pending_documents(self, repo_filter=None, rebuild=False):
@@ -620,39 +897,33 @@ class Store:
         if repo_filter:
             clauses.append("repo = ?")
             params.append(repo_filter)
-        connection = self._open_existing()
-        if connection is None:
-            return []
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        try:
+        with self._connection(create=False) as connection:
+            if connection is None:
+                return []
             rows = connection.execute(f"SELECT * FROM memory{where}", params).fetchall()
             commits = _commits_by_id(connection, [row["id"] for row in rows])
-        finally:
-            connection.close()
         return [document_from_row(row, commits[row["id"]]) for row in rows]
 
     def mark_embedded(self, pairs):
         """Stamp embedded_at, but only on rows that have not changed since they were read."""
         if not pairs:
             return
-        connection = self._open()
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            for document_id, updated_at in pairs:
-                connection.execute(
-                    """
-                    UPDATE memory
-                    SET embedded_at = updated_at
-                    WHERE id = ? AND updated_at = ?
-                    """,
-                    (document_id, updated_at),
-                )
-            connection.execute("COMMIT")
+            with self._connection(create=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for document_id, updated_at in pairs:
+                    connection.execute(
+                        """
+                        UPDATE memory
+                        SET embedded_at = updated_at
+                        WHERE id = ? AND updated_at = ?
+                        """,
+                        (document_id, updated_at),
+                    )
+                connection.execute("COMMIT")
         except sqlite3.Error as error:
-            connection.execute("ROLLBACK")
             raise StoreError(f"could not mark embedded: {error}") from error
-        finally:
-            connection.close()
 
 
 def snapshot(path):

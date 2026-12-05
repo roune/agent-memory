@@ -50,6 +50,7 @@ services:
       AGENT_MEMORY_ALLOWED_HOSTS: ${AGENT_MEMORY_ALLOWED_HOSTS:-127.0.0.1:8765,127.0.0.1:${AGENT_MEMORY_PORT:-8765},localhost:${AGENT_MEMORY_PORT:-8765}}
       AGENT_MEMORY_ALLOWED_ORIGINS: ${AGENT_MEMORY_ALLOWED_ORIGINS:-}
       AGENT_MEMORY_QDRANT_API_KEY: ${AGENT_MEMORY_QDRANT_API_KEY:-}
+      AGENT_MEMORY_FTS_FALLBACK: ${AGENT_MEMORY_FTS_FALLBACK:-on}
     ports:
       # AGENT_MEMORY_PORT, from .env, moves the port on this machine. The
       # server still listens on 8765 inside the container.
