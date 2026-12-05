@@ -5,14 +5,26 @@ the /v1 routes the CLI calls, with the write rules the real app applies
 (agent_memory_server.rules, which is standard library only), so the CLI's real
 urllib requests are what the tests check. SilentServer accepts connections and
 never answers, like a server that hangs.
+
+With signin=True it is also an authorization server for agent-memory-cli
+(docs/sso-plan.md, "Signing in from the CLI"): its metadata, an authorize
+endpoint that plays the browser's part (it signs the person in at once and
+answers with the code: a redirect to a loopback redirect URI, or for
+/oauth/code a page holding code#state), and form-encoded token and
+revocation endpoints. Each token it issues answers /v1/whoami with its
+source and end.
 """
 
+import base64
+import hashlib
 import json
+import secrets
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import memory_migrate
 from agent_memory_server import rules
@@ -46,6 +58,19 @@ class StubServer:
         # POST /v1/tokens: label -> the active child secret, and every secret it replaced.
         self.children = {}
         self.revoked = []
+        # Sign-in (signin=True): the metadata and endpoints, the codes given, and the tokens they gave.
+        self.signin = False
+        self.issuer = None
+        self.metadata_changes = {}
+        # Changes to the next authorize answer's query, such as {"state": "x"} or {"error": "access_denied"}.
+        self.authorize_changes = {}
+        self.authorizations = []
+        self.codes = {}
+        self.signed_in = {}
+        # What /v1/whoami says of self.token's source; None leaves the field out.
+        self.token_source = None
+        self.default_lifetime = "90d"
+        self.caller = None
         self.lock = threading.Lock()
         stub = self
 
@@ -61,11 +86,22 @@ class StubServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _send(self, status, headers, raw=b""):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
             def _handle(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 parts = urlsplit(self.path)
-                body = json.loads(raw) if raw else None
+                if (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
+                    body = {name: values[0] for name, values in parse_qs(raw.decode("utf-8")).items()}
+                else:
+                    body = json.loads(raw) if raw else None
                 with stub.lock:
                     stub.requests.append(
                         {"method": self.command, "path": parts.path, "query": parse_qs(parts.query), "headers": dict(self.headers), "body": body}
@@ -83,6 +119,13 @@ class StubServer:
                         if stub.embedder:
                             health["embedder"] = stub.embedder
                         return self._answer(200, health)
+                    if parts.path.startswith(("/.well-known/", "/oauth/")):
+                        if not stub.signin:
+                            # The real server mounts these only with sign-in on; they take no token.
+                            return self._answer(404, {"error": "not found"})
+                        status, headers, answer = stub.oauth(self.command, parts.path, parse_qs(parts.query), body)
+                        return self._send(status, headers, answer)
+                    stub.caller = self.headers.get("Authorization")
                     if stub.token and self.headers.get("Authorization") not in stub.accepted():
                         return self._answer(401, {"error": "unknown or revoked token"})
                     return self._answer(*stub.route(self.command, parts.path, parse_qs(parts.query), body))
@@ -112,9 +155,86 @@ class StubServer:
         self.httpd.server_close()
 
     def accepted(self):
-        """The Authorization headers this stub answers: its own token, and each child it minted and didn't revoke."""
-        secrets = {self.token} | {secret for secret in self.children.values() if secret not in self.revoked}
-        return {f"Bearer {secret}" for secret in secrets if secret}
+        """The Authorization headers this stub answers: its own token, each child it minted, and each sign-in token, unrevoked."""
+        known = {self.token} | set(self.children.values()) | set(self.signed_in)
+        return {f"Bearer {secret}" for secret in known if secret and secret not in self.revoked}
+
+    def oauth(self, method, path, query, form):
+        """The sign-in endpoints: (status, headers, body bytes)."""
+        issuer = self.issuer or self.url
+
+        def json_answer(status, payload):
+            return status, {"Content-Type": "application/json", "Cache-Control": "no-store"}, json.dumps(payload).encode()
+
+        if path == "/.well-known/oauth-authorization-server" and method == "GET":
+            found = {
+                "issuer": issuer,
+                "authorization_endpoint": self.url + "/oauth/authorize",
+                "token_endpoint": self.url + "/oauth/token",
+                "revocation_endpoint": self.url + "/oauth/revoke",
+                "code_challenge_methods_supported": ["S256"],
+                **self.metadata_changes,
+            }
+            return json_answer(200, found)
+        if path == "/oauth/authorize" and method == "GET":
+            asked = {name: values[0] for name, values in query.items()}
+            self.authorizations.append(asked)
+            code = "code_" + secrets.token_urlsafe(12)
+            self.codes[code] = asked
+            answer = {"code": code, "state": asked.get("state"), "iss": issuer, **self.authorize_changes}
+            if "error" in self.authorize_changes:
+                answer.pop("code", None)
+            answer = {name: value for name, value in answer.items() if value is not None}
+            if asked.get("redirect_uri") == self.url + "/oauth/code":
+                page = f"<p class=\"code\">{answer.get('code', '')}#{answer.get('state', '')}</p>".encode()
+                return 200, {"Content-Type": "text/html"}, page
+            return 302, {"Location": asked["redirect_uri"] + "?" + urlencode(answer)}, b""
+        if path == "/oauth/token" and method == "POST":
+            form = form or {}
+            asked = self.codes.pop(form.get("code"), None)
+            if asked is None or form.get("client_id") != "agent-memory-cli":
+                return json_answer(400, {"error": "invalid_grant", "error_description": "the code is unknown or has expired"})
+            digest = hashlib.sha256((form.get("code_verifier") or "").encode()).digest()
+            if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != asked.get("code_challenge"):
+                return json_answer(400, {"error": "invalid_grant", "error_description": "the code_verifier doesn't match"})
+            if form.get("redirect_uri") != asked.get("redirect_uri"):
+                return json_answer(400, {"error": "invalid_grant", "error_description": "redirect_uri differs"})
+            setup = asked.get("purpose") == "setup"
+            lifetime = asked.get("lifetime") or ("365d" if setup else self.default_lifetime)
+            expires_at = None
+            if lifetime != "never":
+                amount = int(lifetime[:-1])
+                span = timedelta(hours=amount) if lifetime.endswith("h") else timedelta(days=amount)
+                expires_at = (datetime.now(timezone.utc) + span).replace(microsecond=0).isoformat()
+            number = len(self.signed_in) + 1
+            secret = f"am_signin{number}_{secrets.token_urlsafe(8)}"
+            scopes = (asked.get("scope") or "read write").split()
+            self.signed_in[secret] = {
+                "id": f"t_signin{number}",
+                "source": "setup" if setup else "signin",
+                "expires_at": expires_at,
+                "scopes": scopes,
+            }
+            return json_answer(
+                200,
+                {
+                    "access_token": secret,
+                    "token_type": "Bearer",
+                    "scope": " ".join(scopes),
+                    "token_id": f"t_signin{number}",
+                    "person": self.person,
+                    "org": self.org,
+                    "team": self.team,
+                    "role": "member",
+                    "expires_at": expires_at,
+                },
+            )
+        if path == "/oauth/revoke" and method == "POST":
+            token = (form or {}).get("token")
+            if token and token not in self.revoked:
+                self.revoked.append(token)
+            return 200, {"Cache-Control": "no-store"}, b""
+        return json_answer(404, {"error": "not found"})
 
     def hit(self, document):
         return memory_migrate.expected_hit(document)
@@ -170,20 +290,26 @@ class StubServer:
 
     def route(self, method, path, query, body):
         if path == "/v1/whoami":
-            if self.token:
-                return 200, {
+            signed = self.signed_in.get((self.caller or "").removeprefix("Bearer "))
+            if self.token or signed:
+                found = {
                     "auth": "on",
                     "person": self.person,
                     "org": self.org,
                     "team": self.team,
                     "allowed_orgs": [self.org],
                     "allowed_teams": [self.team],
-                    "scopes": self.scopes,
+                    "scopes": signed["scopes"] if signed else self.scopes,
                     "label": None,
                 }
+                if signed:
+                    found.update(source=signed["source"], expires_at=signed["expires_at"], id=signed["id"])
+                elif self.token_source:
+                    found["source"] = self.token_source
+                return 200, found
             return 200, {"auth": "off", "person": "", "org": "", "team": "", "scopes": ["read", "write", "admin"]}
         if path == "/v1/tokens" and method == "POST":
-            if not self.token:
+            if not self.token and not self.signed_in:
                 return 400, {"error": "auth is off, so editors need no token"}
             if not {"read", "write"} <= set(self.scopes):
                 return 403, {"error": "this token lacks the write scope"}

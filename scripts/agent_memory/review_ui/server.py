@@ -253,6 +253,7 @@ def review(args):
     delivery.warn_legacy()
     delivery.sync_first(quiet=False)
     warn_server_version()
+    delivery.warn_ending()
     state_path = review_state_path()
     if state_path.is_file():
         state = runtime.read_json(state_path)

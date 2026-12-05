@@ -226,3 +226,18 @@ def describe_caller(who):
     scopes = ", ".join(who.get("scopes") or []) or "none"
     label = f" (token {who.get('label')})" if who.get("label") else ""
     return f"{who.get('person')} in {who.get('org')}/{who.get('team')}, scopes: {scopes}{label}"
+
+
+def warn_ending(routing=None, out=None):
+    """Say which sign-ins end within a few days, or have ended. It reads sign-in.json and asks no server."""
+    import signin_client
+
+    try:
+        routing = routing or server_client.read_routing()
+    except server_client.ConfigError:
+        return
+    if routing is None:
+        return
+    names = {url: name for name, url in sorted(routing.servers.items(), reverse=True)}
+    for line in signin_client.ending(names):
+        print(line, file=out or sys.stderr)

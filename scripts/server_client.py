@@ -771,7 +771,13 @@ def explain(error):
     """One line for a person, with what to do next."""
     if isinstance(error, ServerError):
         if error.status == 401:
-            return f"{error.message}. Run agent-memory connect again with --token-stdin, or server add <name> --url <url> --token-stdin."
+            if (error.body or {}).get("code") == "expired":
+                # The server's own words say how to renew: agent-memory login for a sign-in token.
+                return f"{error.message}."
+            return (
+                f"{error.message}. Run agent-memory login, or agent-memory connect again with --token-stdin, "
+                "or server add <name> --url <url> --token-stdin."
+            )
         if error.status == 403:
             return f"{error.message}. Ask for a token with that scope, then run agent-memory connect again."
         return f"the server refused: {error.message} ({error.status})"

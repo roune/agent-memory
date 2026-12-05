@@ -159,6 +159,14 @@ class OAuthCase(unittest.TestCase):
         self.assertEqual(page.status_code, 200, page.text)
         return html.unescape(re.search(r'<p class="code">([^<]+)</p>', page.text).group(1))
 
+    def sql_one(self, query, *args):
+        connection = sqlite3.connect(self.store.path)
+        connection.row_factory = sqlite3.Row
+        try:
+            return connection.execute(query, args).fetchone()
+        finally:
+            connection.close()
+
     def age(self, table, column="expires_at"):
         connection = sqlite3.connect(self.store.path)
         try:
@@ -250,6 +258,29 @@ class FlowTest(OAuthCase):
         self.assertLessEqual(body["expires_in"], 12 * 3600)
         error, description, _ = self.error_of(self.authorize(lifetime="forever"))
         self.assertEqual(error, "invalid_request")
+
+    def test_a_setup_token(self):
+        page = self.authorize(purpose="setup", lifetime=None, scope="read")
+        self.assertEqual(page.status_code, 200, page.text)
+        self.assertIn("agent-memory setup-token", page.text)
+        self.assertIn("keeps no copy", page.text)
+        body = self.exchange(self.code(self.sign_in(params={"purpose": "setup", "lifetime": None, "scope": "read"}))).json()
+        self.assertEqual(body["scope"], "read")
+        # A year by default, whatever the server's default lifetime for a login.
+        self.assertGreater(body["expires_in"], 364 * 86400)
+        row = self.sql_one("SELECT source, label, resource FROM token WHERE id = ?", body["token_id"])
+        self.assertEqual((row["source"], row["label"], row["resource"]), ("setup", "agent-memory setup-token", "/"))
+        # Its own lifetime when asked, and the paste page names the command.
+        page = self.sign_in(PASTE, params={"purpose": "setup", "lifetime": "30d"})
+        self.assertIn("where you just ran <code>agent-memory setup-token</code>", page.text)
+        code, _ = self.pasted(page).split("#")
+        body = self.exchange(code, redirect_uri=PASTE).json()
+        self.assertLessEqual(body["expires_in"], 30 * 86400)
+
+    def test_an_unknown_purpose_is_refused(self):
+        error, description, _ = self.error_of(self.authorize(purpose="admin"))
+        self.assertEqual(error, "invalid_request")
+        self.assertIn("purpose", description)
 
     def test_a_reader_gets_read_only(self):
         members.invite(self.store, "alice@acme.test", "alice", "reader", "Platform")

@@ -341,10 +341,13 @@ Send the token to its person by a private channel. `migrate` needs a separate ad
 
 ```
 uv tool install roune-agent-memory   # from v0.2.0; before that, from git
-agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt
+agent-memory connect --url https://memory.acme.internal --sign-in     # with sign-in on
+agent-memory connect --url https://memory.acme.internal --token-stdin < token.txt   # or a token an admin made
 agent-memory install
 agent-memory connect --editor claude-code,cursor,codex
 ```
+
+With sign-in on, `--sign-in` opens the browser at the organization's sign-in and saves the token it gives; `--lifetime 30d` chooses how long it lasts, and `--no-browser` prints an address and asks for a code, for a machine without a browser. `agent-memory login` renews it, and `review`, `sync` and `server list` say so a week before it ends. For CI, `agent-memory setup-token <url>` prints a one-year token and saves nothing. See [server.md](server.md#signing-in-login-logout-and-setup-token).
 
 `connect --editor` writes one `agent-memory mcp` entry per editor and saves a read-only token for each server in `read-tokens.json`, so neither an editor file nor the process it starts holds the write token.
 
