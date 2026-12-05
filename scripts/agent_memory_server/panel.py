@@ -13,6 +13,8 @@
 
 import csv
 import io
+import secrets
+import time
 from urllib.parse import parse_qs
 
 from starlette.concurrency import run_in_threadpool
@@ -29,6 +31,41 @@ class Refusal(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+class Once:
+    """One-time values for the forms whose answer shows a secret once (a token, a client's secret).
+
+    The answer to such a POST can't be a redirect, so a reload sends the form
+    again; its one-time value is spent by then, and nothing is made twice.
+    The values live in memory for KEEP seconds: one from before a restart is
+    refused the same way, and the page that says so has a fresh form.
+    """
+
+    KEEP = 3600
+    MOST = 10000
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._issued = {}
+
+    def new(self):
+        self._prune()
+        value = secrets.token_urlsafe(16)
+        self._issued[value] = self._clock()
+        return value
+
+    def spend(self, value):
+        """Whether value was issued, unspent and fresh. Spends it."""
+        self._prune()
+        return isinstance(value, str) and self._issued.pop(value, None) is not None
+
+    def _prune(self):
+        cutoff = self._clock() - self.KEEP
+        for value in [value for value, issued in self._issued.items() if issued < cutoff]:
+            del self._issued[value]
+        while len(self._issued) >= self.MOST:
+            del self._issued[next(iter(self._issued))]
 
 
 def csv_cell(value):

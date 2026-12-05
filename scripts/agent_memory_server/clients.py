@@ -3,8 +3,9 @@
 Three kinds, one table:
 
 - registered: an owner registered it on the host (`agent-memory-server client
-  add`). Public, or confidential with a secret shown once and kept hashed.
-  It is allowed from the start.
+  add`), or an admin or owner on the panel's MCP clients page. Public, or
+  confidential with a secret shown once and kept hashed. It is allowed from
+  the start.
 - dynamic: it registered itself at /oauth/register (RFC 7591), which is off
   unless an owner turns it on. Public only. One that no token used within a
   week is dropped.
@@ -171,7 +172,10 @@ def secret_ok(row, secret):
 
 
 def register(store, name, redirect_uris, confidential=False, client_id=None, actor="host", own_host=None):
-    """An owner's client. Returns (client_id, secret or None); the secret is shown once and kept hashed."""
+    """A client registered by an owner on the host, or an admin or owner in the panel.
+
+    Returns (client_id, secret or None); the secret is shown once and kept hashed.
+    """
     if client_id is None:
         client_id = "amc_" + secrets.token_hex(8)
     elif is_client_id_url(client_id) or client_id in BUILT_IN or not _CLIENT_ID.fullmatch(client_id):
@@ -323,8 +327,12 @@ def remove(store, client_id, actor="host"):
     return store._transaction(work, "could not remove the client")
 
 
-def list_clients(store):
-    """Every client, with how many people approved it."""
+def list_clients(store, sweep=True):
+    """Every client, with how many people approved it. sweep: drop unused self-registered ones first.
+
+    The panel's page passes sweep=False, since no GET there changes anything;
+    the host's client list and each registration sweep.
+    """
 
     def work(connection):
         rows = connection.execute(
@@ -337,5 +345,6 @@ def list_clients(store):
         ).fetchall()
         return [_one(row) for row in rows]
 
-    store._transaction(lambda connection: _sweep(connection, _now()), "could not drop unused registrations")
+    if sweep:
+        store._transaction(lambda connection: _sweep(connection, _now()), "could not drop unused registrations")
     return _read(store, work, [])

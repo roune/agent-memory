@@ -191,6 +191,21 @@ def _revoke_tokens_of(store, connection, column, value, now):
     return revoked
 
 
+def end_family_of(store, connection, token_id, now):
+    """End the refresh family that gave token_id, an MCP client's access token, inside the caller's transaction.
+
+    So revoking that token ends the app's sign-in, rather than lasting until
+    its next refresh. Returns whether there was a family.
+    """
+    row = connection.execute(
+        "SELECT family FROM grant_token WHERE token_id = ? AND family IS NOT NULL", (token_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    _revoke_tokens_of(store, connection, "family", row["family"], now)
+    return True
+
+
 def withdraw(store, grant_id, actor):
     """Withdraw a grant and revoke every token it gave. Returns how many tokens were revoked, or None if no live grant."""
     now = auth.stamp(_now())

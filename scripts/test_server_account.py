@@ -34,6 +34,28 @@ class AccountCase(AdminCase):
         # Everyone has signed in once.
         self.sql("UPDATE member SET status = 'active'")
 
+    # The forms whose answer shows a secret carry a one-time value; post() reads it from the page, as a browser would.
+    FORM_PAGES = {"/admin/tokens/create": "/admin/tokens", "/admin/clients/register": "/admin/clients"}
+
+    def post(self, path, client=None, origin=PUBLIC, form=None, **fields):
+        if path in self.FORM_PAGES and "once" not in fields:
+            fields["once"] = self.once(path, client)
+        return super().post(path, client=client, origin=origin, form=form, **fields)
+
+    def once(self, path, client=None):
+        page = (client or self.client).get(self.FORM_PAGES[path]).text
+        found = re.search(r'name="once" value="([^"]+)"', page)
+        return html.unescape(found.group(1)) if found else None
+
+    def account_sign_in(self, person="alice", client=None):
+        back = self.panel_sign_in(person, client=client, path="/account")
+        self.assertEqual(back.headers["location"], PUBLIC + "/account")
+
+    def account_post(self, path, client=None, **fields):
+        client = client or self.client
+        form = re.search(r'name="form" value="([^"]+)"', client.get("/account").text).group(1)
+        return client.post(path, data={"form": form, **fields}, headers={"Origin": PUBLIC})
+
     def whoami(self, secret):
         return self.client.get("/v1/whoami", headers={"Authorization": f"Bearer {secret}"})
 
@@ -149,6 +171,56 @@ class PanelTokenTest(AccountCase):
         self.panel_sign_in("olga")
         self.assertEqual(self.post("/admin/tokens/revoke", token=migrator).status_code, 302)
         self.assertFalse(self.live(migrator))
+        # Nobody but the first owner revokes the first owner's tokens.
+        first, _ = self.store.create_token("miguel", "Acme", "Platform", ("read",), source="signin")
+        self.assertEqual(self.post("/admin/tokens/revoke", token=first).status_code, 403)
+        self.assertTrue(self.live(first))
+        self.panel_sign_in("miguel")
+        self.assertEqual(self.post("/admin/tokens/revoke", token=first).status_code, 302)
+        self.assertFalse(self.live(first))
+
+    def test_a_reload_makes_no_second_token(self):
+        self.panel_sign_in("ana")
+        once = self.once("/admin/tokens/create")
+        self.made_token(self.post("/admin/tokens/create", person="bob", scope="read", once=once))
+        again = self.post("/admin/tokens/create", person="bob", scope="read", once=once)
+        self.assertEqual(again.status_code, 409)
+        self.assertIn("already sent", again.text)
+        self.assertNotIn("<pre><code>am_", again.text)
+        self.assertEqual(len(self.sql("SELECT 1 FROM token WHERE source = 'panel'")), 1)
+        self.assertEqual(self.post("/admin/tokens/create", person="bob", scope="read", once="made-up").status_code, 409)
+
+    def test_revoking_an_apps_token_ends_its_sign_in(self):
+        self.editor()
+        for place in ("account", "panel"):
+            with self.subTest(place=place):
+                answer, _, _ = self.mcp_sign_in()
+                token_id = self.token_id_of(answer["access_token"])
+                if place == "account":
+                    self.account_sign_in("alice")
+                    response = self.account_post("/account/revoke", token=token_id)
+                else:
+                    self.panel_sign_in("ana")
+                    response = self.post("/admin/tokens/revoke", token=token_id)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(self.refresh(answer["refresh_token"]).status_code, 400)
+                self.assertFalse(self.sql("SELECT 1 FROM refresh_token WHERE revoked_at IS NULL AND rotated_at IS NULL"))
+
+    def test_every_value_is_escaped(self):
+        hostile = '<img src=x onerror="alert(1)">'
+        clients.register(self.store, hostile, [APP_REDIRECT], client_id="hostile-app")
+        self.store.create_token("alice", "Acme", "Platform", ("read",), label="<b>laptop</b>", source="signin")
+        self.panel_sign_in("ana")
+        for path in ("/admin/clients", "/admin/tokens", "/admin/tokens?done=<script>x</script>"):
+            with self.subTest(path=path):
+                page = self.client.get(path).text
+                for raw in (hostile, "<b>laptop</b>", "<script>"):
+                    self.assertNotIn(raw, page)
+        self.assertIn("&lt;b&gt;laptop&lt;/b&gt;", self.client.get("/admin/tokens").text)
+        self.account_sign_in("alice")
+        page = self.client.get("/account?done=<script>x</script>").text
+        self.assertNotIn("<b>laptop</b>", page)
+        self.assertNotIn("<script>", page)
 
 
 class ClientsPageTest(AccountCase):
@@ -171,6 +243,16 @@ class ClientsPageTest(AccountCase):
         self.assertEqual(refused.status_code, 400)
         self.assertIn("this server", html.unescape(refused.text))
         self.assertEqual(self.post("/admin/clients/register", name="Again", redirect_uris=APP_REDIRECT, client_id=EDITOR).status_code, 400)
+
+    def test_a_reload_registers_no_second_client(self):
+        self.panel_sign_in("ana")
+        once = self.once("/admin/clients/register")
+        made = self.post("/admin/clients/register", name="Team editor", redirect_uris=APP_REDIRECT, confidential="yes", once=once)
+        self.assertIn("shown once", made.text)
+        again = self.post("/admin/clients/register", name="Team editor", redirect_uris=APP_REDIRECT, confidential="yes", once=once)
+        self.assertEqual(again.status_code, 409)
+        self.assertNotIn("amcs_", again.text)
+        self.assertEqual(len(self.sql("SELECT 1 FROM oauth_client WHERE kind = 'registered'")), 1)
 
     def test_blocking_a_client_from_the_panel_revokes_its_tokens(self):
         self.editor()
@@ -200,15 +282,6 @@ class ClientsPageTest(AccountCase):
 
 
 class AccountTest(AccountCase):
-    def account_sign_in(self, person="alice", client=None):
-        back = self.panel_sign_in(person, client=client, path="/account")
-        self.assertEqual(back.headers["location"], PUBLIC + "/account")
-
-    def account_post(self, path, client=None, **fields):
-        client = client or self.client
-        form = re.search(r'name="form" value="([^"]+)"', client.get("/account").text).group(1)
-        return client.post(path, data={"form": form, **fields}, headers={"Origin": PUBLIC})
-
     def test_the_account_page_shows_a_person_their_own(self):
         mine, _ = self.store.create_token("alice", "Acme", "Platform", ("read", "write"), label="cli", source="signin")
         theirs, _ = self.store.create_token("bob", "Acme", "Platform", ("read",), label="bobs", source="signin")
@@ -285,9 +358,15 @@ class AccountTest(AccountCase):
                 response = self.client.post("/account/revoke", data={"form": value, "token": mine}, headers=headers)
                 self.assertEqual(response.status_code, 403)
         self.assertTrue(self.live(mine))
-        # A removed member is asked to sign in with another account.
-        members.remove(self.store, "alice")
-        self.assertIn("Sign in", self.client.get("/account").text)
+        # A member removed while their browser session is live is refused at the next request, GET or POST.
+        self.sql("UPDATE member SET status = 'removed' WHERE person = 'alice'")
+        refused = self.client.get("/account")
+        self.assertEqual(refused.status_code, 403)
+        self.assertIn("another account", refused.text)
+        refused = self.client.post("/account/revoke", data={"form": form, "token": mine}, headers={"Origin": PUBLIC})
+        self.assertEqual(refused.status_code, 403)
+        self.assertTrue(self.live(mine))
+        self.sql("UPDATE member SET status = 'active' WHERE person = 'alice'")
         # Sign out ends this browser's session only.
         self.account_sign_in("bob")
         self.assertEqual(self.account_post("/account/sign-out").status_code, 302)

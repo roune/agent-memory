@@ -32,6 +32,7 @@ from starlette.routing import Route
 from agent_memory_server import auth, browser_session, clients, members, oauth, pages
 from agent_memory_server.panel import (
     Gate,
+    Once,
     Refusal,
     active_token,
     csv_cell,  # noqa: F401 (tests call admin.csv_cell)
@@ -67,11 +68,13 @@ DONE = {
     "rebound": "Their next verified sign-in with that email binds the new provider account.",
     "removed": "Removed: their tokens are revoked, and they can't sign in until they're invited again.",
     "saved": "Saved. The settings apply at the next sign-in.",
-    "revoked": "Revoked, with every token made from it.",
+    "revoked": "Revoked, with every token made from it. An MCP app's token ends its sign-in, so the app signs in again.",
     "allowed": "Allowed.",
     "blocked": "Blocked: its grants are withdrawn and its tokens revoked.",
     "client-removed": "Removed: its grants are withdrawn and its tokens revoked.",
 }
+# A form that shows a secret, sent again (a reload) or from before a restart.
+SENT_ALREADY = "this form was already sent, or is too old, so nothing was made again; the form on this page is fresh"
 KIND_LABELS = {"registered": "registered here", "dynamic": "registered itself", "document": "metadata document"}
 SETTING_LABELS = (
     ("provisioning", "Provisioning"),
@@ -136,6 +139,7 @@ def routes(settings, store, provider):
     )
     who, posted, hidden = gate.who, gate.posted, gate.hidden
     own_host = urlsplit(settings.public_url).hostname
+    once = Once()
 
     def frame(member, cookie, title, body, status=200):
         tabs = [("/admin/members", "Members"), ("/admin/tokens", "Tokens"), ("/admin/clients", "MCP clients")]
@@ -331,6 +335,7 @@ def routes(settings, store, provider):
                 "<h2>Make a token</h2>"
                 + '<form method="post" action="/admin/tokens/create">'
                 + hidden(cookie)
+                + f'<input type="hidden" name="once" value="{_e(once.new())}">'
                 + f'<select name="person" aria-label="person">{_options([(p.person, f"{p.person} ({p.role})") for p in makeable], None)}</select>'
                 + '<input name="label" placeholder="label" aria-label="label">'
                 + '<label class="inline"><input type="checkbox" name="scope" value="read" checked> read</label>'
@@ -376,6 +381,8 @@ def routes(settings, store, provider):
                 expires_at = auth.expires_after(auth.parse_lifetime(one(form, "lifetime") or current["default_lifetime"]))
                 if not current["org"]:
                     raise Refusal("this server has no org yet; its owner runs agent-memory-server owner add")
+                if not once.spend(one(form, "once")):
+                    raise Refusal(SENT_ALREADY, status=409)
                 token_id, secret = await run_in_threadpool(
                     lambda: store.create_token(
                         target.person,
@@ -417,7 +424,7 @@ def routes(settings, store, provider):
         member, cookie = found
         notice = notice or DONE.get(request.query_params.get("done", "") if request.method == "GET" else "", "")
         current = await run_in_threadpool(members.settings, store)
-        found_clients = await run_in_threadpool(clients.list_clients, store)
+        found_clients = await run_in_threadpool(clients.list_clients, store, False)
         rows = []
         for row in found_clients:
             actions = ""
@@ -445,6 +452,7 @@ def routes(settings, store, provider):
             + "<h2>Register a client</h2>"
             + '<form method="post" action="/admin/clients/register" class="stack">'
             + hidden(cookie)
+            + f'<input type="hidden" name="once" value="{_e(once.new())}">'
             + '<label>Name <input name="name" required></label>'
             + '<label>Redirect URIs, one per line <textarea name="redirect_uris" rows="3" required></textarea></label>'
             + '<label>Client ID, if the app needs a set one <input name="client_id"></label>'
@@ -465,6 +473,8 @@ def routes(settings, store, provider):
             return form
         try:
             if action == "register":
+                if not once.spend(one(form, "once")):
+                    raise Refusal(SENT_ALREADY, status=409)
                 uris = [line.strip() for line in one(form, "redirect_uris").splitlines() if line.strip()]
                 client_id, secret = await run_in_threadpool(
                     lambda: clients.register(
