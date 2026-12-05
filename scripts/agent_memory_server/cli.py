@@ -5,6 +5,7 @@
            and make it the active one (see reindex.py)
   token    create, list and revoke bearer tokens (see auth.py). Run it next to
            the server: docker compose exec server agent-memory-server token …
+           create --expires 90d sets an end; revoke --person revokes them all.
 
 Settings come from environment variables (see settings.py).
 """
@@ -13,6 +14,7 @@ import argparse
 import json
 import logging
 import sys
+from datetime import datetime, timezone
 
 import embedder as embedders
 import memory_rules
@@ -55,9 +57,11 @@ def _parser():
     create.add_argument("--allow-team", action="append", default=[], help="another team this token may write as")
     create.add_argument("--label", default="", help="what the token is for, e.g. laptop (at most 64 characters)")
     create.add_argument("--same-person", action="store_true", help="a second token for a person who has one")
+    create.add_argument("--expires", default="never", help="how long it lasts: <n>h, <n>d or never (the default)")
     actions.add_parser("list", help="every token, without secrets")
     revoke = actions.add_parser("revoke", help="revoke a token and the tokens minted from it")
-    revoke.add_argument("token_id")
+    revoke.add_argument("token_id", nargs="?", help="the token to revoke")
+    revoke.add_argument("--person", help="instead, revoke every active token of this person")
     return parser
 
 
@@ -169,12 +173,51 @@ def _clean(values, name):
     return tuple(found)
 
 
+def _token_line(row, now):
+    """One line of `token list`: id, person, org/team, scopes, label, source, parent, expiry, last use, state."""
+    end = auth.ends_at(row)
+    if row["revoked_at"]:
+        state = f"revoked {row['revoked_at']}"
+    elif end is not None and end <= now:
+        state = f"expired {auth.stamp(end)}"
+    else:
+        state = "active"
+    parent = f" child of {row['parent_id']}" if row["parent_id"] else ""
+    allowed = json.loads(row["allowed_orgs"]) + json.loads(row["allowed_teams"])
+    extra = f" also {','.join(allowed)}" if allowed else ""
+    label = f" [{row['label']}]" if row["label"] else ""
+    resource = f" for {row['resource']}" if row["resource"] else ""
+    ends = f"expires {auth.stamp(end)}" if end is not None else "no expiry"
+    used = f"used {row['last_used_at']}" if row["last_used_at"] else "never used"
+    return (
+        f"{row['id']}  {row['person']}  {row['org']}/{row['team']}{extra}  "
+        f"{','.join(json.loads(row['scopes']))}{label}  {row['source']}{resource}{parent}  "
+        f"{ends}  {used}  {state}"
+    )
+
+
+def _revoke(store, args, out, err):
+    token_id = (args.token_id or "").strip()
+    person = (args.person or "").strip()
+    if bool(token_id) == bool(person):
+        print("agent-memory-server: name one token id, or --person, to revoke", file=err)
+        return 2
+    count = store.revoke_token(token_id) if token_id else store.revoke_person(person)
+    if not count:
+        what = f"token {token_id}" if token_id else f"token for {person}"
+        print(f"agent-memory-server: no active {what}", file=err)
+        return 1
+    out(f"revoked {count} token{'s' if count != 1 else ''}")
+    return 0
+
+
 def run_token(store, args, out=print, err=sys.stderr):
     try:
         if args.action == "create":
             person, org, team = args.person.strip(), args.org.strip(), args.team.strip()
             memory_rules.check_identity(org, team, person)
             scopes = auth.parse_scopes(args.scopes)
+            expires_at = auth.expires_after(auth.parse_lifetime(args.expires))
             allowed_orgs = tuple(value for value in _clean(args.allow_org, "--allow-org") if value != org)
             allowed_teams = tuple(value for value in _clean(args.allow_team, "--allow-team") if value != team)
             token_id, secret = store.create_token(
@@ -186,8 +229,10 @@ def run_token(store, args, out=print, err=sys.stderr):
                 allowed_teams=allowed_teams,
                 label=auth.clean_label(args.label),
                 same_person=args.same_person,
+                expires_at=expires_at,
             )
-            out(f"token {token_id} for {person} ({org}/{team}), scopes {','.join(scopes)}")
+            ends = f", expires {expires_at}" if expires_at else ", no expiry"
+            out(f"token {token_id} for {person} ({org}/{team}), scopes {','.join(scopes)}{ends}")
             out(secret)
             out("This is the only time the secret is shown. The server keeps only its hash.")
             return 0
@@ -195,23 +240,11 @@ def run_token(store, args, out=print, err=sys.stderr):
             rows = store.list_tokens()
             if not rows:
                 out("no tokens")
+            now = datetime.now(timezone.utc)
             for row in rows:
-                state = f"revoked {row['revoked_at']}" if row["revoked_at"] else "active"
-                parent = f" child of {row['parent_id']}" if row["parent_id"] else ""
-                allowed = json.loads(row["allowed_orgs"]) + json.loads(row["allowed_teams"])
-                extra = f" also {','.join(allowed)}" if allowed else ""
-                label = f" [{row['label']}]" if row["label"] else ""
-                out(
-                    f"{row['id']}  {row['person']}  {row['org']}/{row['team']}{extra}  "
-                    f"{','.join(json.loads(row['scopes']))}{label}{parent}  {state}"
-                )
+                out(_token_line(row, now))
             return 0
-        count = store.revoke_token(args.token_id.strip())
-        if not count:
-            print(f"agent-memory-server: no active token {args.token_id}", file=err)
-            return 1
-        out(f"revoked {count} token{'s' if count != 1 else ''}")
-        return 0
+        return _revoke(store, args, out, err)
     except (ValueError, auth.AuthError, StoreError) as error:
         print(f"agent-memory-server: {error}", file=err)
         return 1

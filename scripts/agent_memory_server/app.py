@@ -132,17 +132,31 @@ def create_app(settings, store, embedding, retry_seconds=None):
     retry = settings.retry_seconds if retry_seconds is None else retry_seconds
 
     async def caller(request, scope):
-        """Who is calling. Raises AuthError: 401 without a valid token, 403 without the scope."""
+        """Who is calling. Raises AuthError: 401 without a valid token, 403 without the scope.
+
+        A valid token is known, not revoked (nor its parent), not expired (nor
+        its parent: code expired), and used on its resource (code resource).
+        """
         if settings.auth_off:
             return auth.Caller.local()
         secret = auth.bearer(request.headers.get("authorization"))
         if secret is None:
             raise auth.AuthError(401, "send Authorization: Bearer <token>")
-        row = await run_in_threadpool(store.token_for_secret, secret)
+        row = await run_in_threadpool(lambda: store.token_for_secret(secret, include_expired=True))
         if row is None:
-            raise auth.AuthError(401, "unknown or revoked token")
+            raise auth.AuthError(401, "unknown or revoked token", code="invalid")
+        auth.check_live(row)
+        auth.check_resource(row, request.url.path)
         found = auth.Caller.from_row(row)
-        return found.require(scope) if scope else found
+        if scope:
+            found.require(scope)
+        if auth.needs_touch(row.get("last_used_at")):
+            try:
+                await run_in_threadpool(store.token_used, row["id"])
+            except StoreError as error:
+                # Last use is a hint; a busy or full disk mustn't fail the request.
+                log.warning("%s", error)
+        return found
 
     async def embed_now():
         return await run_in_threadpool(embedding.embed_pending)
@@ -318,6 +332,7 @@ def create_app(settings, store, embedding, retry_seconds=None):
                 allowed_teams=who.allowed_teams,
                 label=label,
                 parent_id=who.token_id,
+                resource=who.resource,
             )
         )
         return JSONResponse(
@@ -326,7 +341,10 @@ def create_app(settings, store, embedding, retry_seconds=None):
         )
 
     async def refused(request, error):
-        headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
+        headers = None
+        if error.status == 401:
+            # RFC 6750: a token that was sent but can't be used is invalid_token.
+            headers = {"WWW-Authenticate": 'Bearer error="invalid_token"' if error.code else "Bearer"}
         body = {"error": str(error)}
         if error.code:
             body["code"] = error.code

@@ -471,6 +471,8 @@ class AuthOnTest(AppCase):
                 self.assertEqual(response.headers["www-authenticate"], "Bearer")
         bogus = self.client.get("/v1/memories", headers=self.as_("am_not-a-real-token"))
         self.assertEqual(bogus.status_code, 401)
+        self.assertEqual(bogus.json()["code"], "invalid")
+        self.assertEqual(bogus.headers["www-authenticate"], 'Bearer error="invalid_token"')
 
     def test_read_cant_write_and_write_cant_import(self):
         self.assertEqual(self.client.get("/v1/memories", headers=self.as_(self.reader)).status_code, 200)
@@ -536,6 +538,56 @@ class AuthOnTest(AppCase):
         self.assertEqual((who["auth"], who["token"], who["person"]), ("on", self.writer_id, "miguel"))
         self.assertEqual((who["allowed_orgs"], who["allowed_teams"]), (["Acme"], ["Platform", "Infra"]))
         self.assertEqual(who["scopes"], ["read", "write"])
+        self.assertEqual((who["expires_at"], who["source"], who["resource"]), (None, "manual", None))
+        _, ending = self.store.create_token("bo", "Acme", "Platform", ("read",), expires_at="2999-01-01T00:00:00+00:00")
+        self.assertEqual(self.client.get("/v1/whoami", headers=self.as_(ending)).json()["expires_at"], "2999-01-01T00:00:00+00:00")
+        child = self.client.post("/v1/tokens", json={"label": "cursor"}, headers=self.as_(self.writer)).json()
+        self.assertEqual(self.client.get("/v1/whoami", headers=self.as_(child["token"])).json()["source"], "child")
+
+    def test_an_expired_token_and_its_child_get_401_expired(self):
+        parent_id, parent = self.store.create_token("bo", "Acme", "Platform", ("read", "write"), expires_at="2999-01-01T00:00:00+00:00")
+        child = self.client.post("/v1/tokens", json={"label": "cursor"}, headers=self.as_(parent)).json()
+        connection = __import__("sqlite3").connect(self.store.path)
+        connection.execute("UPDATE token SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?", (parent_id,))
+        connection.commit()
+        connection.close()
+        for secret in (parent, child["token"]):
+            for path in ("/v1/whoami", "/v1/memories"):
+                with self.subTest(path=path):
+                    response = self.client.get(path, headers=self.as_(secret))
+                    self.assertEqual(response.status_code, 401)
+                    self.assertEqual(response.json()["code"], "expired")
+                    self.assertIn("for a new one", response.json()["error"])
+                    self.assertEqual(response.headers["www-authenticate"], 'Bearer error="invalid_token"')
+
+    def test_a_token_bound_to_mcp_is_refused_on_v1(self):
+        _, bound = self.store.create_token("eve", "Acme", "Platform", ("read", "write"), resource="/mcp", source="oauth")
+        for method, path in (("get", "/v1/memories"), ("get", "/v1/whoami"), ("post", "/v1/tokens")):
+            with self.subTest(path=path):
+                response = getattr(self.client, method)(path, headers=self.as_(bound), **({"json": {"label": "x"}} if method == "post" else {}))
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json()["code"], "resource")
+                self.assertEqual(response.headers["www-authenticate"], 'Bearer error="invalid_token"')
+
+    def test_a_read_works_when_its_last_use_cant_be_written(self):
+        from store_core import StoreError
+
+        def locked(token_id, now=None):
+            raise StoreError("could not record the token's use: database is locked")
+
+        self.store.token_used = locked
+        with self.assertLogs("agent_memory_server", "WARNING") as logged:
+            response = self.client.get("/v1/memories", headers=self.as_(self.reader))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("database is locked", "\n".join(logged.output))
+
+    def test_a_request_records_the_tokens_last_use(self):
+        self.assertIsNone(self.store.token_for_secret(self.reader)["last_used_at"])
+        self.assertEqual(self.client.get("/v1/memories", headers=self.as_(self.reader)).status_code, 200)
+        first = self.store.token_for_secret(self.reader)["last_used_at"]
+        self.assertIsNotNone(first)
+        self.client.get("/v1/memories", headers=self.as_(self.reader))
+        self.assertEqual(self.store.token_for_secret(self.reader)["last_used_at"], first)
 
     def test_child_tokens_for_editors(self):
         minted = self.client.post("/v1/tokens", json={"label": "claude-code"}, headers=self.as_(self.writer))

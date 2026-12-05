@@ -138,7 +138,11 @@ CREATE TABLE IF NOT EXISTS token (
   allowed_teams TEXT NOT NULL DEFAULT '[]',
   scopes TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  revoked_at TEXT
+  revoked_at TEXT,
+  expires_at TEXT,
+  resource TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  last_used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS token_parent ON token (parent_id);
 CREATE INDEX IF NOT EXISTS token_person ON token (person);
@@ -149,7 +153,17 @@ CREATE INDEX IF NOT EXISTS token_person ON token (person);
 # 3: memory.written_by, embedding_state and memory_embedding, for the server.
 #    The server's token table (PR 2c) is new, so SCHEMA creates it; no bump.
 # 4: memory_embedding.chunk_count and memory_fts (FTS5 lexical index).
-SCHEMA_VERSION = 4
+# 5: token.expires_at, resource, source and last_used_at (docs/sso-plan.md, S1).
+#    New tables need no bump: SCHEMA creates them. New columns do.
+SCHEMA_VERSION = 5
+
+# The columns version 5 adds to token, with their definitions for ALTER TABLE.
+TOKEN_COLUMNS_V5 = (
+    ("expires_at", "TEXT"),
+    ("resource", "TEXT"),
+    ("source", "TEXT NOT NULL DEFAULT 'manual'"),
+    ("last_used_at", "TEXT"),
+)
 
 
 class StoreError(Exception):
@@ -244,7 +258,10 @@ def _migrate(connection):
     Version 2 adds memory.pull_request and the memory_commit table, filled from
     each row's commit_sha. Version 3 adds memory.written_by; its tables come
     from SCHEMA. The laptop never writes them, so a v3 file still works with
-    the v2 code.
+    the v2 code. Version 4 adds the token columns the server's sign-in needs;
+    an existing child token gets source 'child', every other row 'manual'.
+    The laptop never reads the token table, so a v4 file still works with
+    the v3 code.
     """
     if connection.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
         return
@@ -276,6 +293,13 @@ def _migrate(connection):
                     SELECT rowid, id, text, subject, alarm, look_at, repo FROM memory
                     """
                 )
+            if version < 5:
+                token_columns = {row[1] for row in connection.execute("PRAGMA table_info(token)")}
+                for name, definition in TOKEN_COLUMNS_V5:
+                    if name not in token_columns:
+                        connection.execute(f"ALTER TABLE token ADD COLUMN {name} {definition}")
+                if "source" not in token_columns:
+                    connection.execute("UPDATE token SET source = 'child' WHERE parent_id IS NOT NULL")
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         connection.execute("COMMIT")
     except sqlite3.Error:

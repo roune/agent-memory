@@ -262,7 +262,7 @@ class MemoryStoreTest(unittest.TestCase):
         self.assertIsNone(hits[0]["pull_request"])
         connection = sqlite3.connect(path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(memory)")}
             self.assertIn("written_by", columns)
             self.assertEqual(connection.execute("SELECT count(*) FROM memory_fts").fetchone()[0], 1)

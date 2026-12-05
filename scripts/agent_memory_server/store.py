@@ -40,6 +40,8 @@ from agent_memory_server import auth
 _SAME_COLUMNS = tuple(name for name in CONTENT_COLUMNS if name != "superseded_by")
 
 STATE_FIELDS = ("provider", "model", "revision", "dimension", "distance", "collection")
+# How long recording a token's use waits for the write lock before it gives up.
+TOUCH_WAIT_MS = 250
 
 
 def _value(value):
@@ -377,13 +379,24 @@ class ServerStore(Store):
         label="",
         parent_id=None,
         same_person=False,
+        expires_at=None,
+        resource=None,
+        source=None,
     ):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
         A top-level token for a person who already has an active one is
         refused unless same_person, so two people can't share a name by
         accident. A child with the label of an active sibling revokes it.
+        source defaults to child for a child and manual otherwise; resource is
+        a path (auth.clean_resource); expires_at is an ISO time or None.
         """
+        source = source or ("child" if parent_id is not None else "manual")
+        if source not in auth.SOURCES:
+            raise ValueError(f"unknown token source {source!r}")
+        resource = auth.clean_resource(resource)
+        if expires_at is not None:
+            expires_at = auth.stamp(auth.parse_time(expires_at))
         secret = auth.new_secret()
         token_id = auth.new_token_id()
         stamp = utc_now()
@@ -391,8 +404,11 @@ class ServerStore(Store):
         def work(connection):
             if parent_id is None and not same_person:
                 taken = connection.execute(
-                    "SELECT id FROM token WHERE person = ? AND parent_id IS NULL AND revoked_at IS NULL LIMIT 1",
-                    (person,),
+                    """
+                    SELECT id FROM token WHERE person = ? AND parent_id IS NULL AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?) LIMIT 1
+                    """,
+                    (person, stamp),
                 ).fetchone()
                 if taken is not None:
                     raise auth.AuthError(
@@ -412,8 +428,9 @@ class ServerStore(Store):
             connection.execute(
                 """
                 INSERT INTO token (id, hash, parent_id, label, person, org, team,
-                                   allowed_orgs, allowed_teams, scopes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   allowed_orgs, allowed_teams, scopes, created_at,
+                                   expires_at, resource, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     token_id,
@@ -427,6 +444,9 @@ class ServerStore(Store):
                     json.dumps(list(allowed_teams)),
                     json.dumps(list(scopes)),
                     stamp,
+                    expires_at,
+                    resource,
+                    source,
                 ),
             )
 
@@ -453,20 +473,66 @@ class ServerStore(Store):
             lambda connection: self._revoke_ids(connection, [token_id], utc_now()), "could not revoke the token"
         )
 
-    def token_for_secret(self, secret):
-        """The active token with this secret, or None. A token whose parent is revoked is not active."""
+    def revoke_person(self, person):
+        """Revoke every active token of this person, and their children. Returns how many were revoked."""
+
+        def work(connection):
+            ids = [
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM token WHERE person = ? AND revoked_at IS NULL ORDER BY created_at, id", (person,)
+                )
+            ]
+            return self._revoke_ids(connection, ids, utc_now())
+
+        return self._transaction(work, "could not revoke the tokens")
+
+    def token_used(self, token_id, now=None):
+        """Record a use in last_used_at, at most once per auth.TOUCH_EVERY. Returns whether it wrote.
+
+        It waits at most TOUCH_WAIT for the write lock, since a read is
+        waiting on it; StoreError when it can't write.
+        """
+        moment = auth.parse_time(now) if now else None
+        moment = moment or auth.parse_time(utc_now())
+        cutoff = auth.stamp(moment - auth.TOUCH_EVERY)
+        connection = self._open()
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {TOUCH_WAIT_MS}")
+            return bool(
+                connection.execute(
+                    "UPDATE token SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
+                    (auth.stamp(moment), token_id, cutoff),
+                ).rowcount
+            )
+        except sqlite3.Error as error:
+            raise StoreError(f"could not record the token's use: {error}") from error
+        finally:
+            connection.close()
+
+    def token_for_secret(self, secret, include_expired=False):
+        """The token with this secret, unless it or its parent is revoked or expired; else None.
+
+        The row carries its parent's expires_at as parent_expires_at. Only
+        the request check passes include_expired, to answer 401 with code
+        expired (auth.check_live) rather than "unknown"; every other lookup
+        gets None for an expired token.
+        """
         with self._connection(create=False) as connection:
             if connection is None:
                 return None
             row = connection.execute(
                 """
-                SELECT t.* FROM token t LEFT JOIN token p ON p.id = t.parent_id
+                SELECT t.*, p.expires_at AS parent_expires_at FROM token t LEFT JOIN token p ON p.id = t.parent_id
                 WHERE t.hash = ? AND t.revoked_at IS NULL
                   AND (t.parent_id IS NULL OR (p.id IS NOT NULL AND p.revoked_at IS NULL))
                 """,
                 (auth.hash_secret(secret),),
             ).fetchone()
-        return None if row is None else dict(row)
+        if row is None:
+            return None
+        row = dict(row)
+        return row if include_expired or not auth.is_expired(row) else None
 
     def list_tokens(self):
         """Every token, oldest first, without hashes."""
@@ -475,9 +541,10 @@ class ServerStore(Store):
                 return []
             rows = connection.execute(
                 """
-                SELECT id, parent_id, label, person, org, team, allowed_orgs, allowed_teams,
-                       scopes, created_at, revoked_at
-                FROM token ORDER BY created_at, id
+                SELECT t.id, t.parent_id, t.label, t.person, t.org, t.team, t.allowed_orgs, t.allowed_teams,
+                       t.scopes, t.created_at, t.revoked_at, t.expires_at, t.resource, t.source, t.last_used_at,
+                       p.expires_at AS parent_expires_at
+                FROM token t LEFT JOIN token p ON p.id = t.parent_id ORDER BY t.created_at, t.id
                 """
             ).fetchall()
         return [dict(row) for row in rows]
@@ -486,4 +553,7 @@ class ServerStore(Store):
         with self._connection(create=False) as connection:
             if connection is None:
                 return 0
-            return connection.execute("SELECT count(*) FROM token WHERE revoked_at IS NULL").fetchone()[0]
+            return connection.execute(
+                "SELECT count(*) FROM token WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                (utc_now(),),
+            ).fetchone()[0]

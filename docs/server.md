@@ -148,7 +148,7 @@ Approve asks again for a git bundle stored as a change: it reads the outbox, the
 | Route | Scope | Purpose |
 | --- | --- | --- |
 | `GET /v1/health` | none | Liveness, the server's `version` (the installed package's, for example `0.2.0`). A server with no `version` field is older than 0.2.0, Qdrant readiness, auth on or off, the embedder and its collection, and the counts of memories and pending rows. |
-| `GET /v1/whoami` | any token | The token's id, label, person, org, team, the orgs and teams it may write as, and its scopes. With auth off, it says identity comes from the request body. |
+| `GET /v1/whoami` | any token that works on `/v1` | The token's id, label, person, org, team, the orgs and teams it may write as, its scopes, when it expires (`expires_at`, its parent's when that comes first, or null), its `resource` and its `source`. With auth off, it says identity comes from the request body. |
 | `GET /v1/memories?team&org&repo&person&kind&domain&tool&session_id&since&until&limit&offset` | read | Metadata query. `since` and `until` are ISO-8601 times with a zone, or a date; they are compared in UTC, and anything else is a 400. |
 | `GET /v1/memories/{id}` | read | One memory with its commits. 404 when missing. |
 | `GET /v1/repos` | read | `{repos: [{repo, memories, last_occurred_at}]}`, one entry for each repo that has a memory, by repo. It isn't on `/v1/health`, which needs no token, so repo names don't show to anyone who can reach the server. |
@@ -281,7 +281,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 
 ## Auth and tokens
 
-With auth on, every route but `/v1/health` needs `Authorization: Bearer am_…`. A token is minted by a server command, shown once, and stored only as its sha256.
+With auth on, every route but `/v1/health` needs `Authorization: Bearer am_…`. A token is minted by a server command, shown once, and stored only as its sha256. It may have an end (`--expires`) and a resource, a path it is bound to.
 
 ```mermaid
 flowchart TD
@@ -289,9 +289,13 @@ flowchart TD
   health -- yes --> answer["the route"]
   health -- no --> bearer{"Authorization:<br/>Bearer am_…?"}
   bearer -- no --> r401a["401"]
-  bearer -- yes --> known{"an active token?<br/>(not revoked, nor its parent)"}
-  known -- no --> r401b["401"]
-  known -- yes --> scope{"has the route's scope?<br/>read · write · admin"}
+  bearer -- yes --> known{"a known token?<br/>(not revoked, nor its parent)"}
+  known -- no --> r401b["401<br/>code: invalid"]
+  known -- yes --> live{"not expired,<br/>nor its parent?"}
+  live -- no --> r401c["401<br/>code: expired"]
+  live -- yes --> bound{"the path is under<br/>its resource, if any?"}
+  bound -- no --> r401d["401<br/>code: resource"]
+  bound -- yes --> scope{"has the route's scope?<br/>read · write · admin"}
   scope -- no --> r403a["403"]
   scope -- yes --> write{"POST /v1/memories?"}
   write -- no --> answer
@@ -305,7 +309,10 @@ flowchart TD
 - **Scopes don't imply each other.** A laptop's token is `read,write`. An editor gets a read-only child from `POST /v1/tokens`, which needs both `read` and `write`, so a write-only token can't mint read access.
 - **Admin is for `migrate` only.** `agent-memory migrate` (PR 4) needs `admin`. Mint a separate token for it, and revoke it when the move is done: import keeps each row's own `person`, so an admin token can write as anyone.
 - **Identity:** `person` always comes from the token. `org` and `team` default to the token's own, and a write may name another only if the token lists it (`--allow-org`, `--allow-team`).
-- **Children:** a child token belongs to the same person, with `read` only. Revoking a token revokes every token minted from it.
+- **Children:** a child token belongs to the same person, with `read` only, and the parent's resource. Revoking a token revokes every token minted from it, and a child stops working when its parent expires.
+- **Expiry:** a token made with `--expires 90d` (or `12h`) stops working at that time; without it, it never expires. An expired token gets 401 with `"code": "expired"`, and an unknown or revoked one `"code": "invalid"`, both with `WWW-Authenticate: Bearer error="invalid_token"`, so a client can tell them apart and from a request that sent no token. An expired token no longer holds its person's name for `token create`. The CLI's outbox keeps its queue on any 401, as before.
+- **Resource:** a token bound to a path, such as `/mcp`, works on that path and below it, on a path-segment boundary (`/mcp/x`, not `/mcpx`), and gets 401 with `"code": "resource"` anywhere else. Hand-made tokens have none and work everywhere. Sign-in sets it ([sso-plan.md](sso-plan.md)).
+- **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, and `signin`, `setup` and `oauth` once sign-in lands) and when it was last used, written at most once an hour so a read rarely becomes a write.
 - **Import keeps people:** `/v1/admin/import` keeps each row's own `person`, because it moves memories that are already kept. That is why it needs `admin`.
 - **Supersede crosses orgs.** A write may supersede a memory in any org, not only the token's own. The stamp links the old row to the new one (`superseded_by`); the old text never changes, and every read token still sees both. This is intended: each person answers for what they write. Controls on it can come later.
 
@@ -316,11 +323,14 @@ docker compose exec server agent-memory-server token create --person miguel --or
   --scopes read,write [--allow-team infra] [--label laptop] [--same-person]
 docker compose exec server agent-memory-server token create --person miguel --org acme --team platform \
   --scopes admin --label migrate --same-person       # for agent-memory migrate; revoke it afterwards
+docker compose exec server agent-memory-server token create --person ci --org acme --team platform \
+  --scopes read --label ci --expires 90d             # ends in 90 days; 12h and never work too
 docker compose exec server agent-memory-server token list
 docker compose exec server agent-memory-server token revoke t_1a2b3c4d5e6f
+docker compose exec server agent-memory-server token revoke --person miguel   # every active token of miguel
 ```
 
-`token create` prints the secret once. It refuses a `--person` who already has an active token, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes. With auth on and no tokens yet, `serve` logs the command to create the first one.
+`token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, and their children. With auth on and no tokens yet, `serve` logs the command to create the first one.
 
 ## A write, step by step
 
@@ -402,7 +412,7 @@ In compose, the variables in the settings table below come from `.env`. To switc
 ```
 agent-memory-server serve [--host 0.0.0.0] [--port 8765]
 agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
-agent-memory-server token create | list | revoke
+agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
 ```
 
 `serve` holds `/data/server.lock`. `reindex` takes the same lock, so stop the server first:
