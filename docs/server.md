@@ -152,7 +152,7 @@ Approve asks again for a git bundle stored as a change: it reads the outbox, the
 | `GET /v1/memories?team&org&repo&person&kind&domain&tool&session_id&since&until&limit&offset` | read | Metadata query. `since` and `until` are ISO-8601 times with a zone, or a date; they are compared in UTC, and anything else is a 400. |
 | `GET /v1/memories/{id}` | read | One memory with its commits. 404 when missing. |
 | `GET /v1/repos` | read | `{repos: [{repo, memories, last_occurred_at}]}`, one entry for each repo that has a memory, by repo. It isn't on `/v1/health`, which needs no token, so repo names don't show to anyone who can reach the server. |
-| `POST /v1/search` `{query, repo?, domain?, kind?, org?, team?, person?, limit?}` | read | The MCP `search` tool over `/v1`, for a client that isn't an MCP session, such as `agent-memory mcp`. The same answer: `{query, filter, results, not_yet_searchable}`, best match first, with the newer side of a supersede first. Any other key is a 400. A blank or too long query, a bad `limit` or an unknown filter is a 400. Qdrant down, the collection missing or an embedder mismatch is a 503. |
+| `POST /v1/search` `{query, repo?, domain?, kind?, org?, team?, person?, limit?}` | read | The MCP `search` tool over `/v1`, for a client that isn't an MCP session, such as `agent-memory mcp`. Hybrid search fusing Qdrant dense chunks and SQLite FTS5 BM25 with Reciprocal Rank Fusion: `{query, filter, results, not_yet_searchable, search_mode, notice?}`, best match first, with the newer side of a supersede first. Any other key is a 400. A blank or too long query, a bad `limit` or an unknown filter is a 400. When Qdrant is down, the collection is missing, or the embedder mismatches, `AGENT_MEMORY_FTS_FALLBACK=on` (the default) falls back to FTS5 keyword results with `search_mode: "fts_fallback"` and a `notice`; `AGENT_MEMORY_FTS_FALLBACK=off` returns 503 instead. |
 | `POST /v1/memories` | write | Approve. The body has the fields of the document `approve()` builds, and nothing else: an unknown key, `transcript_path` included, gets a 400. With auth on, `person` comes from the token (see below). Returns `{id, updated_at, embedded}`: 201 when new, 200 for an identical resend, 409 with the stored text for different content under an existing id. |
 | `POST /v1/rejections` `{repo, shas}` | write | Remembers rejected commits. |
 | `POST /v1/commits/status` `{repo, shas}` | read | `{commits: {sha: {kept, rejected}}}`. Abbreviated hashes match both ways. |
@@ -168,7 +168,7 @@ With auth off, every caller has every scope.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `search` | `query`, and optional `repo`, `domain`, `kind`, `org`, `team`, `person`, `limit` (10, at most 50) | `results`, best match first: each memory in `get`'s shape plus `score`. A superseded hit never comes before the memory that supersedes it when both are hits (see below). `not_yet_searchable` counts the rows still waiting to be embedded. |
+| `search` | `query`, and optional `repo`, `domain`, `kind`, `org`, `team`, `person`, `limit` (10, at most 50) | `results`, best match first (hybrid Qdrant dense chunks + SQLite FTS5 BM25 fused via RRF): each memory in `get`'s shape plus `score`, along with `search_mode` (`"hybrid"` or `"fts_fallback"`) and optional `notice` on fallback. A superseded hit never comes before the memory that supersedes it when both are hits (see below). `not_yet_searchable` counts the rows still waiting to be embedded. |
 | `get` | `document_id` | One memory with its commits, as `GET /v1/memories/{id}` returns it. |
 | `list` | optional `repo`, `domain`, `kind`, `org`, `team`, `person`, `since`, `until`, `limit` (20, at most 100), `offset` (0) | `memories`, newest `occurred_at` first. No ranking. `since` and `until` are ISO-8601 times with a zone, or a date (midnight UTC); anything else is a tool error. `filter` echoes every filter that applied, `since` and `until` as the UTC bounds compared. `limit` is the page size used, after clamping. `offset` skips that many rows, like the CLI's `list --offset`; `next_offset` is the offset of the next page, or `null` on the last one. Rows with the same `occurred_at` come in descending `document_id` order, so pages neither overlap nor skip; a memory approved while you page shifts later rows down by one, so the next page can repeat a row. A negative `offset` is a tool error. |
 
@@ -176,14 +176,17 @@ With auth off, every caller has every scope.
 flowchart LR
   ask["search(query, repo?)"] --> embed["embed the query<br/>(the server's embedder)"]
   embed --> qdrant[("active collection<br/>filtered on the payload indexes")]
-  qdrant -- "document_ids + scores" --> sqlite[("memories.sqlite")]
+  ask --> fts[("SQLite FTS5<br/>lexical BM25")]
+  qdrant -- "deduped document_ids" --> rrf["RRF fusion (k=60)"]
+  fts -- "document_ids" --> rrf
+  rrf --> sqlite[("memories.sqlite")]
   sqlite -- "the rows, as get returns them" --> hits["results"]
 ```
 
 - **Superseded memories are returned.** A memory with `superseded_by` has a newer one, and that one has `supersedes`. Nothing is hidden, because a supersede may come from another org: the reader sees both notes and decides. Ranking by the caller's org is a later option.
 - **The newer side of a supersede is read first.** When `search` finds a memory and the one that supersedes it, and the old one scored higher, the old one moves down to just after the newer one, so an agent reading from the top meets the current note first. Only that hit moves, and only down; its score, its links and every other hit stay as they were, so `score` isn't always descending. When the newer one already scored higher, nothing moves. A chain v1 → v2 → v3, scored in that order, comes out v3, v2, v1 at v3's place. When the newer memory isn't a hit (another filter, or past `limit`), the old one keeps its place, and its `superseded_by` says to get the newer one. The order ignores org: a supersede from another org moves the old note down the same way.
 - **The rows come from SQLite.** Qdrant only finds the ids. So `text` and `superseded_by` are current even when a point is still waiting for the retry loop.
-- **Failures are tool errors.** Qdrant down, the collection missing, or an embedder mismatch makes `search` answer with `isError` and a message. The server keeps running, and `get` and `list` still work.
+- **Fallback and tool errors.** With `AGENT_MEMORY_FTS_FALLBACK=on` (default), Qdrant down, a missing collection, or an embedder mismatch falls back to SQLite FTS5 keyword results with `search_mode: "fts_fallback"` and a `notice`. With `AGENT_MEMORY_FTS_FALLBACK=off`, those conditions make `search` answer with `isError` and a message. Either way, the server keeps running, and `get` and `list` still work.
 - **Auth.** With auth on, every request to `/mcp` needs a token with the `read` scope, checked before the SDK sees it. A session belongs to the token that opened it: another token gets a 404 for it, as if it didn't exist, and can't end it. A session doesn't outlive its token either: a revoked token gets a 401 on its next request.
 - **Sessions** are the SDK's, kept in memory. After a restart a client's old session gets a 404, and the client starts a new one.
 
@@ -517,8 +520,8 @@ flowchart TD
 
 Each embedder gets its own Qdrant collection, `memories-<provider>-<dimension>-<hash8>`. The default is `memories-fastembed-384-2d705fdd`. The collection's metadata records the provider, model, revision, dimension and distance, and so does the `embedding_state` row in `memories.sqlite`.
 
-- **On write:** every row the active collection lacks is embedded, including an old row whose `superseded_by` just changed.
-- **Qdrant down:** the row is still stored and the response says `embedded: false`. The server tries again at startup and every 30 seconds (`AGENT_MEMORY_EMBED_RETRY`).
+- **On write:** every row the active collection lacks is embedded, including an old row whose `superseded_by` just changed. Long notes (over 1,500 characters) are split into overlapping chunks (`chunk_index`, `chunk_count`) so content past `bge-small-en-v1.5`'s 512-token window remains searchable; stale tail chunks are cleared after upsert, and `search` deduplicates hits by `document_id`.
+- **Qdrant down:** the row is still stored and the response says `embedded: false`. The server tries again at startup and every 30 seconds (`AGENT_MEMORY_EMBED_RETRY`). While Qdrant is unavailable, `search` falls back to SQLite FTS5 keyword results with a `notice` unless `AGENT_MEMORY_FTS_FALLBACK=off`.
 - **Mismatch:** at startup the server compares the configured embedder with `embedding_state`, and with the live collection's vector size. On any mismatch it refuses to start, and names the command that fixes it.
 
 In compose, the variables in the settings table below come from `.env`, but for the sign-in ones, which the compose files don't pass through yet. To switch models, set `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` there, then run `reindex` as below.
@@ -547,7 +550,7 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 
 `scripts/embed --rebuild` runs those three steps with `reindex --rebuild`, and `scripts/embed --prune` with `reindex --prune --yes --include-legacy`. It refuses every other flag, `--repo` among them, and goes away one release after the cutover.
 
-- **`reindex`** embeds every row the configured embedder's collection lacks. It checks that the point count matches the row count, then makes that collection the active one.
+- **`reindex`** embeds every row the configured embedder's collection lacks. It checks that the Qdrant point count matches the expected chunk count recorded in `memories.sqlite`, then makes that collection the active one. Deployments upgrading from v0.3.0 keep `chunk_count = 1` for already-embedded rows; run `agent-memory-server reindex --rebuild` once if you want pre-existing notes over 1,500 characters split into chunks.
 - **`--rebuild`** drops that collection first.
 - **`--prune`** lists the other collections whose name starts with `memories`. With `--yes` it deletes them.
 
@@ -567,6 +570,7 @@ Start the server again with `up -d`, not `docker compose start server`: with Doc
 | `AGENT_MEMORY_MODELS_DIR` | `/opt/agent-memory/models` in the image | Where the baked checkpoint is. The image sets `HF_HUB_OFFLINE=1`, so the server never downloads a model. |
 | `AGENT_MEMORY_OIDC_ISSUER`, `AGENT_MEMORY_PUBLIC_URL`, `AGENT_MEMORY_OIDC_CLIENT_ID`, `AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE` | none | Sign-in; see [Sign-in](#sign-in). |
 | `AGENT_MEMORY_EMBEDDER`, `AGENT_MEMORY_EMBED_MODEL` | `fastembed`, `BAAI/bge-small-en-v1.5` | See [embedding-model.md](embedding-model.md). |
+| `AGENT_MEMORY_FTS_FALLBACK` | `on` | When `on` (default), `search` falls back to SQLite FTS5 keyword results with a `notice` if Qdrant or the embedder is unavailable. Set `off` to return `503` / `QueryUnavailable` instead. |
 
 ## Tests
 
