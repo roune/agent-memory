@@ -404,16 +404,16 @@ def create_app(settings, store, embedding, retry_seconds=None, provider=None):
     )
     if not settings.signin_on:
         return BrowserRules(app, settings.allowed_hosts, settings.allowed_origins)
-    from agent_memory_server import oauth, oidc
+    from agent_memory_server import admin, oauth, oidc
 
     provider = provider or oidc.Provider(settings.oidc_issuer, settings.oidc_client_id)
-    for route in oauth.routes(settings, store, provider):
-        app.router.routes.append(route)
+    app.router.routes.extend(oauth.routes(settings, store, provider))
+    app.router.routes.extend(admin.routes(settings, store, provider))
     return BrowserRules(
         app,
         settings.allowed_hosts,
         settings.allowed_origins,
         any_origin_paths=oauth.ANY_ORIGIN_PATHS,
-        form_paths=oauth.FORM_PATHS,
+        form_paths=oauth.FORM_PATHS | admin.FORM_PATHS,
     )
 

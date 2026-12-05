@@ -438,7 +438,7 @@ The confirmation and consent pages, `/oauth/code`, the panel and the account pag
   - The panel asks for a new sign-in after an hour without use.
 - **Every request reads the person's role again** from SQLite, so a demotion or removal applies at the next click.
 - **No GET changes anything.**
-- **Every POST** must come from the public URL's `Origin`, and carry a one-time value tied to the session or the pending authorization. These pages are the only ones besides `/oauth/token` and `/oauth/revoke` that take form-encoded POSTs.
+- **Every POST** must come from the public URL's `Origin`, and carry a value tied to the session (an HMAC of its secret) or to the pending authorization (one-time). These pages are the only ones besides `/oauth/token` and `/oauth/revoke` that take form-encoded POSTs.
 - **Headers.**
   - Every page sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'`, plus `Referrer-Policy: same-origin` and `Cache-Control: no-store`. Not `no-referrer`: with it, a browser sends `Origin: null` on a form's POST, which the `Origin` rule below refuses. Redirects send `no-referrer`.
   - A form whose answer leaves the server, such as Continue to the provider, answers with a page that moves on by meta refresh, not a redirect. Chrome checks `form-action` on every redirect after a form's POST, so a redirect would block a provider that redirects through another origin, and CSP can't name an `[::1]` redirect.

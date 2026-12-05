@@ -28,10 +28,11 @@ demotion or a team change reaches tokens already issued.
 import json
 import re
 from dataclasses import dataclass, replace
+from datetime import timedelta
 
 from store_core import utc_now
 
-from agent_memory_server import auth
+from agent_memory_server import auth, browser_session
 
 ROLES = ("reader", "member", "admin", "owner")
 ROLE_SCOPES = {
@@ -45,6 +46,8 @@ SIGNIN_SOURCES = ("signin", "setup", "oauth")
 STATUSES = ("invited", "active", "removed")
 GOOGLE_ISSUER = "https://accounts.google.com"
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}")
+# The audit log keeps a year.
+AUDIT_FOR = timedelta(days=365)
 # A person name made from a claim: one path segment, short, no spaces.
 _NAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 
@@ -222,9 +225,11 @@ def _set(connection, name, value):
 
 
 def add_audit(connection, actor, action, target="", detail=None):
+    now = utc_now()
+    connection.execute("DELETE FROM audit WHERE at < ?", (auth.stamp(auth.parse_time(now) - AUDIT_FOR),))
     connection.execute(
         "INSERT INTO audit (at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
-        (utc_now(), actor or "", action, target or "", json.dumps(detail or {}, sort_keys=True)),
+        (now, actor or "", action, target or "", json.dumps(detail or {}, sort_keys=True)),
     )
 
 
@@ -315,15 +320,38 @@ def list_members(store):
     )
 
 
-def audit_log(store, limit=200):
-    """The newest audit entries first."""
+def audit_log(store, limit=200, action=None, actor=None, target=None):
+    """The newest audit entries first; action, actor and target filter on an exact value."""
+    where, values = [], []
+    for column, value in (("action", action), ("actor", actor), ("target", target)):
+        if value:
+            where.append(f"{column} = ?")
+            values.append(value)
+    sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
     return _read(
         store,
-        lambda connection: [
-            {**dict(row), "detail": json.loads(row["detail"])}
-            for row in connection.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,))
-        ],
+        lambda connection: [{**dict(row), "detail": json.loads(row["detail"])} for row in connection.execute(sql, values)],
         [],
+    )
+
+
+def token_counts(store):
+    """{person: how many active, unexpired tokens they hold}."""
+    return _read(
+        store,
+        lambda connection: {
+            row["person"]: row["n"]
+            for row in connection.execute(
+                """
+                SELECT person, count(*) AS n FROM token
+                WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) GROUP BY person
+                """,
+                (utc_now(),),
+            )
+        },
+        {},
     )
 
 
@@ -347,9 +375,13 @@ def invite(store, email, person, role, team, actor="host", provisioning="invited
 
     The name may already have hand-made tokens: inviting an email under that
     name is how an admin links them. A name or email that belongs to another
-    member is refused.
+    member is refused, but for the email of a removed member: an email that
+    passed to someone else. That member keeps their name, with the email
+    <name>@removed.invalid. The first owner's role is changed only on the host.
     """
     email = clean_email(email)
+    if email.endswith(".invalid"):
+        raise ValueError(f"{email} can't be invited: .invalid addresses are kept for removed members")
     person = check_person(person)
     role = check_role(role)
     team = _check_team(team)
@@ -357,10 +389,16 @@ def invite(store, email, person, role, team, actor="host", provisioning="invited
     def work(connection):
         by_email = _member(connection, "email", email)
         by_person = _member(connection, "person", person)
-        if by_email is not None and by_email.person != person:
-            raise ValueError(f"{email} is already the member {by_email.person}")
         if by_person is not None and by_person.email != email:
             raise ValueError(f"the name {person} already belongs to {by_person.email}")
+        if by_person is not None and by_person.first_owner and role != by_person.role:
+            raise ValueError("only the host demotes the first owner: agent-memory-server owner remove")
+        if by_email is not None and by_email.person != person:
+            if by_email.status != "removed":
+                raise ValueError(f"{email} is already the member {by_email.person}")
+            released = f"{by_email.person}@removed.invalid"
+            _save(connection, replace(by_email, email=released))
+            add_audit(connection, actor, "member_email_released", by_email.person, {"email": email, "to": person})
         existing = by_person
         member = Member(
             person=person,
@@ -494,6 +532,72 @@ def undo_rebind(store, email, actor="host"):
         return member
 
     return store._transaction(work, "could not undo the rebind")
+
+
+def change(store, person, role=None, team=None, actor="host"):
+    """Change a member's role, team, or both. Returns the Member. Audited when something changed."""
+    role = check_role(role) if role else None
+    team = _check_team(team) if team else None
+
+    def work(connection):
+        member = _member(connection, "person", person)
+        if member is None:
+            raise ValueError(f"no member is called {person}")
+        if member.first_owner and role and role != member.role:
+            raise ValueError("only the host demotes the first owner: agent-memory-server owner remove")
+        updated = replace(member, role=role or member.role, team=team or member.team)
+        updated = replace(updated, other_teams=tuple(t for t in updated.other_teams if t != updated.team))
+        if updated == member:
+            return member
+        _save(connection, updated)
+        add_audit(
+            connection,
+            actor,
+            "member_changed",
+            person,
+            {"from": {"role": member.role, "team": member.team}, "to": {"role": updated.role, "team": updated.team}},
+        )
+        return updated
+
+    return store._transaction(work, "could not change the member")
+
+
+def _sign_out(store, connection, person):
+    # A code not yet exchanged would otherwise give a token after the sign-out.
+    connection.execute("DELETE FROM oauth_code WHERE person = ? AND used_at IS NULL", (person,))
+    ids = [
+        row["id"]
+        for row in connection.execute("SELECT id FROM token WHERE person = ? AND revoked_at IS NULL", (person,))
+    ]
+    return store._revoke_ids(connection, ids, utc_now()), browser_session.end_person(connection, person)
+
+
+def sign_out_everywhere(store, person, actor="host"):
+    """Revoke every token and end every browser session of a member, who stays a member. Returns (tokens, sessions)."""
+
+    def work(connection):
+        if _member(connection, "person", person) is None:
+            raise ValueError(f"no member is called {person}")
+        tokens, sessions = _sign_out(store, connection, person)
+        add_audit(connection, actor, "signed_out_everywhere", person, {"tokens": tokens, "sessions": sessions})
+        return tokens, sessions
+
+    return store._transaction(work, "could not sign the member out")
+
+
+def remove(store, person, actor="host"):
+    """Remove a member: revoke their tokens, end their sessions, and refuse their sign-in until invited again."""
+
+    def work(connection):
+        member = _member(connection, "person", person)
+        if member is None:
+            raise ValueError(f"no member is called {person}")
+        tokens, sessions = _sign_out(store, connection, person)
+        _save(connection, replace(member, status="removed"))
+        add_audit(connection, actor, "member_removed", person, {"tokens": tokens, "sessions": sessions})
+        return replace(member, status="removed")
+
+    return store._transaction(work, "could not remove the member")
 
 
 def _person_name(claims, rule, email):

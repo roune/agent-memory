@@ -23,6 +23,12 @@ client secret.
 Every redirect back to the client carries iss (RFC 9207). Errors before the
 redirect URI is known are an HTML page, never a redirect. The consent form's
 answers move on by pages.forward(), not a redirect (see pages.py).
+
+Every provider sign-in leaves a browser session (browser_session.py) in
+__Host-am_session. Continue on the confirmation page skips the provider when
+that session's provider sign-in is less than an hour old. The admin panel
+signs in through the same pages as PANEL_CLIENT, which ends with the session
+and a redirect to the panel instead of a code.
 """
 
 import logging
@@ -34,7 +40,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from agent_memory_server import auth, members, oauth_store, oidc, pages
+from agent_memory_server import auth, browser_session, members, oauth_store, oidc, pages
 
 log = logging.getLogger("agent_memory_server")
 
@@ -43,6 +49,10 @@ CLI_SCOPES = ("read", "write")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOOPBACK_PATH = "/callback"
 SIGNIN_COOKIE = "__Host-am_signin"
+SESSION_COOKIE = "__Host-am_session"
+# The admin panel signs in through the same pages, as this client, and ends
+# with a browser session instead of a code.
+PANEL_CLIENT = "agent-memory-panel"
 PROVIDER_SCOPES = "openid email profile"
 CALLBACK_PATH = "/oauth/callback"
 CODE_PATH = "/oauth/code"
@@ -184,6 +194,46 @@ def routes(settings, store, provider):
     def no_redirect(title, message, status=400):
         return pages.page(title, f"<p>{pages.escape(message)}</p>", status=status)
 
+    def refuse(row, error, description, after_form=False):
+        """A sign-in that ends in an error: back to the client, or for the panel, a page here.
+
+        The panel's own error isn't put in its URL, so no link can make the
+        panel show text of someone else's choosing.
+        """
+        if row["client_id"] == PANEL_CLIENT:
+            body = f'<p>{pages.escape(description)}</p><p><a href="/admin">Back to the admin panel</a></p>'
+            return pages.page("Can't sign in to the admin panel", body, status=403)
+        return back_to_client(
+            row["redirect_uri"], row["client_state"], after_form=after_form, error=error, error_description=description
+        )
+
+    async def signed_in(request):
+        """The Member behind this browser's session when its provider sign-in is fresh and they are active."""
+        session = await run_in_threadpool(browser_session.find, store, request.cookies.get(SESSION_COOKIE))
+        if session is None or not session["fresh"]:
+            return None
+        member = await run_in_threadpool(members.member_by_person, store, session["person"])
+        return member if member is not None and member.status == "active" else None
+
+    async def complete(row, member, new_session, after_form=False):
+        """The end of a sign-in: the code back to the client, or the panel. A new provider sign-in starts a session.
+
+        after_form: it answers the consent form, so a client outside this
+        server gets a forward page, not a redirect.
+        """
+        if row["client_id"] == PANEL_CLIENT:
+            response = pages.redirect(row["redirect_uri"])
+        else:
+            scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
+            if not scopes:
+                return refuse(row, "access_denied", f"a {member.role} can't {' or '.join(row['scopes'])}", after_form)
+            code = await run_in_threadpool(oauth_store.issue_code, store, row, member.person, scopes)
+            response = back_to_client(row["redirect_uri"], row["client_state"], after_form=after_form, code=code)
+        if new_session:
+            value = await run_in_threadpool(browser_session.create, store, member.person)
+            pages.set_cookie(response, SESSION_COOKIE, value, browser_session.SESSION_FOR)
+        return response
+
     async def authorize(request):
         params = request.query_params
         if any(len(params.getlist(name)) > 1 for name in _ONE_OF_EACH):
@@ -226,6 +276,8 @@ def routes(settings, store, provider):
             oauth_store.start, store, CLI_CLIENT, redirect_uri, client_state, challenge, resource, requested, lifetime
         )
         what = " and ".join(requested)
+        member = await signed_in(request)
+        who = member.person if member is not None else "the person who signs in next"
         until = f"until {_day(ends)}" if ends else "with no end date"
         if redirect_uri == issuer + CODE_PATH:
             handoff = "The next page shows a code to paste into that terminal."
@@ -233,14 +285,19 @@ def routes(settings, store, provider):
             handoff = f"It hands the sign-in back to the terminal on this computer (port {urlsplit(redirect_uri).port or 80})."
         body = (
             f"<p><strong>agent-memory login</strong>, on a terminal, asks to <strong>{pages.escape(what)}</strong> "
-            f"the memories on this server as the person who signs in next, {pages.escape(until)}.</p>"
+            f"the memories on this server as {pages.escape(who)}, {pages.escape(until)}.</p>"
             f"<p>{pages.escape(handoff)}</p>"
             "<p class=\"note\">If you didn't just run agent-memory login, close this page.</p>"
             "<form method=\"post\" action=\"/oauth/consent\">"
             f"<input type=\"hidden\" name=\"pending\" value=\"{pages.escape(pending_id)}\">"
             f"<input type=\"hidden\" name=\"value\" value=\"{pages.escape(value)}\">"
             "<button class=\"primary\" name=\"action\" value=\"continue\">Continue</button>"
-            "<button name=\"action\" value=\"cancel\">Cancel</button>"
+            + (
+                "<button name=\"action\" value=\"another\">Use another account</button>"
+                if member is not None
+                else ""
+            )
+            + "<button name=\"action\" value=\"cancel\">Cancel</button>"
             "</form>"
         )
         return pages.page("Sign in to agent-memory", body)
@@ -257,14 +314,8 @@ def routes(settings, store, provider):
             row = await run_in_threadpool(oauth_store.cancel, store, pending_id, value)
             if row is None:
                 return no_redirect("This page has expired", "Run agent-memory login again.", status=403)
-            return back_to_client(
-                row["redirect_uri"],
-                row["client_state"],
-                after_form=True,
-                error="access_denied",
-                error_description="the sign-in was cancelled",
-            )
-        if action != "continue":
+            return refuse(row, "access_denied", "the sign-in was cancelled", after_form=True)
+        if action not in ("continue", "another"):
             return no_redirect("Refused", "Choose Continue or Cancel.", status=400)
         found = await run_in_threadpool(oauth_store.confirm, store, pending_id, value)
         if found is None:
@@ -272,17 +323,21 @@ def routes(settings, store, provider):
                 "This page has expired", "It was already used, or is more than ten minutes old. Run agent-memory login again.", status=403
             )
         row, state, cookie = found
+        if action == "another":
+            # Someone else at this browser: end its session, and go to the provider.
+            await run_in_threadpool(browser_session.end, store, request.cookies.get(SESSION_COOKIE))
+            member = None
+        else:
+            member = await signed_in(request)
+        if member is not None:
+            # A provider sign-in in this browser less than an hour ago: no need to go back.
+            row, _ = await run_in_threadpool(oauth_store.finish, store, state, cookie)
+            return await complete(row, member, new_session=False, after_form=True)
         try:
             configuration = await run_in_threadpool(provider.configuration)
         except oidc.ProviderError as error:
             log.warning("sign-in: %s", error)
-            return back_to_client(
-                row["redirect_uri"],
-                row["client_state"],
-                after_form=True,
-                error="temporarily_unavailable",
-                error_description="the sign-in provider can't be reached",
-            )
+            return refuse(row, "temporarily_unavailable", "the sign-in provider can't be reached", after_form=True)
         target = with_query(
             configuration["authorization_endpoint"],
             {
@@ -297,19 +352,11 @@ def routes(settings, store, provider):
             },
         )
         response = pages.forward(target)
-        response.set_cookie(
-            SIGNIN_COOKIE,
-            cookie,
-            max_age=int(oauth_store.PENDING_FOR.total_seconds()),
-            path="/",
-            secure=True,
-            httponly=True,
-            samesite="lax",
-        )
+        pages.set_cookie(response, SIGNIN_COOKIE, cookie, oauth_store.PENDING_FOR)
         return response
 
     def _clear(response):
-        response.delete_cookie(SIGNIN_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        pages.clear_cookie(response, SIGNIN_COOKIE)
         return response
 
     async def callback(request):
@@ -327,7 +374,7 @@ def routes(settings, store, provider):
             )
 
         def fail(error, description):
-            return _clear(back_to_client(row["redirect_uri"], row["client_state"], error=error, error_description=description))
+            return _clear(refuse(row, error, description))
 
         try:
             configuration = await run_in_threadpool(provider.configuration)
@@ -363,11 +410,7 @@ def routes(settings, store, provider):
         except OSError as error:
             log.error("sign-in: can't read the client secret file: %s", error)
             return fail("server_error", "the server can't read its client secret")
-        scopes = tuple(scope for scope in row["scopes"] if scope in member.scopes)
-        if not scopes:
-            return fail("access_denied", f"a {member.role} can't {' or '.join(row['scopes'])}")
-        code = await run_in_threadpool(oauth_store.issue_code, store, row, member.person, scopes)
-        return _clear(back_to_client(row["redirect_uri"], row["client_state"], code=code))
+        return _clear(await complete(row, member, new_session=True))
 
     async def code_page(request):
         # The code is shown by the page that ends the sign-in, never read from this URL.

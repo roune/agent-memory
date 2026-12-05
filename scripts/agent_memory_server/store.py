@@ -11,6 +11,7 @@
   with the organization's provider, and the rules (members.py).
 - oauth_pending and oauth_code: sign-ins in progress and authorization
   codes (oauth_store.py).
+- browser_session: who each browser signed in as (browser_session.py).
 
 Standard library only.
 """
@@ -36,7 +37,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth, members, oauth_store
+from agent_memory_server import auth, browser_session, members, oauth_store
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -69,7 +70,7 @@ def later_than(stamp, previous):
 
 
 class ServerStore(Store):
-    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA
+    EXTRA_SCHEMA = members.SCHEMA + oauth_store.SCHEMA + browser_session.SCHEMA
 
     def _transaction(self, work, message):
         try:

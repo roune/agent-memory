@@ -19,11 +19,18 @@ from urllib.parse import urlsplit
 from starlette.responses import HTMLResponse, RedirectResponse
 
 STYLE = (
-    "body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#1d2125}"
-    "h1{font-size:1.4rem}code,.code{font-family:ui-monospace,monospace}"
+    "body{font:16px/1.5 system-ui,sans-serif;max-width:72rem;margin:2rem auto;padding:0 1rem;color:#1d2125}"
+    "main>p,main>form,h1{max-width:40rem}h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:2rem}"
+    "code,.code{font-family:ui-monospace,monospace}"
     ".code{display:block;padding:.75rem;background:#f1f3f5;border-radius:.4rem;word-break:break-all;user-select:all}"
-    "button{font:inherit;padding:.5rem 1.1rem;margin-right:.5rem;border-radius:.4rem;border:1px solid #5c6670;background:#fff}"
-    "button.primary{background:#1d2125;color:#fff;border-color:#1d2125}.note{color:#5c6670;font-size:.9rem}"
+    "button{font:inherit;padding:.35rem .9rem;margin:.15rem .4rem .15rem 0;border-radius:.4rem;border:1px solid #5c6670;background:#fff;cursor:pointer}"
+    "button.primary{background:#1d2125;color:#fff;border-color:#1d2125}"
+    "input,select,textarea{font:inherit;padding:.3rem .5rem;margin:.15rem .4rem .15rem 0;border:1px solid #adb5bd;border-radius:.3rem}"
+    ".note{color:#5c6670;font-size:.9rem}.notice{padding:.5rem .75rem;background:#e7f5ff;border-radius:.4rem}"
+    ".error{padding:.5rem .75rem;background:#fff5f5;border-radius:.4rem}"
+    "nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}nav form{margin-left:auto}"
+    "form.inline{display:inline}form.stack label{display:block;margin:.5rem 0}form.stack textarea{display:block;width:100%}"
+    "table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #dee2e6;vertical-align:top}"
 )
 # The stylesheet is served by the app at this path, since the policy refuses inline styles.
 STYLE_PATH = "/oauth/style.css"
@@ -71,6 +78,17 @@ def forward(url, title="One moment", note="Going on to your sign-in.", headers=N
     response = page(title, body, headers=headers, head=f'<meta http-equiv="refresh" content="0;url={escape(url)}">')
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+def set_cookie(response, name, value, lifetime):
+    """A __Host- cookie: Secure, HttpOnly, SameSite=Lax, Path=/, for lifetime (a timedelta)."""
+    response.set_cookie(
+        name, value, max_age=int(lifetime.total_seconds()), path="/", secure=True, httponly=True, samesite="lax"
+    )
+
+
+def clear_cookie(response, name):
+    response.delete_cookie(name, path="/", secure=True, httponly=True, samesite="lax")
 
 
 def redirect(url, headers=None):

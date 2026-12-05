@@ -336,7 +336,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, and the endpoints `agent-memory login` will use. MCP clients, the admin panel and the CLI's own commands come with the plan's next PRs.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, and the admin panel's members, sign-in settings and audit log. MCP clients, tokens in the panel, the account page and the CLI's own commands come with the plan's next PRs.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -359,11 +359,11 @@ docker compose exec server agent-memory-server owner add --email miguel@acme.com
 
 The first owner sets the server's org, which every member writes as, and its default team. Their first sign-in completes it. Each member has a person name, an email, a role, a team, and the other teams they may write as.
 
-| Role | Memories | Admin panel (coming) |
+| Role | Memories | [Admin panel](#admin-panel) |
 | --- | --- | --- |
 | Reader | read | none |
 | Member | read, write | none |
-| Admin | read, write | members other than owners and admins, their tokens, MCP clients, the audit log |
+| Admin | read, write | members other than owners and admins, and the audit log; their tokens and MCP clients are coming |
 | Owner | read, write | everything |
 | First owner | as Owner | as Owner; only the host can demote them (`owner remove`) |
 
@@ -373,7 +373,7 @@ The first owner sets the server's org, which every member writes as, and its def
 
 ### Sign-in settings
 
-They live in `memories.sqlite` and apply at the next sign-in. The admin panel will change them. The defaults let nobody in but the owners:
+They live in `memories.sqlite` and apply at the next sign-in. Owners change them on the admin panel's Sign-in page. The defaults let nobody in but the owners:
 
 | Setting | Default |
 | --- | --- |
@@ -423,7 +423,7 @@ With sign-in on, the server is an OAuth 2.1 authorization server for itself. It 
    - optionally a `lifetime` (`<n>h`, `<n>d` or `never`). Without one, it gets the default lifetime.
    Anything else is refused. Before the redirect URI is known to be good, the refusal is a page; after, it goes back to the client with `error`, `state` and `iss`.
 2. **The confirmation page** is shown at every sign-in. It says what asks, for which scopes, and until when. Its form carries a one-time value, and its POST must come from the public URL's `Origin`.
-3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie. Two sign-ins started at once in one browser share that cookie, so only the later one can finish.
+3. **Continue** sends the browser to the provider with the server's own `state`, `nonce` and PKCE, and sets `__Host-am_signin` (`Secure`, `HttpOnly`, `SameSite=Lax`, ten minutes). The server keeps only hashes of the state and the cookie. Two sign-ins started at once in one browser share that cookie, so only the later one can finish. When this browser signed in at the provider less than an hour ago, the page names that person and Continue skips the provider; Use another account ends that browser session and goes to the provider.
 4. **The callback** must come back to the browser that holds that cookie, with a state used once and less than ten minutes after Continue. It checks the provider's `iss` (which must be there when the provider's discovery says it sends one), exchanges the code with the client secret, checks the ID token and the member rules, and sends the client a code with `state` and `iss`. For `login --no-browser`, the callback's page shows the code and state to paste instead.
 5. **The token request.** The code works once, for five minutes, with the verifier, the same redirect URI, and the same resource. A wrong verifier spends nothing. A code presented again with its verifier, within its five minutes, revokes the token its first use gave, even when the two arrive together. The token is a `signin` token for the whole server, with the scopes the role allows now and the chosen lifetime. The answer also gives the person, org, team, role and `expires_at`.
 
@@ -439,11 +439,40 @@ docker compose exec server agent-memory-server member rebind --email miguel@acme
 
 The next verified sign-in with that email binds the new account to the same person, role, team and tokens, and the old `sub` is refused from then on. A rebind by mistake is undone with `member rebind --undo --email`, as long as no new account has bound since.
 
-Rebind is for the same person only. When an email has passed to someone else, don't rebind: the admin panel, which comes with the plan's next PRs, will remove the old member and invite the new person under another name.
+Rebind is for the same person only. When an email has passed to someone else, don't rebind: on the admin panel, remove the old member, then invite the new person with that email under another name. The removed member keeps their name, tokens revoked, with the email `<name>@removed.invalid`.
 
 Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider means every member, the first owner too, needs a rebind before their first sign-in there.
 
 `owner add`, `owner list`, `owner remove`, `member list` and `member rebind` (with or without `--undo`) work while the provider is down, so a server whose sign-in is broken can still be fixed.
+
+## Admin panel
+
+With sign-in on, `/admin` is the admin panel, for admins and owners. Its pages are plain HTML forms built on the server, with no script, on one small stylesheet the server serves.
+
+**Signing in.** `/admin` with no session shows a Sign in button, which goes through the provider like any sign-in and comes back to the page asked for. Every sign-in in a browser, for the CLI or the panel, leaves a browser session there:
+
+- The cookie is `__Host-am_session` (`Secure`, `HttpOnly`, `SameSite=Lax`). It holds a random value that `memories.sqlite` keeps only hashed, with the time of the provider sign-in.
+- A session ends after eight hours, at Sign out, or when its person is signed out everywhere or removed.
+- The panel asks for a new sign-in after an hour without use.
+- `/oauth/authorize` reuses the session's provider sign-in for an hour after it, then goes back to the provider.
+
+A Member or Reader gets 403, with a button to sign in with another account.
+
+**Every request reads the person's role again,** so a demotion or a removal applies at the next click. Every POST must come from the public URL's `Origin` and carry the session's form value, an HMAC of the session's own secret, so a page another site serves can't post as you.
+
+| Page | |
+| --- | --- |
+| Members | Each person's role, teams, how they joined (invited or joined), status, last sign-in and active tokens. Filters by role and team, and a CSV export. Invite an email under a person name, role and team; no mail is sent, so tell them to sign in. Change the role or team of one person, or of everyone ticked. Sign out everywhere: revoke their tokens, end their sessions, spend any sign-in code they haven't exchanged yet, and keep them a member. Reconnect sign-in: the panel's `member rebind`. Remove: sign them out everywhere, and refuse their sign-in until they're invited again. |
+| Sign-in | Owners only. The provider from the server's environment, read-only, and the [sign-in settings](#sign-in-settings). Group mappings are one per line: `group, role, team`, where the role and the team may be left out. A value that doesn't check saves nothing. |
+| Audit log | The newest 500 entries, with filters on what, who and on what, and a CSV export of every match. The log keeps a year. |
+
+**Who may do what:**
+
+- Owners manage everyone but the first owner, and change the sign-in settings.
+- Admins manage Members and Readers, and may make someone only a Member or a Reader. They can't pass on a removed owner's or admin's email. They see the audit log.
+- Nobody can demote, remove or rebind the first owner from the panel, nor change their team. Only the host can: `owner remove`, then the panel.
+
+Every change goes to the audit log, under the person who made it. The CSV exports put `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return, so a spreadsheet doesn't run it as a formula.
 
 ## A write, step by step
 
@@ -499,8 +528,8 @@ flowchart TD
 - A `POST`, `PUT` or `PATCH` without `Content-Type: application/json` gets a 415. `DELETE` has no body: an MCP client ends its session with one, often without a `Content-Type`, and a browser can't send it cross-site without a preflight, which the server never answers.
 - With [sign-in](#signing-in-from-the-cli) on, a few routes differ:
   - The metadata documents, `/oauth/token` and `/oauth/revoke` take any `Origin`. They use no cookie, so another web page gains nothing from calling them.
-  - `/oauth/token`, `/oauth/revoke` and `/oauth/consent` take `application/x-www-form-urlencoded` POSTs, and only that.
-  - `/oauth/consent` also needs the public URL's own `Origin` and the page's one-time value.
+  - `/oauth/token`, `/oauth/revoke`, `/oauth/consent` and the [admin panel](#admin-panel)'s forms take `application/x-www-form-urlencoded` POSTs, and only that.
+  - `/oauth/consent` also needs the public URL's own `Origin` and the page's one-time value. The panel's forms need that `Origin` and the session's form value.
   - `/oauth/authorize`, `/oauth/callback` and `/oauth/code` are GET only.
   - The `Host` rule applies to all of them.
 
