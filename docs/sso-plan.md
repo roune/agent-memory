@@ -402,8 +402,8 @@ At `/admin` on a team server with sign-in on. Pages are plain HTML forms, built 
   - Reconnect sign-in: rebind a member whose provider account was recreated. Owners may rebind anyone but the first owner; admins, Members and Readers.
   - Remove: the same, and block their sign-in until they're invited again.
 - **Tokens.**
-  - Every active token: person, source, label, scopes, resource, created, ends, last used. Revoke any.
-  - Create a hand-made token, shown once. An owner may create one for anyone. An admin may create one only for Members and Readers, within that person's role, so an admin can't act as an owner.
+  - Every active token: person, source, label, scopes, resource, created, ends, last used. Revoke any the person may manage: an owner, anyone's but the first owner's, and those of people who aren't members; an admin, Members' and Readers'; everyone, their own.
+  - Create a hand-made token, shown once. An owner may create one for anyone but the first owner, who makes their own. An admin may create one only for Members and Readers, within that person's role, so an admin can't act as an owner. Its source is `panel`, which follows the membership as a sign-in token does: a demotion narrows it, and removal revokes it.
 - **MCP clients.**
   - Every client that asked: its name, client ID or metadata URL, redirect hosts, how many people approved it, and last use.
   - Allow or block a client.

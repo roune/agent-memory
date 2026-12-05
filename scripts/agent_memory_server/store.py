@@ -502,10 +502,16 @@ class ServerStore(Store):
         return count
 
     def revoke_token(self, token_id, actor="host"):
-        """Revoke a token and its children. Returns how many were revoked; 0 when none was active."""
+        """Revoke a token and its children. Returns how many were revoked; 0 when none was active.
+
+        An MCP client's access token ends its refresh family too, so the app's
+        sign-in ends now rather than at its next refresh.
+        """
 
         def work(connection):
-            count = self._revoke_ids(connection, [token_id], utc_now())
+            stamp = utc_now()
+            count = self._revoke_ids(connection, [token_id], stamp)
+            grants.end_family_of(self, connection, token_id, stamp)
             if count:
                 members.add_audit(connection, actor, "token_revoked", token_id, {"revoked": count})
             return count
