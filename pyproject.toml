@@ -56,6 +56,7 @@ py-modules = [
     "editors",
     "embed",
     "embedder",
+    "http_pool",
     "local_state",
     "mcp_local",
     "memory_migrate",

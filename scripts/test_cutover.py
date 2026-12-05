@@ -1179,6 +1179,7 @@ class SetupTest(unittest.TestCase):
         (self.clone / "scripts").mkdir(parents=True)
         shutil.copy2(SCRIPTS / "setup", self.clone / "scripts" / "setup")
         shutil.copy2(SCRIPTS / "server_client.py", self.clone / "scripts" / "server_client.py")
+        shutil.copy2(SCRIPTS / "http_pool.py", self.clone / "scripts" / "http_pool.py")
         shutil.copy2(ROOT / "compose.yaml", self.clone / "compose.yaml")
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()

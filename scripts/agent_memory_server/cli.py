@@ -243,8 +243,11 @@ def run(
             print(f"agent-memory-server: {error}", file=err)
             return 1
         qdrant = Qdrant(settings.qdrant_url, settings.qdrant_api_key, transport=transport)
-        if args.command == "serve":
-            return serve(settings, store, model, qdrant, args.host, args.port, start=start, build=build, err=err)
-        return run_reindex(settings, store, model, qdrant, args, out=out, err=err)
+        try:
+            if args.command == "serve":
+                return serve(settings, store, model, qdrant, args.host, args.port, start=start, build=build, err=err)
+            return run_reindex(settings, store, model, qdrant, args, out=out, err=err)
+        finally:
+            qdrant.close()
     finally:
         store.close()
