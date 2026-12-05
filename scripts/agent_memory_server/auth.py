@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 SCOPES = ("read", "write", "admin")
-SOURCES = ("manual", "signin", "setup", "child", "oauth")
+SOURCES = ("manual", "signin", "setup", "child", "oauth", "panel")
 PREFIX = "am_"
 LOCAL = "local"
 MAX_LABEL = 64

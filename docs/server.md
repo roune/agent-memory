@@ -311,7 +311,7 @@ flowchart TD
 - **Children:** a child token belongs to the same person, with `read` only, and the parent's resource. Revoking a token revokes every token minted from it, and a child stops working when its parent expires.
 - **Expiry:** a token made with `--expires 90d` (or `12h`) stops working at that time; without it, it never expires. An expired token gets 401 with `"code": "expired"`, and an unknown or revoked one `"code": "invalid"`, both with `WWW-Authenticate: Bearer error="invalid_token"`, so a client can tell them apart and from a request that sent no token. An expired token no longer holds its person's name for `token create`. The CLI's outbox keeps its queue on any 401, as before.
 - **Resource:** a token bound to a path, such as `/mcp`, works on that path and below it, on a path-segment boundary (`/mcp/x`, not `/mcpx`), and gets 401 with `"code": "resource"` anywhere else. Hand-made tokens have none and work everywhere. Sign-in sets it ([sso-plan.md](sso-plan.md)).
-- **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, and `signin`, `setup` and `oauth` from [sign-in](#sign-in)) and when it was last used, written at most once an hour so a read rarely becomes a write.
+- **Source and last use:** each token records where it came from (`manual` for `token create`, `child` for `POST /v1/tokens`, `signin`, `setup` and `oauth` from [sign-in](#sign-in), and `panel` for one an admin made on the [admin panel](#admin-panel)) and when it was last used, written at most once an hour so a read rarely becomes a write.
 - **Import keeps people:** `/v1/admin/import` keeps each row's own `person`, because it moves memories that are already kept. That is why it needs `admin`.
 - **Supersede crosses orgs.** A write may supersede a memory in any org, not only the token's own. The stamp links the old row to the new one (`superseded_by`); the old text never changes, and every read token still sees both. This is intended: each person answers for what they write. Controls on it can come later.
 
@@ -333,7 +333,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel's members, sign-in settings and audit log, and MCP clients that sign in by themselves, with refresh tokens. Tokens and clients in the panel, the account page and the CLI's own commands come with the plan's next PRs.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel, the account page, and MCP clients that sign in by themselves, with refresh tokens. The CLI's own commands come with the plan's next PR.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -514,13 +514,13 @@ A metadata document client can be allowed or blocked before it first asks. Only 
 
 ## Admin panel
 
-With sign-in on, `/admin` is the admin panel, for admins and owners. Its pages are plain HTML forms built on the server, with no script, on one small stylesheet the server serves.
+With sign-in on, `/admin` is the admin panel, for admins and owners, and `/account` is the [account page](#account-page), for every member. Their pages are plain HTML forms built on the server, with no script, on one small stylesheet the server serves.
 
-**Signing in.** `/admin` with no session shows a Sign in button, which goes through the provider like any sign-in and comes back to the page asked for. Every sign-in in a browser, for the CLI or the panel, leaves a browser session there:
+**Signing in.** `/admin` or `/account` with no session shows a Sign in button, which goes through the provider like any sign-in and comes back to the page asked for. Every sign-in in a browser, for the CLI, an MCP client, the panel or the account page, leaves a browser session there:
 
 - The cookie is `__Host-am_session` (`Secure`, `HttpOnly`, `SameSite=Lax`). It holds a random value that `memories.sqlite` keeps only hashed, with the time of the provider sign-in.
 - A session ends after eight hours, at Sign out, or when its person is signed out everywhere or removed.
-- The panel asks for a new sign-in after an hour without use.
+- The panel and the account page ask for a new sign-in after an hour without use.
 - `/oauth/authorize` reuses the session's provider sign-in for an hour after it, then goes back to the provider.
 
 A Member or Reader gets 403, with a button to sign in with another account.
@@ -530,16 +530,31 @@ A Member or Reader gets 403, with a button to sign in with another account.
 | Page | |
 | --- | --- |
 | Members | Each person's role, teams, how they joined (invited or joined), status, last sign-in and active tokens. Filters by role and team, and a CSV export. Invite an email under a person name, role and team; no mail is sent, so tell them to sign in. Change the role or team of one person, or of everyone ticked. Sign out everywhere: revoke their tokens, end their sessions, spend any sign-in code they haven't exchanged yet, and keep them a member. Reconnect sign-in: the panel's `member rebind`. Remove: sign them out everywhere, and refuse their sign-in until they're invited again. |
+| Tokens | Every active token: person, source, label, scopes, resource, created, ends, last used. Revoke one, with every token made from it. Make a token for an active member, shown once: read, write or both, within what their role allows, with a lifetime such as `90d` or `never` (the default lifetime to start). Its source is `panel`, so it follows the member like a sign-in token: a demotion narrows it, and removal revokes it. |
+| MCP clients | Every client that asked, was registered, or was allowed or blocked ahead: its name, client ID or metadata document address, kind, where it redirects, status, how many people approved it, and last use. Allow or block one; blocking withdraws its grants and revokes its tokens and refresh tokens. Register a client, public or with a secret shown once. Remove a registered one. With the setting "only clients an admin allowed", a client must be allowed here before anyone can approve it. |
 | Sign-in | Owners only. The provider from the server's environment, read-only, and the [sign-in settings](#sign-in-settings). Group mappings are one per line: `group, role, team`, where the role and the team may be left out. A value that doesn't check saves nothing. |
 | Audit log | The newest 500 entries, with filters on what, who and on what, and a CSV export of every match. The log keeps a year. |
 
 **Who may do what:**
 
 - Owners manage everyone but the first owner, and change the sign-in settings.
-- Admins manage Members and Readers, and may make someone only a Member or a Reader. They can't pass on a removed owner's or admin's email. They see the audit log.
+- Owners make and revoke tokens for anyone but the first owner, who makes and revokes their own, and revoke tokens of people who aren't members, such as the host's hand-made ones.
+- Admins manage Members and Readers, and may make someone only a Member or a Reader. They make and revoke tokens only for Members and Readers, and revoke their own. They allow, block, register and remove MCP clients. They can't pass on a removed owner's or admin's email. They see the audit log.
 - Nobody can demote, remove or rebind the first owner from the panel, nor change their team. Only the host can: `owner remove`, then the panel.
 
 Every change goes to the audit log, under the person who made it. The CSV exports put `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return, so a spreadsheet doesn't run it as a formula.
+
+### Account page
+
+`/account` is for every active member, whatever their role, as Claude's settings show a person their own sessions. It follows the panel's rules: a browser session through the provider, the role read again on every request, and every POST from the public URL's `Origin` with the session's form value.
+
+- **Who you are here:** name, email, role, team, and the other teams you may write as.
+- **Your tokens:** CLI sign-ins, setup tokens, read-only children, MCP clients' tokens, and tokens an admin made for you, each with its source, label, scopes, resource, when it ends and when it was last used. Revoke any of them. Nobody else's are shown or can be revoked here.
+- **Connected apps:** the MCP clients you approved, with the redirect, when, for how long, and last use. Withdraw one: its tokens and refresh tokens are revoked, and it asks for your consent again next time.
+- **Sign out everywhere:** revoke every token you hold, end every browser session, this one too, and spend any sign-in code not yet exchanged. You stay a member.
+- **Sign out:** end this browser's session only.
+
+An admin or owner gets a link to the admin panel, and the panel links back here.
 
 ## A write, step by step
 
@@ -595,7 +610,7 @@ flowchart TD
 - A `POST`, `PUT` or `PATCH` without `Content-Type: application/json` gets a 415. `DELETE` has no body: an MCP client ends its session with one, often without a `Content-Type`, and a browser can't send it cross-site without a preflight, which the server never answers.
 - With [sign-in](#signing-in-from-the-cli) on, a few routes differ:
   - The metadata documents, `/oauth/token` and `/oauth/revoke` take any `Origin`. They use no cookie, so another web page gains nothing from calling them. They answer a CORS preflight and send `Access-Control-Allow-Origin: *`, so a browser-based MCP client can sign in. `/mcp` still needs an `Origin` in `AGENT_MEMORY_ALLOWED_ORIGINS`.
-  - `/oauth/token`, `/oauth/revoke`, `/oauth/consent` and the [admin panel](#admin-panel)'s forms take `application/x-www-form-urlencoded` POSTs, and only that.
+  - `/oauth/token`, `/oauth/revoke`, `/oauth/consent`, and the forms of the [admin panel](#admin-panel) and the [account page](#account-page) take `application/x-www-form-urlencoded` POSTs, and only that.
   - `/oauth/consent` also needs the public URL's own `Origin` and the page's one-time value. The panel's forms need that `Origin` and the session's form value.
   - `/oauth/authorize`, `/oauth/callback` and `/oauth/code` are GET only.
   - The `Host` rule applies to all of them.

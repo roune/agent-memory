@@ -290,8 +290,11 @@ def routes(settings, store, provider, documents=None):
         panel show text of someone else's choosing.
         """
         if row["client_id"] == PANEL_CLIENT:
-            body = f'<p>{pages.escape(description)}</p><p><a href="/admin">Back to the admin panel</a></p>'
-            return pages.page("Can't sign in to the admin panel", body, status=403)
+            # The panel's or the account page's own address, which this server set.
+            path = urlsplit(row["redirect_uri"]).path
+            place = "the admin panel" if path.startswith("/admin") else "your account"
+            body = f'<p>{pages.escape(description)}</p><p><a href="{pages.escape(path)}">Back to {place}</a></p>'
+            return pages.page(f"Can't sign in to {place}", body, status=403)
         return back_to_client(
             row["redirect_uri"], row["client_state"], after_form=after_form, error=error, error_description=description
         )

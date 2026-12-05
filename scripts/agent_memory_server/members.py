@@ -42,7 +42,9 @@ ROLE_SCOPES = {
     "owner": ("read", "write"),
 }
 ROLE_RANK = {role: rank for rank, role in enumerate(ROLES)}
-SIGNIN_SOURCES = ("signin", "setup", "oauth")
+# Tokens bound to a membership: they follow the member's role and team, and
+# stop when the member is removed. panel: one an admin made for a member.
+SIGNIN_SOURCES = ("signin", "setup", "oauth", "panel")
 STATUSES = ("invited", "active", "removed")
 GOOGLE_ISSUER = "https://accounts.google.com"
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}")

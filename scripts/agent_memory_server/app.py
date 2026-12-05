@@ -441,16 +441,17 @@ def create_app(settings, store, embedding, retry_seconds=None, provider=None, do
     )
     if not settings.signin_on:
         return BrowserRules(app, settings.allowed_hosts, settings.allowed_origins)
-    from agent_memory_server import admin, oauth, oidc
+    from agent_memory_server import account, admin, oauth, oidc
 
     provider = provider or oidc.Provider(settings.oidc_issuer, settings.oidc_client_id)
     app.router.routes.extend(oauth.routes(settings, store, provider, documents))
     app.router.routes.extend(admin.routes(settings, store, provider))
+    app.router.routes.extend(account.routes(settings, store, provider))
     return BrowserRules(
         app,
         settings.allowed_hosts,
         settings.allowed_origins,
         any_origin_paths=oauth.ANY_ORIGIN_PATHS,
-        form_paths=oauth.FORM_PATHS | admin.FORM_PATHS,
+        form_paths=oauth.FORM_PATHS | admin.FORM_PATHS | account.FORM_PATHS,
     )
 
