@@ -116,8 +116,11 @@ class SchemaTest(ServerCase):
         self.assertEqual(store.write_memory(document(), "local")[0], "created")
         connection = sqlite3.connect(path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual(connection.execute("SELECT written_by FROM memory").fetchone()[0], "local")
+            embed_cols = {row[1] for row in connection.execute("PRAGMA table_info(memory_embedding)")}
+            self.assertIn("chunk_count", embed_cols)
+            self.assertEqual(connection.execute("SELECT count(*) FROM memory_fts").fetchone()[0], 1)
         finally:
             connection.close()
 
