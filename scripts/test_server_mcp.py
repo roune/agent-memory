@@ -350,16 +350,36 @@ class McpAuthTest(McpCase):
         self.reader_id, self.reader = self.store.create_token("ana", "Acme", "Platform", ("read",))
         _, self.writer = self.store.create_token("bot", "Acme", "Platform", ("write",))
 
+    def initialize(self, token):
+        return self.rpc(
+            "initialize",
+            {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            token=token,
+        )
+
     def test_no_token_is_401_with_www_authenticate(self):
-        for token in (None, "am_wrong"):
+        for token, header in ((None, "Bearer"), ("am_wrong", 'Bearer error="invalid_token"')):
             with self.subTest(token=token):
-                response = self.rpc(
-                    "initialize",
-                    {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
-                    token=token,
-                )
+                response = self.initialize(token)
                 self.assertEqual(response.status_code, 401)
-                self.assertEqual(response.headers["www-authenticate"], "Bearer")
+                self.assertEqual(response.headers["www-authenticate"], header)
+
+    def test_an_expired_token_and_its_child_are_refused(self):
+        parent_id, parent = self.store.create_token("zed", "Acme", "Platform", ("read", "write"), expires_at="2000-01-01T00:00:00Z")
+        _, child = self.store.create_token("zed", "Acme", "Platform", ("read",), label="cursor", parent_id=parent_id)
+        for token in (parent, child):
+            with self.subTest(token=token[:6]):
+                response = self.initialize(token)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json()["code"], "expired")
+                self.assertEqual(response.headers["www-authenticate"], 'Bearer error="invalid_token"')
+
+    def test_a_token_bound_to_mcp_works_only_there(self):
+        _, bound = self.store.create_token("eve", "Acme", "Platform", ("read",), resource="/mcp", source="oauth")
+        self.assertEqual(self.initialize(bound).status_code, 200)
+        refused = self.client.get("/v1/memories", headers={"Authorization": f"Bearer {bound}"})
+        self.assertEqual(refused.status_code, 401)
+        self.assertEqual(refused.json()["code"], "resource")
 
     def test_read_scope_is_required_on_every_request(self):
         refused = self.rpc("tools/list", token=self.writer)

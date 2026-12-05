@@ -336,13 +336,24 @@ class ServerStore(Store):
         label="",
         parent_id=None,
         same_person=False,
+        expires_at=None,
+        resource=None,
+        source=None,
     ):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
         A top-level token for a person who already has an active one is
         refused unless same_person, so two people can't share a name by
         accident. A child with the label of an active sibling revokes it.
+        source defaults to child for a child and manual otherwise; resource is
+        a path (auth.clean_resource); expires_at is an ISO time or None.
         """
+        source = source or ("child" if parent_id is not None else "manual")
+        if source not in auth.SOURCES:
+            raise ValueError(f"unknown token source {source!r}")
+        resource = auth.clean_resource(resource)
+        if expires_at is not None:
+            expires_at = auth.stamp(auth.parse_time(expires_at))
         secret = auth.new_secret()
         token_id = auth.new_token_id()
         stamp = utc_now()
@@ -371,8 +382,9 @@ class ServerStore(Store):
             connection.execute(
                 """
                 INSERT INTO token (id, hash, parent_id, label, person, org, team,
-                                   allowed_orgs, allowed_teams, scopes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   allowed_orgs, allowed_teams, scopes, created_at,
+                                   expires_at, resource, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     token_id,
@@ -386,6 +398,9 @@ class ServerStore(Store):
                     json.dumps(list(allowed_teams)),
                     json.dumps(list(scopes)),
                     stamp,
+                    expires_at,
+                    resource,
+                    source,
                 ),
             )
 
@@ -412,15 +427,49 @@ class ServerStore(Store):
             lambda connection: self._revoke_ids(connection, [token_id], utc_now()), "could not revoke the token"
         )
 
+    def revoke_person(self, person):
+        """Revoke every active token of this person, and their children. Returns how many were revoked."""
+
+        def work(connection):
+            ids = [
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM token WHERE person = ? AND revoked_at IS NULL ORDER BY created_at, id", (person,)
+                )
+            ]
+            return self._revoke_ids(connection, ids, utc_now())
+
+        return self._transaction(work, "could not revoke the tokens")
+
+    def token_used(self, token_id, now=None):
+        """Record a use in last_used_at, at most once per auth.TOUCH_EVERY. Returns whether it wrote."""
+        moment = auth.parse_time(now) if now else None
+        moment = moment or auth.parse_time(utc_now())
+        cutoff = auth.stamp(moment - auth.TOUCH_EVERY)
+        return bool(
+            self._transaction(
+                lambda connection: connection.execute(
+                    "UPDATE token SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
+                    (auth.stamp(moment), token_id, cutoff),
+                ).rowcount,
+                "could not record the token's use",
+            )
+        )
+
     def token_for_secret(self, secret):
-        """The active token with this secret, or None. A token whose parent is revoked is not active."""
+        """The token with this secret, unless it or its parent is revoked; else None.
+
+        An expired token is still returned, with its parent's expires_at as
+        parent_expires_at, so the caller can answer 401 with code expired
+        (auth.check_live) rather than "unknown".
+        """
         connection = self._open_existing()
         if connection is None:
             return None
         try:
             row = connection.execute(
                 """
-                SELECT t.* FROM token t LEFT JOIN token p ON p.id = t.parent_id
+                SELECT t.*, p.expires_at AS parent_expires_at FROM token t LEFT JOIN token p ON p.id = t.parent_id
                 WHERE t.hash = ? AND t.revoked_at IS NULL
                   AND (t.parent_id IS NULL OR (p.id IS NOT NULL AND p.revoked_at IS NULL))
                 """,
@@ -438,9 +487,10 @@ class ServerStore(Store):
         try:
             rows = connection.execute(
                 """
-                SELECT id, parent_id, label, person, org, team, allowed_orgs, allowed_teams,
-                       scopes, created_at, revoked_at
-                FROM token ORDER BY created_at, id
+                SELECT t.id, t.parent_id, t.label, t.person, t.org, t.team, t.allowed_orgs, t.allowed_teams,
+                       t.scopes, t.created_at, t.revoked_at, t.expires_at, t.resource, t.source, t.last_used_at,
+                       p.expires_at AS parent_expires_at
+                FROM token t LEFT JOIN token p ON p.id = t.parent_id ORDER BY t.created_at, t.id
                 """
             ).fetchall()
         finally:
