@@ -144,6 +144,19 @@ class SettingsTest(unittest.TestCase):
         missing = self.complete(AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE=str(self.secret) + ".missing")
         self.assertIn("can't read", missing.signin_problems()[0])
 
+    def test_the_public_url_is_rebuilt_as_a_browser_writes_its_origin(self):
+        settings = self.complete(AGENT_MEMORY_PUBLIC_URL="https://Memory.Acme.test:443/")
+        self.assertEqual(settings.public_url, "https://memory.acme.test")
+        self.assertIn("https://memory.acme.test", settings.allowed_origins)
+        self.assertEqual(self.complete(AGENT_MEMORY_PUBLIC_URL="https://memory.acme.test:8443").public_url, "https://memory.acme.test:8443")
+        for value in ("https://memory.acme.test?", "https://memory.acme.test#"):
+            with self.subTest(value=value):
+                self.assertIn("query, fragment", self.complete(AGENT_MEMORY_PUBLIC_URL=value).signin_problems()[0])
+
+    def test_a_secret_file_that_isnt_utf8(self):
+        self.secret.write_bytes(b"\xff\xfe secret")
+        self.assertIn("isn't UTF-8", self.complete().signin_problems()[0])
+
     def test_the_issuer_is_kept_exactly(self):
         self.assertEqual(self.complete(AGENT_MEMORY_OIDC_ISSUER="https://acme.auth0.test/").oidc_issuer, "https://acme.auth0.test/")
 
@@ -219,6 +232,18 @@ class MembershipTest(Case):
         members.invite(self.store, "carol@other.test", "carol", "member", "Platform")
         self.assertEqual(self.refused(email="carol@other.test", sub="sub-carol"), "domain")
 
+    def test_a_removed_member_hears_removed_even_from_a_new_account(self):
+        self.owner()
+        members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
+        self.admit(sub="sub-old")
+        self.set_status("alice", "removed")
+        self.assertEqual(self.refused(sub="sub-new"), "removed")
+
+    def test_the_first_owner_is_exempt_from_the_domains(self):
+        self.automatic(domains=("other.test",))
+        self.assertEqual(self.admit(email="miguel@acme.test", sub="sub-miguel").person, "miguel")
+        self.assertEqual(self.refused(), "domain")
+
     def test_a_removed_member_is_refused_under_both_settings(self):
         self.owner()
         members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
@@ -247,6 +272,14 @@ class NameTest(Case):
         members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
         self.assertEqual(self.admit().person, "alice")
 
+    def test_names_are_compared_without_regard_to_case(self):
+        self.automatic()
+        members.set_setting(self.store, "person_name", "claim:preferred_username")
+        self.store.create_token("bob", "Acme", "Platform", ("read",))
+        self.assertEqual(self.refused(preferred_username="Bob"), "name_has_tokens")
+        members.invite(self.store, "carol@acme.test", "carol", "member", "Platform")
+        self.assertEqual(self.refused(preferred_username="Carol"), "name_taken")
+
     def test_a_name_that_isnt_one_path_segment(self):
         self.automatic()
         members.set_setting(self.store, "person_name", "claim:preferred_username")
@@ -270,13 +303,30 @@ class RebindTest(Case):
         self.admit(sub="sub-old")
         _, secret = self.signin_token("alice")
         self.assertEqual(self.refused(sub="sub-new"), "rebind")
-        self.assertIsNone(members.rebind(self.store, "nobody@acme.test"))
-        self.assertEqual(members.rebind(self.store, "Alice@acme.test").person, "alice")
+        self.assertEqual(members.rebind(self.store, "nobody@acme.test"), (None, 0))
+        member, retired = members.rebind(self.store, "Alice@acme.test")
+        self.assertEqual((member.person, retired), ("alice", 1))
         member = self.admit(sub="sub-new")
         self.assertEqual((member.person, member.role, member.team), ("alice", "member", "Platform"))
         self.assertEqual(self.live(secret).person, "alice")
         self.assertEqual(self.refused(sub="sub-old"), "retired")
         self.assertEqual(self.admit(sub="sub-new").person, "alice")
+
+    def test_a_rebind_by_mistake_can_be_undone(self):
+        self.owner()
+        self.admit(email="miguel@acme.test", sub="sub-miguel")
+        with self.assertRaisesRegex(ValueError, "live account"):
+            members.undo_rebind(self.store, "miguel@acme.test")
+        members.rebind(self.store, "miguel@acme.test")
+        self.assertEqual(self.refused(email="miguel@acme.test", sub="sub-miguel"), "retired")
+        self.assertEqual(members.undo_rebind(self.store, "miguel@acme.test").person, "miguel")
+        self.assertEqual(self.admit(email="miguel@acme.test", sub="sub-miguel").person, "miguel")
+        self.assertEqual(members.audit_log(self.store, 2)[1]["action"], "member_rebind_undone")
+        members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
+        with self.assertRaisesRegex(ValueError, "no retired binding"):
+            members.undo_rebind(self.store, "alice@acme.test")
+        with self.assertRaisesRegex(ValueError, "no member"):
+            members.undo_rebind(self.store, "nobody@acme.test")
 
     def test_a_later_sign_in_with_the_same_sub_follows_an_email_change(self):
         self.owner()
@@ -313,6 +363,17 @@ class GroupTest(Case):
         member = self.admit(groups=["readers"])
         self.assertEqual((member.role, member.team, member.other_teams), ("reader", "Infra", ()))
         self.assertEqual(self.live(secret).scopes, ("read",))
+
+    def test_a_group_with_no_role_keeps_the_role_as_one_with_no_team_keeps_the_team(self):
+        members.set_setting(self.store, "group_mappings", [{"group": "infra", "team": "Infra"}, {"group": "ro", "role": "reader"}])
+        members.invite(self.store, "alice@acme.test", "alice", "admin", "Platform")
+        self.assertEqual((self.admit(groups=["infra"]).role, self.admit(groups=["infra"]).team), ("admin", "Infra"))
+        self.assertEqual((self.admit(groups=["ro"]).role, self.admit(groups=["ro"]).team), ("reader", "Infra"))
+        # A newcomer starts from the defaults.
+        members.set_setting(self.store, "provisioning", "automatic")
+        members.set_setting(self.store, "domains", ["acme.test"])
+        newcomer = self.admit(email="bea@acme.test", sub="sub-bea", groups=["infra"])
+        self.assertEqual((newcomer.role, newcomer.team), ("member", "Infra"))
 
     def test_no_mapped_group_is_refused_but_the_first_owner_is_exempt(self):
         self.assertEqual(self.refused(groups=["unmapped"]), "no_group")
@@ -372,6 +433,18 @@ class RoleTest(Case):
         caller = self.live(secret)
         self.assertEqual((caller.scopes, caller.team), (("read", "write", "admin"), "Infra"))
 
+    def test_a_hand_made_token_for_a_members_name_needs_same_person(self):
+        # dan is invited and has never signed in, so holds no token at all.
+        members.invite(self.store, "dan@acme.test", "dan", "reader", "Platform")
+        with self.assertRaisesRegex(auth.AuthError, "dan is the member dan@acme.test") as caught:
+            self.store.create_token("dan", "Acme", "Platform", ("read", "write", "admin"))
+        self.assertEqual(caught.exception.status, 409)
+        self.store.create_token("dan", "Acme", "Platform", ("read",), same_person=True)
+
+    def test_sign_in_tokens_get_no_other_orgs(self):
+        _, secret = self.store.create_token("alice", "Acme", "Platform", ("read",), allowed_orgs=("Other",), source="signin")
+        self.assertEqual(self.live(secret).allowed_orgs, ())
+
     def test_sign_in_tokens_skip_the_one_token_guard(self):
         self.signin_token("alice")
         self.signin_token("alice", source="setup")
@@ -406,6 +479,15 @@ class AuditTest(Case):
         self.assertEqual(log[0]["detail"], {"from": "30d", "to": "never"})
         self.assertIn("isn't invited", log[3]["detail"]["message"])
 
+    def test_a_child_replaced_by_its_label_is_recorded(self):
+        self.owner()
+        parent_id, _ = self.store.create_token("miguel", "Acme", "Platform", ("read",), same_person=True)
+        first, _ = self.store.create_token("miguel", "Acme", "Platform", ("read",), parent_id=parent_id, label="editor")
+        second, _ = self.store.create_token("miguel", "Acme", "Platform", ("read",), parent_id=parent_id, label="editor")
+        revoked = members.audit_log(self.store, 2)[1]
+        self.assertEqual((revoked["action"], revoked["target"]), ("token_revoked", first))
+        self.assertEqual(revoked["detail"]["replaced_by"], second)
+
 
 class SettingValuesTest(Case):
     def test_defaults_let_only_owners_in(self):
@@ -421,6 +503,9 @@ class SettingValuesTest(Case):
             ("provisioning", "everyone"),
             ("domains", "acme.test"),
             ("domains", [""]),
+            ("domains", ["acme"]),
+            ("domains", ["*.acme.test"]),
+            ("domains", ["acme.test/x"]),
             ("default_role", "admin-ish"),
             ("group_mappings", [{"role": "admin"}]),
             ("group_mappings", [{"group": "eng", "role": "boss"}]),
@@ -465,7 +550,18 @@ class HostCommandTest(Case):
         code, out, _ = self.run_cli("member", "rebind", "--email", "miguel@acme.test")
         self.assertEqual(code, 0)
         self.assertIn("the old one is refused", out)
+        code, out, _ = self.run_cli("member", "rebind", "--undo", "--email", "miguel@acme.test")
+        self.assertEqual(code, 0)
+        self.assertIn("bound again", out)
+        code, _, err = self.run_cli("member", "rebind", "--undo", "--email", "miguel@acme.test")
+        self.assertEqual(code, 1)
+        self.assertIn("no rebind to undo", err)
+        self.run_cli("member", "rebind", "--email", "miguel@acme.test")
         self.assertEqual(self.admit(email="miguel@acme.test", sub="sub-new").person, "miguel")
+        # A member who never signed in has no binding to retire.
+        members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
+        code, out, _ = self.run_cli("member", "rebind", "--email", "alice@acme.test")
+        self.assertNotIn("refused", out)
         code, _, err = self.run_cli("member", "rebind", "--email", "nobody@acme.test")
         self.assertEqual(code, 1)
         self.assertIn("no member", err)
@@ -500,6 +596,39 @@ class IdTokenTest(unittest.TestCase):
     def test_a_valid_token_rs256_and_es256(self):
         self.assertEqual(self.verify(self.fake.id_token())["email"], "alice@acme.test")
         self.assertEqual(self.verify(self.fake.id_token(kid="e1"))["sub"], "sub-alice")
+
+    def test_an_empty_nonce_is_refused(self):
+        self.assertEqual(self.rejected(self.fake.id_token(nonce=""), nonce=""), "nonce")
+
+    def test_a_redirect_is_refused_and_the_secret_isnt_sent_on(self):
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/token":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/token"
+        with self.assertRaisesRegex(oidc.ProviderError, "302"):
+            oidc.fetch_json(url, data=b"grant_type=x", headers={"Authorization": "Basic c2VjcmV0"})
+        self.assertEqual([path for path, _ in seen], ["/token"])
 
     def test_discovery_must_name_the_issuer_exactly(self):
         self.fake.discovery_issuer = ISSUER + "/"

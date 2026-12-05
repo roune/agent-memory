@@ -96,6 +96,8 @@ class Settings:
                     problems.append(f"{self.oidc_client_secret_file} is empty")
             except OSError as error:
                 problems.append(f"can't read AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE: {error.strerror or error}")
+            except ValueError:
+                problems.append(f"{self.oidc_client_secret_file} isn't UTF-8 text")
         return problems
 
     @classmethod
@@ -108,10 +110,12 @@ class Settings:
         hosts = _csv(environ.get("AGENT_MEMORY_ALLOWED_HOSTS"), DEFAULT_HOSTS)
         origins = _csv(environ.get("AGENT_MEMORY_ALLOWED_ORIGINS"))
         if public_url and not url_problems("AGENT_MEMORY_PUBLIC_URL", public_url, path_ok=False):
-            public_url = public_url.rstrip("/")
+            # Rebuilt as a browser writes an origin: lowercase, and the port
+            # only when it isn't the scheme's default.
             parts = urlsplit(public_url)
+            public_url = f"{parts.scheme.lower()}://{_host_with_port(parts)}"
             hosts = _join(hosts, _host_with_port(parts))
-            origins = _join(origins, f"{parts.scheme}://{parts.netloc}".lower())
+            origins = _join(origins, public_url)
         return cls(
             data_dir=data_dir,
             models_dir=Path(models) if models else data_dir / "models",
@@ -136,7 +140,7 @@ def _join(values, value):
 
 def _host_with_port(parts):
     """The Host header a browser sends for this URL: the port only when it isn't the scheme's default."""
-    host = parts.hostname or ""
+    host = (parts.hostname or "").lower()
     if ":" in host:
         host = f"[{host}]"
     default = {"https": 443, "http": 80}.get(parts.scheme)
@@ -163,7 +167,7 @@ def url_problems(name, value, path_ok):
         return [f"{name} must be an https URL, not {value!r}"]
     if parts.scheme == "http" and not is_loopback(parts.hostname):
         return [f"{name} must be https (http only on a loopback address, for tests): {value!r}"]
-    if parts.query or parts.fragment or parts.username or parts.password:
+    if parts.query or parts.fragment or "?" in value or "#" in value or parts.username or parts.password:
         return [f"{name} can't have a query, fragment or user: {value!r}"]
     if not path_ok and parts.path not in ("", "/"):
         return [f"{name} must be an origin with no path, such as https://memory.acme.internal: {value!r}"]

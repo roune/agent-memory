@@ -329,7 +329,7 @@ docker compose exec server agent-memory-server token revoke t_1a2b3c4d5e6f
 docker compose exec server agent-memory-server token revoke --person miguel   # every active token of miguel
 ```
 
-`token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, and their children. With auth on and no tokens yet, `serve` logs the command to create the first one.
+`token create` prints the secret once, with its end or "no expiry". It refuses a `--person` who already has an active token, or whose name is a member's, unless you pass `--same-person`, so two people can't share a name by accident. `token list` never shows secrets or hashes; each line shows the token's source, its resource, its end (its parent's when that comes first), its last use, and whether it is active, expired or revoked. `token revoke --person` revokes every active token of that person, and their children. With auth on and no tokens yet, `serve` logs the command to create the first one.
 
 ## Sign-in
 
@@ -366,7 +366,7 @@ The first owner sets the server's org, which every member writes as, and its def
 
 - **No role gives `admin`.** A token from sign-in never carries it, whatever scopes it was minted with.
 - **Roles reach tokens already issued.** A token from sign-in (and its children) takes its member's role and team at every request. A Member made a Reader can't write with the token they hold, and a removed member's tokens get 401 with `"code": "removed"`.
-- **More than one sign-in token is fine.** Sign-in tokens skip `token create`'s one-token-per-person check, since a member signs in from several machines. A hand-made token for a member's name still needs `--same-person`.
+- **More than one sign-in token is fine.** Sign-in tokens skip `token create`'s one-token-per-person check, since a member signs in from several machines. A hand-made token for a member's name still needs `--same-person`, whether or not they hold a token.
 
 ### Sign-in settings
 
@@ -388,9 +388,9 @@ They live in `memories.sqlite` and apply at the next sign-in. The admin panel wi
 - **Discovery:** the provider's discovery document names `AGENT_MEMORY_OIDC_ISSUER` exactly, and its endpoints are https.
 - **The ID token:** signed with RS256 or ES256 (never `none` or HS256) by a key in the provider's JWKS, which is cached and fetched again for an unknown `kid` at most once a minute; `iss` exactly; the client ID in `aud`; `azp` equal to it whenever present, and required when `aud` names several clients; `exp`, and `iat` not in the future, within two minutes; and the `nonce`.
 - **`email_verified` is true.** Emails are compared without regard to case.
-- **The domain:** for Google, the `hd` claim must be one of the domains, since an email suffix alone doesn't prove a Workspace account. For other providers, the email's domain. Only when domains are set.
+- **The domain:** for Google, the `hd` claim must be one of the domains, since an email suffix alone doesn't prove a Workspace account. For other providers, the email's domain. Only when domains are set. The first owner is exempt, so a change of domains can't lock every owner out.
 - **Membership:** under Invite only, the email must be a member's. Under Automatic, a newcomer joins with the default role and team. A removed member is refused under both, until they are invited again.
-- **Groups:** with a groups claim and mappings set, each sign-in sets the person's role and team from their groups. The highest role wins; the first mapping that names a team, in the order the mappings are listed, gives the team, and the others are teams they may also write as. A person in no mapped group is refused, except the first owner.
+- **Groups:** with a groups claim and mappings set, each sign-in sets the person's role and team from their groups. The highest role wins; the first mapping that names a team, in the order the mappings are listed, gives the team, and the others are teams they may also write as. A mapping may leave out the role or the team: when none of a person's groups names one, they keep the one they have, and a newcomer gets the default. A person in no mapped group is refused, except the first owner.
 - **The person name:** one path segment, at most 64 of `A-Z a-z 0-9 . _ @ + -`. A name another member has, or one with hand-made tokens, is refused until an admin invites this email under a name.
 - **The binding:** the provider's `(iss, sub)` is bound to the member at their first sign-in, so a later sign-in with the same `sub` is the same person even after an email change.
 
@@ -404,9 +404,13 @@ When an organization deletes someone's account at the provider and creates it ag
 docker compose exec server agent-memory-server member rebind --email miguel@acme.com
 ```
 
-The next verified sign-in with that email binds the new account to the same person, role, team and tokens, and the old `sub` is refused from then on. Rebind is for the same person only: when an email has passed to someone else, remove the old member and invite the new person under another name.
+The next verified sign-in with that email binds the new account to the same person, role, team and tokens, and the old `sub` is refused from then on. A rebind by mistake is undone with `member rebind --undo --email`, as long as no new account has bound since.
 
-`owner add`, `owner list`, `owner remove`, `member list` and `member rebind` work while the provider is down, so a server whose sign-in is broken can still be fixed.
+Rebind is for the same person only. When an email has passed to someone else, don't rebind: the admin panel, which comes with the plan's next PRs, will remove the old member and invite the new person under another name.
+
+Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider means every member, the first owner too, needs a rebind before their first sign-in there.
+
+`owner add`, `owner list`, `owner remove`, `member list` and `member rebind` (with or without `--undo`) work while the provider is down, so a server whose sign-in is broken can still be fixed.
 
 ## A write, step by step
 
@@ -481,7 +485,7 @@ Each embedder gets its own Qdrant collection, `memories-<provider>-<dimension>-<
 - **Qdrant down:** the row is still stored and the response says `embedded: false`. The server tries again at startup and every 30 seconds (`AGENT_MEMORY_EMBED_RETRY`).
 - **Mismatch:** at startup the server compares the configured embedder with `embedding_state`, and with the live collection's vector size. On any mismatch it refuses to start, and names the command that fixes it.
 
-In compose, the variables in the settings table below come from `.env`. To switch models, set `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` there, then run `reindex` as below.
+In compose, the variables in the settings table below come from `.env`, but for the sign-in ones, which the compose files don't pass through yet. To switch models, set `AGENT_MEMORY_EMBEDDER` and `AGENT_MEMORY_EMBED_MODEL` there, then run `reindex` as below.
 
 ## Commands
 
@@ -490,7 +494,7 @@ agent-memory-server serve [--host 0.0.0.0] [--port 8765]
 agent-memory-server reindex [--rebuild] [--prune [--yes] [--include-legacy]]
 agent-memory-server token create [--expires <n>h|<n>d|never] | list | revoke <id> | revoke --person <name>
 agent-memory-server owner add --email <e> --person <name> --org <org> --team <team> | list | remove --email <e>
-agent-memory-server member list | rebind --email <e>
+agent-memory-server member list | rebind [--undo] --email <e>
 ```
 
 `serve` holds `/data/server.lock`. `reindex` takes the same lock, so stop the server first:

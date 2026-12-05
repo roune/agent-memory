@@ -57,11 +57,21 @@ class InvalidToken(Exception):
         self.reason = reason
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: urllib would send the Authorization header (the client secret) on to wherever one points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def fetch_json(url, data=None, headers=None):
-    """GET url, or POST data (bytes), and parse the JSON answer. Raises ProviderError."""
+    """GET url, or POST data (bytes), and parse the JSON answer. A redirect is an error. Raises ProviderError."""
     request = urllib.request.Request(url, data=data, headers={"Accept": "application/json", **(headers or {})})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with _OPENER.open(request, timeout=TIMEOUT) as response:
             body = response.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as error:
         detail = error.read(2048).decode("utf-8", "replace").strip()
@@ -211,6 +221,7 @@ class Provider:
         sent = claims.get("nonce")
         if (
             not isinstance(nonce, str)
+            or not nonce
             or not isinstance(sent, str)
             or not hmac.compare_digest(sent.encode("utf-8"), nonce.encode("utf-8"))
         ):

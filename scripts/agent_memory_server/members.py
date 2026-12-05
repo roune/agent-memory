@@ -44,6 +44,7 @@ ROLE_RANK = {role: rank for rank, role in enumerate(ROLES)}
 SIGNIN_SOURCES = ("signin", "setup", "oauth")
 STATUSES = ("invited", "active", "removed")
 GOOGLE_ISSUER = "https://accounts.google.com"
+DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}")
 # A person name made from a claim: one path segment, short, no spaces.
 _NAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 
@@ -262,8 +263,8 @@ def check_setting(name, value):
     if name == "provisioning" and value not in ("invite", "automatic"):
         raise ValueError("provisioning is invite or automatic")
     if name == "domains":
-        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
-            raise ValueError("domains is a list of domain names")
+        if not isinstance(value, list) or not all(isinstance(item, str) and DOMAIN.fullmatch(item.strip().lower()) for item in value):
+            raise ValueError("domains is a list of domain names, such as acme.com")
         return sorted({item.strip().lower() for item in value})
     if name == "default_role":
         check_role(value)
@@ -334,7 +335,8 @@ def record(store, actor, action, target="", detail=None):
 def _has_manual_tokens(connection, person):
     return (
         connection.execute(
-            "SELECT 1 FROM token WHERE person = ? AND source = 'manual' AND revoked_at IS NULL LIMIT 1", (person,)
+            "SELECT 1 FROM token WHERE lower(person) = lower(?) AND source = 'manual' AND revoked_at IS NULL LIMIT 1",
+            (person,),
         ).fetchone()
         is not None
     )
@@ -447,22 +449,51 @@ def rebind(store, email, actor="host"):
     """Retire a member's provider binding, so their next verified sign-in with this email binds the new sub.
 
     For the same person only: a provider account deleted and created again
-    has a new sub. The retired sub is refused from then on. Returns the
-    Member, or None when no member has this email.
+    has a new sub. The retired sub is refused from then on, unless
+    undo_rebind brings it back. Returns (Member, how many bindings were
+    retired), or (None, 0) when no member has this email.
     """
     email = clean_email(email)
 
     def work(connection):
         member = _member(connection, "email", email)
         if member is None:
-            return None
+            return None, 0
         dropped = connection.execute(
             "UPDATE signin_identity SET retired_at = ? WHERE person = ? AND retired_at IS NULL", (utc_now(), member.person)
         ).rowcount
         add_audit(connection, actor, "member_rebound", member.person, {"email": email, "dropped": dropped})
-        return member
+        return member, dropped
 
     return store._transaction(work, "could not rebind the member")
+
+
+def undo_rebind(store, email, actor="host"):
+    """Bring back a member's most recently retired binding, after a rebind by mistake. Returns the Member.
+
+    Only while no new account has bound: once one has, rebind again instead.
+    ValueError says why it can't.
+    """
+    email = clean_email(email)
+
+    def work(connection):
+        member = _member(connection, "email", email)
+        if member is None:
+            raise ValueError(f"no member has the email {email}")
+        live = "SELECT 1 FROM signin_identity WHERE person = ? AND retired_at IS NULL"
+        if connection.execute(live, (member.person,)).fetchone():
+            raise ValueError(f"{member.person} is bound to a live account; there is no rebind to undo")
+        last = connection.execute(
+            "SELECT iss, sub FROM signin_identity WHERE person = ? AND retired_at IS NOT NULL ORDER BY retired_at DESC LIMIT 1",
+            (member.person,),
+        ).fetchone()
+        if last is None:
+            raise ValueError(f"{member.person} has no retired binding")
+        connection.execute("UPDATE signin_identity SET retired_at = NULL WHERE iss = ? AND sub = ?", (last["iss"], last["sub"]))
+        add_audit(connection, actor, "member_rebind_undone", member.person, {"email": email})
+        return member
+
+    return store._transaction(work, "could not undo the rebind")
 
 
 def _person_name(claims, rule, email):
@@ -508,7 +539,9 @@ def _mapped(claims, current, member):
             return member.role, member.team, member.other_teams
         raise Refused("no_group", "none of your groups is mapped to this server; ask an admin")
     roles = [mapping["role"] for mapping in matched if mapping.get("role")]
-    role = max(roles, key=ROLE_RANK.get) if roles else current["default_role"]
+    # No group names a role: keep the one they have, as for the team below.
+    # A newcomer's is the default role.
+    role = max(roles, key=ROLE_RANK.get) if roles else (member.role if member is not None else current["default_role"])
     teams = []
     for mapping in matched:
         if mapping.get("team") and mapping["team"] not in teams:
@@ -550,8 +583,6 @@ def admit(store, claims, issuer):
 
 def _admit(connection, claims, issuer, email, sub):
     current = _settings(connection)
-    if not _domain_ok(claims, email, issuer, current["domains"]):
-        raise Refused("domain", "your account's domain isn't allowed on this server")
     bound = connection.execute(
         "SELECT person, retired_at FROM signin_identity WHERE iss = ? AND sub = ?", (issuer, sub)
     ).fetchone()
@@ -564,6 +595,8 @@ def _admit(connection, claims, issuer, email, sub):
             raise Refused("unknown", "this account is bound to no member; ask an admin")
     else:
         member = _member(connection, "email", email)
+        if member is not None and member.status == "removed":
+            raise Refused("removed", "you were removed from this server; an admin can invite you again")
         if member is not None:
             other = connection.execute(
                 "SELECT 1 FROM signin_identity WHERE person = ? AND retired_at IS NULL", (member.person,)
@@ -576,6 +609,9 @@ def _admit(connection, claims, issuer, email, sub):
                 )
     if member is not None and member.status == "removed":
         raise Refused("removed", "you were removed from this server; an admin can invite you again")
+    # The first owner is exempt, so a change of domains can't lock every owner out.
+    if not (member is not None and member.first_owner) and not _domain_ok(claims, email, issuer, current["domains"]):
+        raise Refused("domain", "your account's domain isn't allowed on this server")
     if member is None:
         if current["provisioning"] != "automatic":
             raise Refused("not_invited", f"{email} isn't invited to this server; ask an admin")
@@ -584,7 +620,7 @@ def _admit(connection, claims, issuer, email, sub):
         if not current["org"]:
             raise Refused("no_org", "this server has no owner yet; run agent-memory-server owner add")
         person = _person_name(claims, current["person_name"], email)
-        if _member(connection, "person", person) is not None:
+        if connection.execute("SELECT 1 FROM member WHERE lower(person) = lower(?)", (person,)).fetchone():
             raise Refused(
                 "name_taken", f"the name {person} belongs to another member; an admin can invite you under another name"
             )
@@ -644,5 +680,6 @@ def live_caller(caller, row):
         caller,
         scopes=tuple(scope for scope in caller.scopes if scope in allowed),
         team=row["member_team"],
+        allowed_orgs=(),
         allowed_teams=tuple(json.loads(row["member_other_teams"] or "[]")),
     )

@@ -359,9 +359,11 @@ class ServerStore(Store):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
         A top-level hand-made token for a person who already has an active
-        one is refused unless same_person, so two people can't share a name by
-        accident. Sign-in tokens skip that check: a member signs in from
-        several machines, under the name their membership gave them. A child with the label of an active sibling revokes it.
+        one, or whose name is a member's, is refused unless same_person, so
+        two people can't share a name by accident. Sign-in tokens skip that
+        check: a member signs in from several machines, under the name their
+        membership gave them. A child with the label of an active sibling
+        revokes it.
         source defaults to child for a child and manual otherwise; resource is
         a path (auth.clean_resource); expires_at is an ISO time or None.
         The audit log records it under actor: host for the host's commands,
@@ -392,6 +394,13 @@ class ServerStore(Store):
                         f"{person} already has an active token ({taken['id']}). Pass --same-person if this is "
                         "the same person's second token, or choose another name.",
                     )
+                member = connection.execute("SELECT email FROM member WHERE person = ?", (person,)).fetchone()
+                if member is not None:
+                    raise auth.AuthError(
+                        409,
+                        f"{person} is the member {member['email']}. Pass --same-person if this token is for them, "
+                        "or choose another name.",
+                    )
             if parent_id is not None and label:
                 replaced = [
                     row["id"]
@@ -401,6 +410,10 @@ class ServerStore(Store):
                     )
                 ]
                 self._revoke_ids(connection, replaced, stamp)
+                for old_id in replaced:
+                    members.add_audit(
+                        connection, actor or person, "token_revoked", old_id, {"replaced_by": token_id, "label": label}
+                    )
             connection.execute(
                 """
                 INSERT INTO token (id, hash, parent_id, label, person, org, team,

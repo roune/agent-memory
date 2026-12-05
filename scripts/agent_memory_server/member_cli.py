@@ -14,6 +14,9 @@
                   created again: retire the old binding, so the next verified
                   sign-in with E binds the new account to the same person,
                   role, team and tokens. For the same person only.
+  member rebind --undo --email E
+                  bring the retired binding back, after a rebind by mistake,
+                  while no new account has bound
 
 They work without the provider, so a server whose sign-in is broken can still
 be fixed. Run them next to the server:
@@ -43,6 +46,7 @@ def add_parsers(commands):
     actions.add_parser("list", help="every member")
     rebind = actions.add_parser("rebind", help="let the next sign-in with this email bind a new provider account")
     rebind.add_argument("--email", required=True)
+    rebind.add_argument("--undo", action="store_true", help="bring back the binding a rebind retired by mistake")
 
 
 def _line(member):
@@ -66,15 +70,17 @@ def run(store, args, out=print, err=sys.stderr):
                 return 1
             out(f"{member.email} ({member.person}) is a member now")
             return 0
+        if args.action == "rebind" and args.undo:
+            member = members.undo_rebind(store, args.email)
+            out(f"{member.email} ({member.person}): bound again to the account the rebind retired")
+            return 0
         if args.action == "rebind":
-            member = members.rebind(store, args.email)
+            member, retired = members.rebind(store, args.email)
             if member is None:
                 print(f"agent-memory-server: no member has the email {args.email}", file=err)
                 return 1
-            out(
-                f"{member.email} ({member.person}): the next verified sign-in with this email binds the new "
-                "account; the old one is refused from now on"
-            )
+            old = "; the old one is refused from now on" if retired else ""
+            out(f"{member.email} ({member.person}): the next verified sign-in with this email binds the new account{old}")
             return 0
         found = members.list_members(store)
         if args.command == "owner":
