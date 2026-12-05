@@ -46,7 +46,7 @@ class PicoPinTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(name, package_data)
                 self.assertTrue((ASSETS / name).is_file())
-        self.assertEqual(project["project"]["license"], "PolyForm-Noncommercial-1.0.0 AND MIT")
+        self.assertEqual(project["project"]["license"], "PolyForm-Small-Business-1.0.0 AND MIT")
         self.assertIn(f"scripts/agent_memory_assets/{agent_memory_assets.PICO_LICENSE}", project["project"]["license-files"])
 
 

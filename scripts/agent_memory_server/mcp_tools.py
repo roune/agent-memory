@@ -30,6 +30,7 @@ SEARCH_LIMIT = (10, 50)
 LIST_LIMIT = (20, 100)
 MAX_OFFSET = 2**62
 MAX_QUERY = 2000
+RRF_K = 60
 
 INSTRUCTIONS = """\
 Approved memories from past coding sessions and git history: what changed and why
@@ -129,8 +130,49 @@ def clamp_offset(offset):
     return number
 
 
-def search(store, embedding, query, limit=None, **given):
-    """Semantic search over the active collection. Hits come back in get's shape, plus score."""
+def _dense_document_ids(points):
+    """Deduplicate chunk points by document_id, keeping each document's highest cosine score."""
+    best = {}
+    for point in points:
+        document_id = (point.get("payload") or {}).get("document_id")
+        if not document_id:
+            continue
+        score = float(point.get("score") or 0.0)
+        if document_id not in best or score > best[document_id]:
+            best[document_id] = score
+    return [doc_id for doc_id, _score in sorted(best.items(), key=lambda item: item[1], reverse=True)]
+
+
+def _rrf_fuse(dense_ids, fts_ids, k=RRF_K):
+    """Fuse dense and FTS5 ranked document_id lists with Reciprocal Rank Fusion."""
+    dense_rank = {doc_id: rank for rank, doc_id in enumerate(dense_ids, start=1)}
+    fts_rank = {doc_id: rank for rank, doc_id in enumerate(fts_ids, start=1)}
+    scores = {}
+    for doc_id in dict.fromkeys([*dense_ids, *fts_ids]):
+        score = 0.0
+        if doc_id in dense_rank:
+            score += 1.0 / (k + dense_rank[doc_id])
+        if doc_id in fts_rank:
+            score += 1.0 / (k + fts_rank[doc_id])
+        scores[doc_id] = round(score, 6)
+    ordered = sorted(
+        scores,
+        key=lambda doc_id: (
+            -scores[doc_id],
+            dense_rank.get(doc_id, len(dense_ids) + 1),
+            fts_rank.get(doc_id, len(fts_ids) + 1),
+        ),
+    )
+    return [(doc_id, scores[doc_id]) for doc_id in ordered]
+
+
+def search(store, embedding, query, limit=None, fts_fallback=True, **given):
+    """Hybrid semantic + FTS5 search fused with RRF. Hits come back in get's shape, plus score.
+
+    When Qdrant or the embedder is unavailable and fts_fallback is True (the default),
+    returns SQLite FTS5 lexical hits with search_mode='fts_fallback' and a notice.
+    When fts_fallback is False, raises QueryUnavailable instead.
+    """
     text = _optional(query)
     if text is None:
         raise QueryRefused("query is blank")
@@ -138,36 +180,67 @@ def search(store, embedding, query, limit=None, **given):
         raise QueryRefused(f"query is longer than {MAX_QUERY} characters")
     size = clamp_limit(limit, SEARCH_LIMIT)
     filters = filters_from(**given)
+    candidate_limit = min(max(size * 4, 40), 200)
+
+    try:
+        fts_ids = store.search_fts(text, limit=candidate_limit, **filters)
+    except StoreError as error:
+        raise QueryUnavailable(str(error)) from None
+
+    dense_ids = None
+    fallback_reason = None
     if embedding.state == "mismatch":
-        raise QueryUnavailable(f"search is off until the embedder is fixed: {embedding.error}")
+        fallback_reason = f"search is off until the embedder is fixed: {embedding.error}"
+    else:
+        try:
+            vector = embedding.embed_query(text)
+        except EmbedderError as error:
+            fallback_reason = f"the query could not be embedded: {error}"
+        else:
+            try:
+                points = embedding.qdrant.query(embedding.collection, search_body(vector, filters, candidate_limit))
+            except QdrantUnavailable as error:
+                fallback_reason = f"{error}. get and list still work."
+            except QdrantError as error:
+                log.warning("search failed: %s", error)
+                fallback_reason = f"search failed: {error}"
+            else:
+                if points is None:
+                    fallback_reason = (
+                        f"collection {embedding.collection} is not in Qdrant yet; the server creates it when "
+                        "Qdrant answers. get and list still work."
+                    )
+                else:
+                    dense_ids = _dense_document_ids(points)
+
+    if fallback_reason is not None:
+        if not fts_fallback:
+            raise QueryUnavailable(fallback_reason)
+        ranked = [(doc_id, round(1.0 / (RRF_K + rank), 6)) for rank, doc_id in enumerate(fts_ids, start=1)]
+        search_mode = "fts_fallback"
+        notice = f"Semantic search is unavailable ({fallback_reason}); showing keyword (FTS5) results only."
+    else:
+        ranked = _rrf_fuse(dense_ids, fts_ids)
+        search_mode = "hybrid"
+        notice = None
+
     try:
-        vector = embedding.embed_query(text)
-    except EmbedderError as error:
-        raise QueryUnavailable(f"the query could not be embedded: {error}") from None
-    try:
-        points = embedding.qdrant.query(embedding.collection, search_body(vector, filters, size))
-    except QdrantUnavailable as error:
-        raise QueryUnavailable(f"{error}. get and list still work.") from None
-    except QdrantError as error:
-        log.warning("search failed: %s", error)
-        raise QueryUnavailable(f"search failed: {error}") from None
-    if points is None:
-        raise QueryUnavailable(
-            f"collection {embedding.collection} is not in Qdrant yet; the server creates it when "
-            "Qdrant answers. get and list still work."
-        )
-    scores = {}
-    for point in points:
-        document_id = (point.get("payload") or {}).get("document_id")
-        if document_id and document_id not in scores:
-            scores[document_id] = round(float(point.get("score") or 0.0), 4)
-    try:
-        rows = store.memories_by_ids(list(scores))
+        rows = store.memories_by_ids([doc_id for doc_id, _score in ranked])
         waiting = store.count_pending(embedding.collection)
     except StoreError as error:
         raise QueryUnavailable(str(error)) from None
-    results = [{**rows[document_id], "score": score} for document_id, score in scores.items() if document_id in rows]
-    return {"query": text, "filter": filters, "results": supersedes_first(results), "not_yet_searchable": waiting}
+
+    results = [{**rows[doc_id], "score": score} for doc_id, score in ranked if doc_id in rows][:size]
+    answer = {
+        "query": text,
+        "filter": filters,
+        "results": supersedes_first(results),
+        "not_yet_searchable": waiting,
+        "search_mode": search_mode,
+    }
+    if notice:
+        answer["notice"] = notice
+    return answer
 
 
 def get(store, document_id):
@@ -219,7 +292,7 @@ FILTER_HELP = (
 )
 
 
-def build_server(store, embedding):
+def build_server(store, embedding, fts_fallback=True):
     """The MCP server with the three tools. Needs the server extra."""
     from typing import Any
 
@@ -244,11 +317,12 @@ def build_server(store, embedding):
     @server.tool(
         name="search",
         description=(
-            "Semantic search over approved memories, best match first. Each hit has document_id, "
-            "score, text, kind, domain, repo, commits, pull_request, occurred_at, person, org and "
-            "team, and superseded_by or supersedes when set. When a hit and the memory that "
-            "supersedes it are both found, the superseded one never comes first: if it scored "
-            "higher, it moves down to just after the newer one. Both are returned. " + FILTER_HELP
+            "Hybrid semantic and keyword (FTS5) search over approved memories, fused with Reciprocal "
+            "Rank Fusion, best match first. Each hit has document_id, score, text, kind, domain, repo, "
+            "commits, pull_request, occurred_at, person, org and team, and superseded_by or supersedes "
+            "when set. When a hit and the memory that supersedes it are both found, the superseded one "
+            "never comes first: if it scored higher, it moves down to just after the newer one. Both "
+            "are returned. " + FILTER_HELP
         ),
         annotations=read_only,
     )
@@ -263,7 +337,7 @@ def build_server(store, embedding):
         limit: int = SEARCH_LIMIT[0],
     ) -> dict[str, Any]:
         return await answer(
-            search, store, embedding, query, limit=limit,
+            search, store, embedding, query, limit=limit, fts_fallback=fts_fallback,
             repo=repo, domain=domain, kind=kind, org=org, team=team, person=person,
         )
 
