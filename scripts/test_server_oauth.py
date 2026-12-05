@@ -71,8 +71,8 @@ class OAuthCase(unittest.TestCase):
         self.fake = FakeProvider()
         provider = self.provider = oidc.Provider(ISSUER, CLIENT_ID, fetch=self.fake.fetch)
         embedding = Embedding(self.store, HashEmbedder(), Qdrant("http://qdrant:6333", transport=FakeQdrant()))
-        app = create_app(self.settings, self.store, embedding, retry_seconds=0, provider=provider)
-        self.client = TestClient(app, base_url=PUBLIC, follow_redirects=False)
+        self.app = create_app(self.settings, self.store, embedding, retry_seconds=0, provider=provider)
+        self.client = TestClient(self.app, base_url=PUBLIC, follow_redirects=False)
         members.add_owner(self.store, "miguel@acme.test", "miguel", "Acme", "Platform")
         members.invite(self.store, "alice@acme.test", "alice", "member", "Platform")
         self.verifier = secrets.token_urlsafe(48)
@@ -113,12 +113,19 @@ class OAuthCase(unittest.TestCase):
         return html.unescape(found.group(1))
 
     def to_provider(self, redirect_uri=LOOPBACK, **params):
+        self.client.cookies.delete("__Host-am_session")
         page = self.authorize(redirect_uri, **params)
         self.assertEqual(page.status_code, 200, page.text)
         return self.where(self.consent(page))
 
-    def sign_in(self, redirect_uri=LOOPBACK, iss=True, params=None, **claims):
-        """The whole browser side. Returns the server's final redirect to the client."""
+    def sign_in(self, redirect_uri=LOOPBACK, iss=True, params=None, new_browser=True, **claims):
+        """The whole browser side. Returns the server's final redirect to the client.
+
+        new_browser drops this browser's cookies first, so its session from an
+        earlier sign-in doesn't skip the provider.
+        """
+        if new_browser:
+            self.client.cookies.clear()
         claims = {"email": "alice@acme.test", "sub": "sub-alice", **claims}
         callback = self.fake.authorize(self.to_provider(redirect_uri, **(params or {})), iss=iss, **claims)
         return self.client.get(callback)
