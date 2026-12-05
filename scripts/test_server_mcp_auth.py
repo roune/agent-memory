@@ -733,6 +733,19 @@ class DiscoveryTest(McpCase):
 
 
 class ConsentTest(McpCase):
+    def test_a_client_that_sends_no_state_or_scope(self):
+        # The Cursor CLI: PKCE alone binds its code, and it gets read.
+        page = self.authorize(state=None, scope=None)
+        location = self.where(self.at_provider(self.where(self.answer(page))))
+        self.assertTrue(location.startswith(APP_REDIRECT + "?"), location)
+        answer = query_of(location)
+        self.assertNotIn("state", answer)
+        self.assertEqual(answer["iss"], PUBLIC)
+        token = self.exchange(answer["code"])
+        self.assertEqual(token.status_code, 200, token.text)
+        self.assertEqual(token.json()["scope"], "read")
+        self.assertEqual(self.mcp(token.json()["access_token"]).status_code, 200)
+
     def test_the_flow_end_to_end(self):
         page = self.authorize()
         self.assertEqual(page.status_code, 200, page.text)

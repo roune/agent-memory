@@ -453,7 +453,7 @@ agent-memory connect --editor claude-code,cursor,codex
 
 With sign-in on, `--sign-in` opens the browser at the organization's sign-in and saves the token it gives; `--lifetime 30d` chooses how long it lasts, and `--no-browser` prints an address and asks for a code, for a machine without a browser. `agent-memory login` renews it, and `review`, `sync` and `server list` say so a week before it ends. For CI, `agent-memory setup-token <url>` prints a one-year token and saves nothing. See [server.md](server.md#signing-in-login-logout-and-setup-token).
 
-`connect --editor` writes one `agent-memory mcp` entry per editor and saves a read-only token for each server in `read-tokens.json`, so neither an editor file nor the process it starts holds the write token.
+`connect --editor` writes one `agent-memory mcp` entry per editor and saves a read-only token for each server in `read-tokens.json`, so neither an editor file nor the process it starts holds the write token. With sign-in on, an editor can instead connect straight to the server's `/mcp` and sign in by itself; [server.md](server.md#editors-checked-by-hand) says how for Claude Code and the Cursor CLI.
 
 ## Windows (WSL 2)
 
