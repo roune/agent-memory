@@ -10,6 +10,9 @@ AGENT_MEMORY_AUTH             "off" turns auth off (local compose only); anythin
 AGENT_MEMORY_ALLOWED_HOSTS    Host headers to answer (127.0.0.1:8765,localhost:8765)
 AGENT_MEMORY_ALLOWED_ORIGINS  browser Origins to answer (none)
 AGENT_MEMORY_EMBED_RETRY      seconds between embed retries (30)
+AGENT_MEMORY_FTS_FALLBACK     "on" (default) falls back to SQLite FTS5 keyword
+                              search with a notice when semantic search is
+                              unavailable; "off" returns 503 / QueryUnavailable
 
 Sign-in with the organization's own provider (docs/sso-plan.md). Setting
 AGENT_MEMORY_OIDC_ISSUER turns it on, and then the others are required:
@@ -39,6 +42,17 @@ def _csv(value, default=()):
     return tuple(item.strip().lower() for item in value.split(",") if item.strip())
 
 
+def _bool_env(value, default=True, name="AGENT_MEMORY_FTS_FALLBACK"):
+    if value is None or not str(value).strip():
+        return default
+    cleaned = str(value).strip().lower()
+    if cleaned in ("on", "true", "1", "yes"):
+        return True
+    if cleaned in ("off", "false", "0", "no"):
+        return False
+    raise ValueError(f"{name} must be on or off, not {value!r}")
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -53,6 +67,7 @@ class Settings:
     oidc_issuer: str = ""
     oidc_client_id: str = ""
     oidc_client_secret_file: str = ""
+    fts_fallback: bool = True
 
     @property
     def db_path(self):
@@ -131,6 +146,7 @@ class Settings:
             oidc_issuer=(environ.get("AGENT_MEMORY_OIDC_ISSUER") or "").strip(),
             oidc_client_id=(environ.get("AGENT_MEMORY_OIDC_CLIENT_ID") or "").strip(),
             oidc_client_secret_file=(environ.get("AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE") or "").strip(),
+            fts_fallback=_bool_env(environ.get("AGENT_MEMORY_FTS_FALLBACK"), default=True),
         )
 
 

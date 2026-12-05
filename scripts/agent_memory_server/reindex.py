@@ -48,15 +48,27 @@ def reindex(
     out(f"embedded {_count(done, 'memory', 'memories')} into {name}")
     points = qdrant.count(name)
     rows = store.count_memories()
-    if points != rows:
+    embedded_rows, expected_points = store.expected_points(name)
+    if embedded_rows != rows or points != expected_points:
+        if expected_points == rows:
+            raise ReindexError(
+                f"{name} holds {points} points but memories.sqlite has {rows} memories, so the active "
+                "embedder was not switched. Run `agent-memory-server reindex --rebuild`."
+            )
         raise ReindexError(
-            f"{name} holds {points} points but memories.sqlite has {rows} memories, so the active "
-            "embedder was not switched. Run `agent-memory-server reindex --rebuild`."
+            f"{name} holds {points} points but memories.sqlite expects {expected_points} points across "
+            f"{rows} memories, so the active embedder was not switched. Run `agent-memory-server reindex --rebuild`."
         )
-    out(
-        f"{name} holds {_count(points, 'point', 'points')}, one for each of the "
-        f"{_count(rows, 'memory', 'memories')} in memories.sqlite"
-    )
+    if points == rows:
+        out(
+            f"{name} holds {_count(points, 'point', 'points')}, one for each of the "
+            f"{_count(rows, 'memory', 'memories')} in memories.sqlite"
+        )
+    else:
+        out(
+            f"{name} holds {_count(points, 'point', 'points')} across "
+            f"{_count(rows, 'memory', 'memories')} in memories.sqlite"
+        )
     previous = store.embedding_state()
     store.set_embedding_state(description)
     if previous is None or previous["collection"] != name:
