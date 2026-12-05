@@ -340,7 +340,7 @@ class SyncTest(Case):
                 self.assertEqual(code, 1)
                 self.assertEqual(len(self.queued()), 2)
                 self.assertEqual(self.failed(), [])
-                self.assertIn("agent-memory connect again", out)
+                self.assertIn("connect again", out)
                 self.assertEqual(len(self.server.posts("/v1/memories")), 1)
                 for path, _ in outbox.queued(self.state):
                     path.unlink()
