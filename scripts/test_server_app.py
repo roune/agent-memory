@@ -30,7 +30,7 @@ from agent_memory_server.embedding import Embedding
 from agent_memory_server.qdrant import Qdrant
 from agent_memory_server.settings import Settings
 from agent_memory_server.store import ServerStore
-from server_doubles import FakeQdrant, HashEmbedder
+from server_doubles import FakeQdrant, HashEmbedder, active_member
 
 if HAVE_STARLETTE:
     from starlette.testclient import TestClient
@@ -580,6 +580,37 @@ class AuthOnTest(AppCase):
             response = self.client.get("/v1/memories", headers=self.as_(self.reader))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("database is locked", "\n".join(logged.output))
+
+    def test_a_member_made_reader_cant_write_with_the_token_they_hold(self):
+        from agent_memory_server import members
+
+        active_member(self.store, "zoe")
+        _, token = self.store.create_token("zoe", "Acme", "Platform", ("read", "write"), source="signin")
+        created = self.client.post("/v1/memories", json=self.anonymous_body(), headers=self.as_(token))
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertTrue(created.json()["id"].startswith("zoe-"), created.text)
+        members.invite(self.store, "zoe@acme.test", "zoe", "reader", "Infra")
+        whoami = self.client.get("/v1/whoami", headers=self.as_(token)).json()
+        self.assertEqual((whoami["scopes"], whoami["team"], whoami["source"]), (["read"], "Infra", "signin"))
+        refused = self.client.post("/v1/memories", json=self.anonymous_body(session_id="s2"), headers=self.as_(token))
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(self.client.get("/v1/memories", headers=self.as_(token)).status_code, 200)
+
+    def test_a_removed_members_sign_in_tokens_get_401(self):
+        import sqlite3
+
+        active_member(self.store, "zoe")
+        _, token = self.store.create_token("zoe", "Acme", "Platform", ("read", "write"), source="signin")
+        child = self.client.post("/v1/tokens", json={"label": "editor"}, headers=self.as_(token)).json()["token"]
+        connection = sqlite3.connect(self.store.path)
+        with connection:
+            connection.execute("UPDATE member SET status = 'removed' WHERE person = 'zoe'")
+        connection.close()
+        for secret in (token, child):
+            response = self.client.get("/v1/memories", headers=self.as_(secret))
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.json()["code"], "removed")
+            self.assertEqual(response.headers["www-authenticate"], 'Bearer error="invalid_token"')
 
     def test_a_request_records_the_tokens_last_use(self):
         self.assertIsNone(self.store.token_for_secret(self.reader)["last_used_at"])

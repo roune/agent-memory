@@ -550,6 +550,10 @@ class Store:
     its own connection until close(), thread exit, or the underlying file is replaced.
     """
 
+    # Tables a subclass adds, such as the server's sign-in tables: created
+    # with the schema, on every connection that initializes it.
+    EXTRA_SCHEMA = ""
+
     def __init__(self, path):
         self.path = Path(path)
         self._local = threading.local()
@@ -590,6 +594,12 @@ class Store:
                 if need_schema:
                     # Serialize first-open schema init so concurrent threads do not race migrations.
                     conn = connect(self.path, create=create, init_schema=True)
+                    if self.EXTRA_SCHEMA:
+                        try:
+                            conn.executescript(self.EXTRA_SCHEMA)
+                        except BaseException:
+                            _close_conn(conn)
+                            raise
                     key = _file_key(self.path)
                     self._initialized_key = key
                     handle = _Handle(conn, key, gen)
@@ -692,13 +702,19 @@ class Store:
             pass
 
     def _open(self):
-        return connect(self.path)
+        connection = connect(self.path)
+        if self.EXTRA_SCHEMA:
+            connection.executescript(self.EXTRA_SCHEMA)
+        return connection
 
     def _open_existing(self):
         """A connection, or None when the file is missing."""
         if not self.path.is_file():
             return None
-        return connect(self.path, create=False)
+        connection = connect(self.path, create=False)
+        if self.EXTRA_SCHEMA:
+            connection.executescript(self.EXTRA_SCHEMA)
+        return connection
 
     def save_approved(self, document):
         """Insert or replace one approved memory. Does not touch the inbox or Qdrant."""

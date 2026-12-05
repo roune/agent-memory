@@ -466,6 +466,29 @@ class CommandTest(ServerCase):
         self.assertIn("no tokens yet", "\n".join(logged.output))
         self.assertNotIn("auth is off", "\n".join(logged.output))
 
+    def test_serve_refuses_sign_in_without_its_settings(self):
+        code, err, started, _ = self.run_cli(["serve"], AGENT_MEMORY_AUTH="", AGENT_MEMORY_OIDC_ISSUER="https://acme.okta.com")
+        self.assertEqual((code, started), (1, []))
+        for name in ("AGENT_MEMORY_PUBLIC_URL", "AGENT_MEMORY_OIDC_CLIENT_ID", "AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE"):
+            self.assertIn(name, err)
+        self.assertNotIn("auth on", err)
+
+    def test_serve_refuses_sign_in_with_auth_off(self):
+        secret = self.data.parent / "oidc_client_secret"
+        secret.write_text("s3cret\n")
+        signin = {
+            "AGENT_MEMORY_OIDC_ISSUER": "https://acme.okta.com",
+            "AGENT_MEMORY_PUBLIC_URL": "https://memory.acme.test",
+            "AGENT_MEMORY_OIDC_CLIENT_ID": "agent-memory",
+            "AGENT_MEMORY_OIDC_CLIENT_SECRET_FILE": str(secret),
+        }
+        code, err, started, _ = self.run_cli(["serve"], **signin)
+        self.assertEqual((code, started), (1, []))
+        self.assertIn("needs auth on", err)
+        with self.assertLogs("agent_memory_server", "WARNING"):
+            code, err, started, _ = self.run_cli(["serve"], AGENT_MEMORY_AUTH="", **signin)
+        self.assertEqual((code, len(started)), (0, 1), err)
+
     def test_serve_refuses_a_changed_embedder(self):
         self.embedding().prepare()
         self.model = HashEmbedder(dimension=16)

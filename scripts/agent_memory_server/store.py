@@ -7,6 +7,8 @@
 - embedding_state: the one active embedder and its collection.
 - import_rows: the bulk upsert behind /v1/admin/import, newer updated_at wins.
 - token: hashed bearer tokens, their scopes and identity (auth.py).
+- member, signin_identity, signin_setting and audit: the people who sign in
+  with the organization's provider, and the rules (members.py).
 
 Standard library only.
 """
@@ -32,7 +34,7 @@ from store_core import (
     utc_now,
 )
 
-from agent_memory_server import auth
+from agent_memory_server import auth, members
 
 # Compared for an identical resend. superseded_by is left out: the server sets
 # it on the old row when a newer memory supersedes it, so a resend of the old
@@ -65,6 +67,8 @@ def later_than(stamp, previous):
 
 
 class ServerStore(Store):
+    EXTRA_SCHEMA = members.SCHEMA
+
     def _transaction(self, work, message):
         try:
             with self._connection(create=True) as connection:
@@ -382,14 +386,20 @@ class ServerStore(Store):
         expires_at=None,
         resource=None,
         source=None,
+        actor=None,
     ):
         """Mint a token. Returns (token id, secret); the secret is not kept.
 
-        A top-level token for a person who already has an active one is
-        refused unless same_person, so two people can't share a name by
-        accident. A child with the label of an active sibling revokes it.
+        A top-level hand-made token for a person who already has an active
+        one, or whose name is a member's, is refused unless same_person, so
+        two people can't share a name by accident. Sign-in tokens skip that
+        check: a member signs in from several machines, under the name their
+        membership gave them. A child with the label of an active sibling
+        revokes it.
         source defaults to child for a child and manual otherwise; resource is
         a path (auth.clean_resource); expires_at is an ISO time or None.
+        The audit log records it under actor: host for the host's commands,
+        the person otherwise.
         """
         source = source or ("child" if parent_id is not None else "manual")
         if source not in auth.SOURCES:
@@ -402,7 +412,7 @@ class ServerStore(Store):
         stamp = utc_now()
 
         def work(connection):
-            if parent_id is None and not same_person:
+            if parent_id is None and not same_person and source not in members.SIGNIN_SOURCES:
                 taken = connection.execute(
                     """
                     SELECT id FROM token WHERE person = ? AND parent_id IS NULL AND revoked_at IS NULL
@@ -416,6 +426,13 @@ class ServerStore(Store):
                         f"{person} already has an active token ({taken['id']}). Pass --same-person if this is "
                         "the same person's second token, or choose another name.",
                     )
+                member = connection.execute("SELECT email FROM member WHERE person = ?", (person,)).fetchone()
+                if member is not None:
+                    raise auth.AuthError(
+                        409,
+                        f"{person} is the member {member['email']}. Pass --same-person if this token is for them, "
+                        "or choose another name.",
+                    )
             if parent_id is not None and label:
                 replaced = [
                     row["id"]
@@ -425,6 +442,10 @@ class ServerStore(Store):
                     )
                 ]
                 self._revoke_ids(connection, replaced, stamp)
+                for old_id in replaced:
+                    members.add_audit(
+                        connection, actor or person, "token_revoked", old_id, {"replaced_by": token_id, "label": label}
+                    )
             connection.execute(
                 """
                 INSERT INTO token (id, hash, parent_id, label, person, org, team,
@@ -449,6 +470,13 @@ class ServerStore(Store):
                     source,
                 ),
             )
+            members.add_audit(
+                connection,
+                actor or ("host" if source == "manual" else person),
+                "token_created",
+                token_id,
+                {"person": person, "source": source, "scopes": list(scopes), "parent": parent_id, "label": label},
+            )
 
         self._transaction(work, "could not create the token")
         return token_id, secret
@@ -467,13 +495,18 @@ class ServerStore(Store):
             pending.extend(row["id"] for row in connection.execute("SELECT id FROM token WHERE parent_id = ?", (token_id,)))
         return count
 
-    def revoke_token(self, token_id):
+    def revoke_token(self, token_id, actor="host"):
         """Revoke a token and its children. Returns how many were revoked; 0 when none was active."""
-        return self._transaction(
-            lambda connection: self._revoke_ids(connection, [token_id], utc_now()), "could not revoke the token"
-        )
 
-    def revoke_person(self, person):
+        def work(connection):
+            count = self._revoke_ids(connection, [token_id], utc_now())
+            if count:
+                members.add_audit(connection, actor, "token_revoked", token_id, {"revoked": count})
+            return count
+
+        return self._transaction(work, "could not revoke the token")
+
+    def revoke_person(self, person, actor="host"):
         """Revoke every active token of this person, and their children. Returns how many were revoked."""
 
         def work(connection):
@@ -483,7 +516,10 @@ class ServerStore(Store):
                     "SELECT id FROM token WHERE person = ? AND revoked_at IS NULL ORDER BY created_at, id", (person,)
                 )
             ]
-            return self._revoke_ids(connection, ids, utc_now())
+            count = self._revoke_ids(connection, ids, utc_now())
+            if count:
+                members.add_audit(connection, actor, "tokens_revoked", person, {"revoked": count})
+            return count
 
         return self._transaction(work, "could not revoke the tokens")
 
@@ -513,17 +549,21 @@ class ServerStore(Store):
     def token_for_secret(self, secret, include_expired=False):
         """The token with this secret, unless it or its parent is revoked or expired; else None.
 
-        The row carries its parent's expires_at as parent_expires_at. Only
-        the request check passes include_expired, to answer 401 with code
-        expired (auth.check_live) rather than "unknown"; every other lookup
-        gets None for an expired token.
+        The row carries its parent's expires_at as parent_expires_at, its
+        parent's source as parent_source, and the person's membership, for
+        members.live_caller. Only the request check passes include_expired,
+        to answer 401 with code expired (auth.check_live) rather than
+        "unknown"; every other lookup gets None for an expired token.
         """
         with self._connection(create=False) as connection:
             if connection is None:
                 return None
             row = connection.execute(
                 """
-                SELECT t.*, p.expires_at AS parent_expires_at FROM token t LEFT JOIN token p ON p.id = t.parent_id
+                SELECT t.*, p.expires_at AS parent_expires_at, p.source AS parent_source,
+                       m.role AS member_role, m.team AS member_team, m.other_teams AS member_other_teams,
+                       m.status AS member_status
+                FROM token t LEFT JOIN token p ON p.id = t.parent_id LEFT JOIN member m ON m.person = t.person
                 WHERE t.hash = ? AND t.revoked_at IS NULL
                   AND (t.parent_id IS NULL OR (p.id IS NOT NULL AND p.revoked_at IS NULL))
                 """,
