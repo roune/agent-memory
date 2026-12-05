@@ -187,7 +187,7 @@ flowchart LR
 - **The newer side of a supersede is read first.** When `search` finds a memory and the one that supersedes it, and the old one scored higher, the old one moves down to just after the newer one, so an agent reading from the top meets the current note first. Only that hit moves, and only down; its score, its links and every other hit stay as they were, so `score` isn't always descending. When the newer one already scored higher, nothing moves. A chain v1 → v2 → v3, scored in that order, comes out v3, v2, v1 at v3's place. When the newer memory isn't a hit (another filter, or past `limit`), the old one keeps its place, and its `superseded_by` says to get the newer one. The order ignores org: a supersede from another org moves the old note down the same way.
 - **The rows come from SQLite.** Qdrant only finds the ids. So `text` and `superseded_by` are current even when a point is still waiting for the retry loop.
 - **Fallback and tool errors.** With `AGENT_MEMORY_FTS_FALLBACK=on` (default), Qdrant down, a missing collection, or an embedder mismatch falls back to SQLite FTS5 keyword results with `search_mode: "fts_fallback"` and a `notice`. With `AGENT_MEMORY_FTS_FALLBACK=off`, those conditions make `search` answer with `isError` and a message. Either way, the server keeps running, and `get` and `list` still work.
-- **Auth.** With auth on, every request to `/mcp` needs a token with the `read` scope, checked before the SDK sees it. A session belongs to the token that opened it: another token gets a 404 for it, as if it didn't exist, and can't end it. A session doesn't outlive its token either: a revoked token gets a 401 on its next request.
+- **Auth.** With auth on, every request to `/mcp` needs a token with the `read` scope, checked before the SDK sees it. With [sign-in](#signing-in-from-an-mcp-client) on, an MCP client can get one itself: a 401 on `/mcp` says where to sign in. A session belongs to the token that opened it: another token gets a 404 for it, as if it didn't exist, and can't end it. A session doesn't outlive its token either: a revoked token gets a 401 on its next request.
 - **Sessions** are the SDK's, kept in memory. After a restart a client's old session gets a 404, and the client starts a new one.
 
 This repo's `.mcp.json` registers the local server for Claude Code as `agent-memory-dev`:
@@ -336,7 +336,7 @@ docker compose exec server agent-memory-server token revoke --person miguel   # 
 
 ## Sign-in
 
-The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, and the admin panel's members, sign-in settings and audit log. MCP clients, tokens in the panel, the account page and the CLI's own commands come with the plan's next PRs.
+The server can let people sign in with the organization's own OpenID Connect provider, such as Google or Okta, instead of an admin minting each token by hand. Hand-made tokens keep working beside it. [sso-plan.md](sso-plan.md) is the plan. What is here so far: the settings, the members and their roles, the checks every sign-in passes, the endpoints `agent-memory login` will use, the admin panel's members, sign-in settings and audit log, and MCP clients that sign in with a client ID metadata document. Refresh tokens, registered and blocked clients, tokens in the panel, the account page and the CLI's own commands come with the plan's next PRs.
 
 Nothing in the image or the code belongs to anyone else's provider. Each organization registers its own app with its provider (a web application in Google, an OIDC web app in Okta) and gives the server its settings:
 
@@ -407,8 +407,9 @@ With sign-in on, the server is an OAuth 2.1 authorization server for itself. It 
 | --- | --- |
 | `GET /.well-known/oauth-authorization-server` | The authorization server metadata (RFC 8414). The issuer is the public URL. |
 | `GET /.well-known/oauth-protected-resource` | The protected resource metadata for the whole server (RFC 9728). |
-| `GET /oauth/authorize` | Checks the request and shows the confirmation page. |
-| `POST /oauth/consent` | The confirmation page's Continue, which goes to the provider, or Cancel. |
+| `GET /.well-known/oauth-protected-resource/mcp` | The protected resource metadata for `/mcp`, for [MCP clients](#signing-in-from-an-mcp-client). |
+| `GET /oauth/authorize` | Checks the request and shows the confirmation page, or an MCP client's consent page. |
+| `POST /oauth/consent` | The confirmation page's Continue, or the consent page's Allow, which goes to the provider; or Cancel. |
 | `GET /oauth/callback` | The provider's answer. |
 | `GET /oauth/code` | The redirect URI for `login --no-browser`. The page that ends such a sign-in shows the code itself, so the code never sits in a URL, and this route shows only a note. |
 | `GET /oauth/style.css` | The pages' stylesheet. |
@@ -444,6 +445,53 @@ Rebind is for the same person only. When an email has passed to someone else, do
 Bindings are per issuer. Changing `AGENT_MEMORY_OIDC_ISSUER` to another provider means every member, the first owner too, needs a rebind before their first sign-in there.
 
 `owner add`, `owner list`, `owner remove`, `member list` and `member rebind` (with or without `--undo`) work while the provider is down, so a server whose sign-in is broken can still be fixed.
+
+### Signing in from an MCP client
+
+An MCP client such as an editor can sign in to `/mcp` by itself, through the same provider, with no token made by hand. The server takes clients that name themselves by a client ID metadata document: an https address whose JSON gives the client's name and redirect URIs. Refresh tokens, clients an owner registers on the host, and blocking a client come with the plan's next PR.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant M as MCP client
+  participant B as Browser
+  participant S as agent-memory server
+  participant P as Google or Okta
+  M->>S: POST /mcp, no token
+  S-->>M: 401, WWW-Authenticate with resource_metadata
+  M->>S: the protected resource and authorization server metadata
+  M->>B: open /oauth/authorize?client_id=<document URL>&resource=<public URL>/mcp
+  S->>S: fetch the client's document, check the redirect URI
+  alt no grant for this person, client and redirect URI
+    S->>B: the consent page
+    B->>S: Allow
+  end
+  opt no provider sign-in in this browser in the last hour
+    S->>B: sign in with the provider
+  end
+  S->>B: back to the client with code, state and iss
+  M->>S: POST /oauth/token (code, verifier, resource)
+  S-->>M: a one-hour read token for /mcp
+```
+
+1. **Discovery.** A 401 on `/mcp` says `WWW-Authenticate: Bearer resource_metadata="<public URL>/.well-known/oauth-protected-resource/mcp", scope="read"`, with `error="invalid_token"` when a token was sent and can't be used. That document names `<public URL>/mcp` as the resource and the public URL as its authorization server, whose metadata says `client_id_metadata_document_supported`.
+2. **The client's document.** The client ID is the document's address. The server fetches it with every limit a stranger's address needs:
+   - https on port 443, with a path, no user name and no fragment;
+   - the host is resolved once, every address it gives is checked, and the server connects to that checked address;
+   - loopback, private, link-local, cloud metadata (169.254.0.0/16), 100.64.0.0/10, 0.0.0.0, `fc00::/7`, `fe80::/10`, `fec0::/10`, IPv4-mapped and IPv4-compatible IPv6, and the prefixes that reach IPv4 (6to4, NAT64, Teredo) are refused;
+   - no redirect is followed, the whole fetch (lookup, connection, TLS and reading) has five seconds, and the document may be at most 64 KB;
+   - its `client_id` must equal its address exactly, its `token_endpoint_auth_method` must be `none`, and its redirect URIs must be ASCII with no backslash or user name, and https, http to a loopback address, or the app's own scheme;
+   - at most four fetches run at once, one a host, and sixty start a minute, twenty of them from one address. A lookup that outlives its fetch keeps its place until it ends. A document is kept for its `max-age`, between five minutes and a day (an hour without one). A failure is kept ten seconds, which is the per-client limit. When a limit stops a refresh, the document kept before is used, so a known app still signs in.
+
+   A document that can't be used is a page, never a redirect. So is a redirect URI the document doesn't list or one on this server. The request's redirect URI passes the same checks as the document's, and a loopback one, which may differ in port, is matched by a strict pattern, so an address a browser reads differently from Python (such as one with a backslash) never matches.
+3. **The request.** The `resource` must be `<public URL>/mcp`, or `invalid_target`. Whatever scope the client asks for, it gets `read`.
+4. **Consent, once per client.** The consent page names the app (without control or format characters, such as right-to-left overrides) and the host of its address (in its ASCII form, so a look-alike host shows as `xn--…`), the full address, the redirect URI, and the person, and says it can read every memory that person can. A loopback redirect URI gets a note that the app runs on this computer. Allow records a grant: the person, the client, the redirect URI (a loopback port left out), and the document's fingerprint. The browser remembers the approval in `__Host-am_consent` (`Secure`, `HttpOnly`, `SameSite=Lax`, a year), whose value the server keeps hashed with the person's name.
+   - **Before the provider sign-in,** the server looks for the grant: through this browser's session when its provider sign-in is less than an hour old, else through `__Host-am_consent`. With neither, the consent page comes first, and the provider sign-in starts only after Allow.
+   - **With a grant,** the page is skipped. With a fresh session too, the code goes back at once; without one, the browser goes straight to the provider.
+   - **After the provider sign-in,** the person who signed in must hold the grant or have just approved. Otherwise the consent page is shown to them then, before any code.
+   - **The page comes back** for a new redirect URI, a withdrawn grant, a document whose name or redirect URIs changed, or another person.
+   - Withdrawing a grant revokes every token it gave, a token being made at that moment too. Removing a member withdraws their grants.
+5. **The token.** The code works as for the CLI: once, for five minutes, with its verifier, redirect URI and resource. The person must still hold the grant. The answer is an `am_` token with the `oauth` source, `read` only, for one hour, bound to `/mcp`: it works on `/mcp` and nothing else, so `/v1` refuses it. The client signs in again when it ends; with the grant and a fresh session, that takes no click.
 
 ## Admin panel
 
@@ -527,7 +575,7 @@ flowchart TD
 - A request with an `Origin` that isn't in `AGENT_MEMORY_ALLOWED_ORIGINS` gets a 403. The default allows none. The CLI sends no `Origin`.
 - A `POST`, `PUT` or `PATCH` without `Content-Type: application/json` gets a 415. `DELETE` has no body: an MCP client ends its session with one, often without a `Content-Type`, and a browser can't send it cross-site without a preflight, which the server never answers.
 - With [sign-in](#signing-in-from-the-cli) on, a few routes differ:
-  - The metadata documents, `/oauth/token` and `/oauth/revoke` take any `Origin`. They use no cookie, so another web page gains nothing from calling them.
+  - The metadata documents, `/oauth/token` and `/oauth/revoke` take any `Origin`. They use no cookie, so another web page gains nothing from calling them. They answer a CORS preflight and send `Access-Control-Allow-Origin: *`, so a browser-based MCP client can sign in. `/mcp` still needs an `Origin` in `AGENT_MEMORY_ALLOWED_ORIGINS`.
   - `/oauth/token`, `/oauth/revoke`, `/oauth/consent` and the [admin panel](#admin-panel)'s forms take `application/x-www-form-urlencoded` POSTs, and only that.
   - `/oauth/consent` also needs the public URL's own `Origin` and the page's one-time value. The panel's forms need that `Origin` and the session's form value.
   - `/oauth/authorize`, `/oauth/callback` and `/oauth/code` are GET only.

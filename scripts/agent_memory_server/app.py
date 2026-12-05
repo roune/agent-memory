@@ -13,7 +13,9 @@ web pages on this machine out:
   With sign-in on, the OAuth token and revoke endpoints and the metadata
   documents take any Origin, since they use no cookie, and /oauth/token,
   /oauth/revoke and /oauth/consent take form posts. /oauth/consent checks
-  its own Origin and one-time value (oauth.py).
+  its own Origin and one-time value (oauth.py). Those any-Origin paths
+  answer a CORS preflight and send Access-Control-Allow-Origin: *, so a
+  browser-based MCP client can sign in; /mcp still needs a listed Origin.
   DELETE is left out: it has no body here (an MCP client ends its session
   with one, often without a Content-Type), and a browser preflights it.
 
@@ -22,7 +24,8 @@ same hosts and origins to the MCP SDK as well.
 
 /mcp is the MCP SDK's streamable HTTP transport with the read-only tools in
 mcp_tools.py. It needs the read scope, checked on every request before the
-SDK sees it. Sessions are the SDK's, kept in memory: after a restart a client
+SDK sees it. With sign-in on, its 401 names the protected resource metadata
+(RFC 9728), so an MCP client can find where to sign in. Sessions are the SDK's, kept in memory: after a restart a client
 gets 404 for its old session and starts a new one.
 """
 
@@ -70,6 +73,30 @@ def mcp_user(who):
     return AuthenticatedUser(AccessToken(token=who.token_id, client_id=who.token_id, scopes=list(who.scopes)))
 
 
+CORS_HEADERS = [
+    (b"access-control-allow-origin", b"*"),
+    (b"access-control-allow-methods", b"GET, POST"),
+    (b"access-control-allow-headers", b"Content-Type, MCP-Protocol-Version"),
+    (b"access-control-max-age", b"86400"),
+]
+
+
+async def _preflight(send):
+    await send({"type": "http.response.start", "status": 204, "headers": [*CORS_HEADERS, (b"content-length", b"0")]})
+    await send({"type": "http.response.body", "body": b""})
+
+
+def _with_cors(send):
+    """send, adding Access-Control-Allow-Origin: * to the response."""
+
+    async def sending(message):
+        if message["type"] == "http.response.start":
+            message = {**message, "headers": [*message.get("headers", []), (b"access-control-allow-origin", b"*")]}
+        await send(message)
+
+    return sending
+
+
 async def _refuse(send, status, message):
     body = json.dumps({"error": message}).encode()
     await send(
@@ -102,7 +129,12 @@ class BrowserRules:
             return await _refuse(send, 421, f"unknown Host {host!r}; see AGENT_MEMORY_ALLOWED_HOSTS")
         origin = headers.get("origin")
         path = scope.get("path", "")
-        if origin is not None and origin.lower() not in self.allowed_origins and path not in self.any_origin_paths:
+        if path in self.any_origin_paths:
+            # No cookie is used here, so any web page may call these, and read the answer.
+            if scope["method"] == "OPTIONS":
+                return await _preflight(send)
+            send = _with_cors(send)
+        elif origin is not None and origin.lower() not in self.allowed_origins:
             log.warning("refused Origin %r", origin)
             return await _refuse(send, 403, "requests from web pages are refused")
         if scope["method"] in WRITE_METHODS:
@@ -137,11 +169,12 @@ async def _body(request):
         raise BadRequest("the body must be JSON") from None
 
 
-def create_app(settings, store, embedding, retry_seconds=None, provider=None):
+def create_app(settings, store, embedding, retry_seconds=None, provider=None, documents=None):
     """The ASGI app. retry_seconds=None uses settings.retry_seconds; 0 turns the retry loop off.
 
     With sign-in on, provider is the oidc.Provider (tests pass a fake's);
-    None makes one from the settings.
+    None makes one from the settings. documents fetches MCP clients'
+    metadata documents (client_documents.Documents; tests pass their own).
     """
     retry = settings.retry_seconds if retry_seconds is None else retry_seconds
 
@@ -360,7 +393,15 @@ def create_app(settings, store, embedding, retry_seconds=None, provider=None):
 
     async def refused(request, error):
         headers = None
-        if error.status == 401:
+        if settings.signin_on and error.status in (401, 403) and auth.resource_allows("/mcp", request.url.path):
+            # RFC 9728: where an MCP client finds how to sign in, and the scope it needs.
+            found = [f'resource_metadata="{settings.public_url}/.well-known/oauth-protected-resource/mcp"', 'scope="read"']
+            if error.status == 403:
+                found.insert(0, 'error="insufficient_scope"')
+            elif error.code:
+                found.insert(0, 'error="invalid_token"')
+            headers = {"WWW-Authenticate": "Bearer " + ", ".join(found)}
+        elif error.status == 401:
             # RFC 6750: a token that was sent but can't be used is invalid_token.
             headers = {"WWW-Authenticate": 'Bearer error="invalid_token"' if error.code else "Bearer"}
         body = {"error": str(error)}
@@ -407,7 +448,7 @@ def create_app(settings, store, embedding, retry_seconds=None, provider=None):
     from agent_memory_server import admin, oauth, oidc
 
     provider = provider or oidc.Provider(settings.oidc_issuer, settings.oidc_client_id)
-    app.router.routes.extend(oauth.routes(settings, store, provider))
+    app.router.routes.extend(oauth.routes(settings, store, provider, documents))
     app.router.routes.extend(admin.routes(settings, store, provider))
     return BrowserRules(
         app,

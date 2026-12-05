@@ -9,6 +9,12 @@ A pending sign-in starts at /oauth/authorize and lives ten minutes:
    cookie. Only hashes of the state, the form value and the cookie are kept.
 3. finish(): the provider's callback, with that state and that cookie, once.
 
+For an MCP client, confirm() also records whom the consent page's Allow was
+for (approved_for: a person, or "" for whoever signs in next). When the
+person who signed in has no grant and didn't approve, ask_after() gives a
+second one-time value, for the consent page shown to them after the sign-in,
+and answer_after() takes it once.
+
 An authorization code lives five minutes and works once, with its PKCE
 verifier. A code presented again with its verifier, within its five minutes,
 revokes the token the first use issued (OAuth 2.1, 4.1.3): at once when that
@@ -51,7 +57,11 @@ CREATE TABLE IF NOT EXISTS oauth_pending (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   confirmed_at TEXT,
-  finished_at TEXT
+  finished_at TEXT,
+  approved_for TEXT,
+  person TEXT,
+  after_hash TEXT,
+  answered_at TEXT
 );
 CREATE TABLE IF NOT EXISTS oauth_code (
   hash TEXT PRIMARY KEY,
@@ -159,16 +169,17 @@ def cancel(store, pending_id, value):
     return _confirm(store, pending_id, value, cancel=True)
 
 
-def confirm(store, pending_id, value):
+def confirm(store, pending_id, value, approved_for=None):
     """Continue on the confirmation page, once. Returns (row, state, cookie) or None.
 
     row carries the nonce and the PKCE verifier for the provider. Only the
-    hashes of state and cookie are kept.
+    hashes of state and cookie are kept. approved_for: for an MCP client,
+    whom Allow approved it for (a person, or "" for whoever signs in next).
     """
-    return _confirm(store, pending_id, value, cancel=False)
+    return _confirm(store, pending_id, value, cancel=False, approved_for=approved_for)
 
 
-def _confirm(store, pending_id, value, cancel):
+def _confirm(store, pending_id, value, cancel, approved_for=None):
     state = secrets.token_urlsafe(32)
     cookie = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(24)
@@ -191,12 +202,12 @@ def _confirm(store, pending_id, value, cancel):
         connection.execute(
             """
             UPDATE oauth_pending SET confirmed_at = ?, state_hash = ?, cookie_hash = ?, nonce = ?, verifier = ?,
-                                     expires_at = ?
+                                     expires_at = ?, approved_for = ?
             WHERE id = ?
             """,
-            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, ends, pending_id),
+            (now, auth.hash_secret(state), auth.hash_secret(cookie), nonce, verifier, ends, approved_for, pending_id),
         )
-        return {**_row(row), "nonce": nonce, "verifier": verifier}
+        return {**_row(row), "nonce": nonce, "verifier": verifier, "approved_for": approved_for}
 
     found = store._transaction(work, "could not confirm the sign-in")
     if cancel or found is None:
@@ -227,6 +238,41 @@ def finish(store, state, cookie):
         return _row(row), None
 
     return store._transaction(work, "could not finish the sign-in")
+
+
+def ask_after(store, pending_id, person):
+    """After the sign-in: a one-time value for the consent page shown to person. Lives PENDING_FOR."""
+    value = secrets.token_urlsafe(32)
+    moment = _now()
+
+    def work(connection):
+        connection.execute(
+            "UPDATE oauth_pending SET person = ?, after_hash = ?, expires_at = ? WHERE id = ? AND finished_at IS NOT NULL",
+            (person, auth.hash_secret(value), auth.stamp(moment + PENDING_FOR), pending_id),
+        )
+
+    store._transaction(work, "could not ask for consent")
+    return value
+
+
+def answer_after(store, pending_id, value):
+    """The consent page after the sign-in, answered once: the row, with person, or None."""
+    now = auth.stamp(_now())
+
+    def work(connection):
+        row = connection.execute(
+            """
+            SELECT * FROM oauth_pending
+            WHERE id = ? AND expires_at > ? AND finished_at IS NOT NULL AND person IS NOT NULL AND answered_at IS NULL
+            """,
+            (pending_id, now),
+        ).fetchone()
+        if row is None or not _same(value, row["after_hash"]):
+            return None
+        connection.execute("UPDATE oauth_pending SET answered_at = ? WHERE id = ?", (now, pending_id))
+        return _row(row)
+
+    return store._transaction(work, "could not take the answer")
 
 
 def issue_code(store, row, person, scopes):

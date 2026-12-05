@@ -621,6 +621,7 @@ They're built in that order. MCP sign-in for the editors (S3a, S3b) comes before
   - Client ID metadata documents, with every fetch limit in [MCP authorization on `/mcp`](#mcp-authorization-on-mcp).
   - The consent page, grants and `__Host-am_consent`, checked before the provider sign-in.
   - One-hour `read` access tokens bound to `/mcp`. There are no refresh tokens yet, so a client signs in again after an hour.
+  - The consent page's lifetime choice waits for S3b: a lifetime only bounds a refresh family, so before refresh tokens it would mean nothing. S3a's grants record the default lifetime.
 - **Tests:**
   - Drive the SDK's own OAuth client (`mcp.client.auth`) against the app, with the fake provider. Start from a 401 and run discovery.
   - Metadata documents:
@@ -651,6 +652,7 @@ They're built in that order. MCP sign-in for the editors (S3a, S3b) comes before
 
 - **Scope:**
   - Refresh tokens, with their table, families, rotation and reuse detection.
+  - The lifetime on the consent page, kept in the grant.
   - The cleanup of expired access-token rows.
   - Dynamic registration behind its setting.
   - Pre-registered clients on the host (`agent-memory-server client add`, `client list`, `client remove`), with hashed secrets and the server's own client authenticator.
