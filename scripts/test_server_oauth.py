@@ -331,6 +331,11 @@ class AuthorizeTest(OAuthCase):
             "/oauth/authorize?client_id=agent-memory-cli&client_id=agent-memory-cli&redirect_uri=" + LOOPBACK
         )
         self.assertEqual(repeated.status_code, 400)
+        twice = self.client.get(
+            "/oauth/authorize?client_id=agent-memory-cli&purpose=login&purpose=setup&redirect_uri=" + LOOPBACK
+        )
+        self.assertEqual(twice.status_code, 400)
+        self.assertIn("more than once", twice.text)
 
     def test_errors_go_back_with_iss_and_state(self):
         for params, expected in (

@@ -25,11 +25,13 @@ import base64
 import hashlib
 import html
 import json
+import os
 import secrets
+import sys
 import threading
 import webbrowser
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request
@@ -127,46 +129,67 @@ def pkce():
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-class Listener:
-    """The loopback redirect: 127.0.0.1 at a random port, taking one /callback."""
+class _Server(ThreadingHTTPServer):
+    # One thread per connection, so an idle one (a browser's speculative
+    # socket) holds up neither the real answer nor close().
+    daemon_threads = True
+    block_on_close = False
 
-    def __init__(self):
+
+class Listener:
+    """The loopback redirect: 127.0.0.1 at a random port, taking one /callback with this sign-in's state.
+
+    A /callback with another state, such as a page on this computer that
+    tries ports, gets a 400, and the listener keeps waiting.
+    """
+
+    def __init__(self, state, command="agent-memory login"):
         self.answer = None
         self.done = threading.Event()
+        self._lock = threading.Lock()
         listener = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 10
+
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
                 parts = urlsplit(self.path)
-                if parts.path != CALLBACK_PATH or listener.done.is_set():
+                if parts.path != CALLBACK_PATH:
                     self.send_error(404)
                     return
-                listener.answer = {name: values[0] for name, values in parse_qs(parts.query).items()}
-                failed = "error" in listener.answer
-                text = (
-                    "The sign-in didn't finish: " + listener.answer.get("error_description", listener.answer["error"])
-                    if failed
-                    else "You're signed in. You can close this tab and go back to the terminal."
-                )
+                answer = {name: values[0] for name, values in parse_qs(parts.query).items()}
+                with listener._lock:
+                    taken = not listener.done.is_set() and answer.get("state") == state
+                    if taken:
+                        listener.answer = answer
+                        listener.done.set()
+                if not taken:
+                    self.page(400, "This isn't the sign-in the terminal is waiting for.")
+                    return
+                if "error" in answer:
+                    self.page(200, "The sign-in didn't finish: " + answer.get("error_description", answer["error"]))
+                else:
+                    self.page(200, "The sign-in came back to the terminal. You can close this tab and go back to it.")
+
+            def page(self, status, text):
                 raw = (
-                    "<!doctype html><meta charset=utf-8><title>agent-memory login</title>"
+                    f"<!doctype html><meta charset=utf-8><title>{html.escape(command)}</title>"
                     f"<p>{html.escape(text)}</p>"
                 ).encode("utf-8")
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(raw)
-                listener.done.set()
 
-        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = _Server(("127.0.0.1", 0), Handler)
         self.redirect_uri = f"http://127.0.0.1:{self.httpd.server_port}{CALLBACK_PATH}"
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
 
     def wait(self, seconds):
@@ -179,12 +202,28 @@ class Listener:
         self.httpd.server_close()
 
 
-def has_browser():
+def has_browser(environ=None):
+    """Whether a browser can open here: not over SSH, nor on Linux without a display, unless BROWSER says which."""
+    environ = os.environ if environ is None else environ
+    if not environ.get("BROWSER"):
+        if environ.get("SSH_CONNECTION") or environ.get("SSH_TTY"):
+            return False
+        if sys.platform.startswith("linux") and not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY")):
+            return False
     try:
         webbrowser.get()
     except webbrowser.Error:
         return False
     return True
+
+
+def read_pasted(prompt, say):
+    """A pasted line from stdin. The prompt goes through say, so setup-token's stdout holds only the token."""
+    say(prompt)
+    line = sys.stdin.readline()
+    if not line:
+        raise SignInError("no code was pasted; run the command again")
+    return line
 
 
 def sign_in(
@@ -196,25 +235,29 @@ def sign_in(
     open_browser=None,
     ask=None,
     say=None,
-    wait=WAIT_SECONDS,
+    wait=None,
     timeout=server_client.TIMEOUT,
 ):
     """Sign in to the server at url and return the token endpoint's answer, with url.
 
     open_browser(url) -> bool opens the browser (webbrowser.open by default);
-    ask(prompt) reads the pasted code (input by default); say prints (print).
-    Nothing is written here.
+    ask(prompt) reads the pasted code (read_pasted by default); say prints
+    (print). Nothing is written here.
     """
-    ask = ask or input
     say = say or print
+    ask = ask or (lambda prompt: read_pasted(prompt, say))
     url = server_client.clean_url(url)
     found = metadata(url, timeout)
+    # The server's own spelling of itself, which its checks compare with:
+    # the URL given may differ in case, and still be on its origin.
+    issuer = found["issuer"]
     lifetime = check_lifetime(lifetime)
     verifier, challenge = pkce()
     state = secrets.token_urlsafe(24)
     paste = no_browser or (open_browser is None and not has_browser())
-    listener = None if paste else Listener()
-    redirect_uri = url + CODE_PATH if paste else listener.redirect_uri
+    command = "agent-memory setup-token" if purpose == "setup" else "agent-memory login"
+    listener = None if paste else Listener(state, command)
+    redirect_uri = issuer + CODE_PATH if paste else listener.redirect_uri
     params = {
         "client_id": CLIENT_ID,
         "response_type": "code",
@@ -222,7 +265,7 @@ def sign_in(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
-        "resource": url,
+        "resource": issuer,
         "scope": " ".join(scopes),
         "lifetime": lifetime,
         "purpose": purpose if purpose != "login" else None,
@@ -241,7 +284,7 @@ def sign_in(
             say(address)
             if not (open_browser or webbrowser.open)(address):
                 say("The browser didn't open; open the address above yourself.")
-            answer = listener.wait(wait)
+            answer = listener.wait(WAIT_SECONDS if wait is None else wait)
             if answer.get("state") != state:
                 raise SignInError("the sign-in came back with another state, so it was refused; run the command again")
             if answer.get("iss") != found["issuer"]:
@@ -262,7 +305,7 @@ def sign_in(
             "code": code,
             "redirect_uri": redirect_uri,
             "code_verifier": verifier,
-            "resource": url,
+            "resource": issuer,
         },
         timeout,
     )
@@ -304,6 +347,11 @@ def write_state(entries):
     server_client._write_private(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 
+def fingerprint(token):
+    """A short SHA-256 of a token: enough to tell whether tokens still holds the one signed in, not to find it."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else None
+
+
 def remember(url, answer, lifetime):
     """Keep what login learned about url's token, and the lifetime asked for (None keeps the one remembered)."""
     entries = read_state()
@@ -311,7 +359,11 @@ def remember(url, answer, lifetime):
     if lifetime is not None:
         entry["lifetime"] = lifetime
     entry.update(
-        token_id=answer.get("token_id"), person=answer.get("person"), expires_at=answer.get("expires_at"), source="signin"
+        token_id=answer.get("token_id"),
+        person=answer.get("person"),
+        expires_at=answer.get("expires_at"),
+        source="signin",
+        token=fingerprint(answer.get("access_token")),
     )
     entries[url] = entry
     write_state(entries)
@@ -347,12 +399,22 @@ def describe_end(value):
 
 
 def ending(names, now=None):
-    """Lines for each server whose sign-in token ends within WARN_DAYS, or has ended. names: {url: server name}."""
+    """Lines for each server whose sign-in token ends within WARN_DAYS, or has ended. names: {url: server name}.
+
+    Only while tokens still holds that token: one saved since, with
+    --token-stdin, has an end of its own that sign-in.json doesn't know.
+    """
     now = now or datetime.now(timezone.utc)
     lines = []
     for url, entry in sorted(read_state().items()):
         end = parse_end(entry.get("expires_at"))
         if end is None or url not in names:
+            continue
+        try:
+            held = server_client.token_for(url)
+        except server_client.ConfigError:
+            held = None
+        if not entry.get("token") or entry["token"] != fingerprint(held):
             continue
         name = names[url]
         command = "agent-memory login" + ("" if name == server_client.DEFAULT_SERVER else f" {name}")

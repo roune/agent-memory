@@ -55,11 +55,13 @@ class ConfigError(Exception):
 class ServerError(Exception):
     """The server answered with an error status."""
 
-    def __init__(self, status, message, body=None):
+    def __init__(self, status, message, body=None, url=None):
         super().__init__(f"{status}: {message}")
         self.status = status
         self.message = message
         self.body = body or {}
+        # The server's URL, so a 401 can name the login command for it.
+        self.url = url
 
 
 class ServerUnreachable(Exception):
@@ -616,7 +618,9 @@ class Client:
                     f"the server redirected to {error.headers.get('Location') or 'another URL'}, and agent-memory "
                     "never follows a redirect; connect to the URL it should use instead"
                 )
-            raise ServerError(error.code, message or error.reason or "error", decoded if isinstance(decoded, dict) else {}) from None
+            raise ServerError(
+                error.code, message or error.reason or "error", decoded if isinstance(decoded, dict) else {}, url=self.url
+            ) from None
         except (URLError, TimeoutError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise ServerUnreachable(f"the server at {self.url} did not answer: {reason}") from None
@@ -767,15 +771,28 @@ def version_line(health, cli, url=None):
     return f"{which} runs {shown} and this CLI is {cli}: run `{command}` to upgrade the server"
 
 
+def login_command(url):
+    """agent-memory login, with the server's name when url is a server other than default."""
+    try:
+        routing = read_routing() if url else None
+    except ConfigError:
+        routing = None
+    for name, known in sorted((routing.servers if routing else {}).items()):
+        if known == url and name != DEFAULT_SERVER:
+            return f"agent-memory login {name}"
+    return "agent-memory login"
+
+
 def explain(error):
     """One line for a person, with what to do next."""
     if isinstance(error, ServerError):
         if error.status == 401:
+            command = login_command(getattr(error, "url", None))
             if (error.body or {}).get("code") == "expired":
                 # The server's own words say how to renew: agent-memory login for a sign-in token.
-                return f"{error.message}."
+                return f"{error.message.replace('agent-memory login', command)}."
             return (
-                f"{error.message}. Run agent-memory login, or agent-memory connect again with --token-stdin, "
+                f"{error.message}. If it has sign-in, run {command}; else connect again with --token-stdin, "
                 "or server add <name> --url <url> --token-stdin."
             )
         if error.status == 403:

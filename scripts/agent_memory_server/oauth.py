@@ -109,6 +109,7 @@ _ONE_OF_EACH = (
     "scope",
     "resource",
     "lifetime",
+    "purpose",
 )
 
 # For BrowserRules: these take any Origin (they use no cookie), and these take form posts.

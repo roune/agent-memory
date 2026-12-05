@@ -6,6 +6,7 @@ server is added, a read-only child in read-tokens.json when there was one,
 and sign-in.json for the lifetime chosen and when the token ends.
 """
 
+import os
 import sys
 
 import server_client
@@ -106,10 +107,15 @@ def finish_login(name, url, answer, lifetime, old):
 def login_cmd(args):
     name, url = _server(args.server)
     lifetime = _lifetime(args)
+    routing.editable()
     old = server_client.token_for(url)
     answer = _sign_in(url, args)
-    found, moved = routing.editable()
-    routing.save_routing(found, moved, url, answer["access_token"])
+
+    def save():
+        found, moved = routing.editable()
+        routing.save_routing(found, moved, url, answer["access_token"])
+
+    _or_revoke(url, answer, save)
     finish_login(name, url, answer, lifetime, old)
     return 0
 
@@ -119,6 +125,26 @@ def _lifetime(args):
         return signin_client.check_lifetime(getattr(args, "lifetime", None))
     except signin_client.SignInError as error:
         raise SystemExit(str(error)) from None
+
+
+def _quiet_stdout():
+    """For the sign-in, point file descriptor 1 at stderr, so a browser that prints can't add to the token on stdout.
+
+    Returns a function that puts it back.
+    """
+    try:
+        sys.stdout.flush()
+        saved = os.dup(1)
+        os.dup2(2, 1)
+    except (OSError, ValueError):
+        return lambda: None
+
+    def restore():
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+    return restore
 
 
 def setup_token_cmd(args):
@@ -135,7 +161,11 @@ def setup_token_cmd(args):
         _, url = _server(args.server)
     _lifetime(args)
     scopes = ("read", "write") if args.write else ("read",)
-    answer = _sign_in(url, args, scopes=scopes, purpose="setup", say=_say_err)
+    restore = _quiet_stdout()
+    try:
+        answer = _sign_in(url, args, scopes=scopes, purpose="setup", say=_say_err)
+    finally:
+        restore()
     _say_err(f"a setup token for {url}, {summary(answer)}. It isn't saved anywhere: keep it as a secret, such as AGENT_MEMORY_TOKEN in CI.")
     print(answer["access_token"])
     return 0
@@ -154,7 +184,14 @@ def logout_cmd(args):
         signin_client.forget(url)
         return 0
     revoked = []
-    for what, secret in (("its read-only token", held.get("token") if held and held.get("minted") else None), ("the token", token)):
+    source = _source(url, token) if token else None
+    if token and source not in ("signin", None):
+        # Made by hand or in the panel: it may be in use elsewhere, so it isn't revoked here.
+        print(f"the {source} token for {name} isn't revoked, and still works until an admin revokes it")
+    for what, secret in (
+        ("its read-only token", held.get("token") if held and held.get("minted") else None),
+        ("the token", token if source in ("signin", None) else None),
+    ):
         if not secret:
             continue
         try:
@@ -174,18 +211,38 @@ def logout_cmd(args):
     return 0
 
 
+def _or_revoke(url, answer, save):
+    """save(), or, when it fails, revoke the token just signed in for, so no unused one is left on the server."""
+    try:
+        return save()
+    except BaseException:
+        try:
+            signin_client.revoke(url, answer["access_token"])
+        except signin_client.SignInError:
+            pass
+        raise
+
+
 def connect_sign_in(args):
     """connect --url <url> --sign-in: sign in, then connect with that token."""
     if getattr(args, "token_stdin", False):
         raise SystemExit("--sign-in and --token-stdin don't go together")
+    if getattr(args, "editor", ""):
+        raise SystemExit("--sign-in goes with --url; connect --editor uses the servers connect already wrote")
+    if getattr(args, "print", False) or getattr(args, "yes", False):
+        raise SystemExit("--print and --yes go with --editor")
     try:
         url = server_client.clean_url(args.url or "")
+        remote = (args.repo or "").strip()
+        if remote:
+            server_client.routing_pattern(remote)
+        server_client.editable_routing()
     except server_client.ConfigError as error:
         raise SystemExit(str(error)) from None
     lifetime = _lifetime(args)
     old = server_client.token_for(url)
     answer = _sign_in(url, args)
-    code = routing.connect_cmd(args, token=answer["access_token"])
+    code = _or_revoke(url, answer, lambda: routing.connect_cmd(args, token=answer["access_token"]))
     servers = routing.routing_or_exit().servers
     name = next((known for known, address in sorted(servers.items()) if address == url), server_client.DEFAULT_SERVER)
     finish_login(name, url, answer, lifetime, old)
@@ -202,9 +259,13 @@ def server_add_sign_in(args):
         raise SystemExit(str(error)) from None
     if not server_client.SERVER_NAME.fullmatch((args.name or "").strip()):
         raise SystemExit(f"{args.name!r} can't name a server: use lower-case letters, digits and -, at most 32 characters")
+    try:
+        server_client.editable_routing()
+    except server_client.ConfigError as error:
+        raise SystemExit(str(error)) from None
     lifetime = _lifetime(args)
     old = server_client.token_for(url)
     answer = _sign_in(url, args)
-    code = routing.server_add(args, token=answer["access_token"])
+    code = _or_revoke(url, answer, lambda: routing.server_add(args, token=answer["access_token"]))
     finish_login(args.name.strip(), url, answer, lifetime, old)
     return code

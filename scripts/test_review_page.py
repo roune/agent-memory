@@ -530,7 +530,7 @@ class StatesTest(Page):
         footer = self.footer(page)
         self.assertIn("refused this CLI, so Approve won't go through", footer)
         self.assertNotIn("Queues", footer)
-        self.assertIn(f'<p class="notice bad">Refused by <code>{url}</code>: invalid token. Run agent-memory login, or agent-memory connect again', page)
+        self.assertIn(f'<p class="notice bad">Refused by <code>{url}</code>: invalid token. If it has sign-in, run agent-memory login; else connect again', page)
         self.assertIn("nothing is queued", page)
         self.assertNotIn("wait in the outbox", page)
         self.assertIn('<span class="chip bad"', page)
