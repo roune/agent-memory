@@ -292,8 +292,8 @@ def build_parser():
     setup_action.add_argument("--status", action="store_true", help="show container state and /v1/health for this server")
     setup_action.add_argument("--stop", action="store_true", help="stop this server's containers (keeps data/)")
     setup_action.add_argument("--logs", action="store_true", help="show logs for this server's containers")
-    setup_parser.add_argument("--follow", "-f", action="store_true", help="with --logs: follow log output")
-    setup_parser.add_argument("--tail", type=int, default=50, help="with --logs: lines to show (default: 50)")
+    setup_parser.add_argument("--follow", action="store_true", help="with --logs: follow log output")
+    setup_parser.add_argument("--tail", type=int, default=None, help="with --logs: lines to show (default: 50)")
     setup_parser.add_argument(
         "--name",
         default="",
@@ -360,8 +360,8 @@ def main():
         raise SystemExit(2)
     parser = build_parser()
     args = parser.parse_args()
-    # A process an editor starts (agent-memory mcp) doesn't move the CLI's files.
-    if args.func is not misc_cmd.mcp_cmd:
+    # Processes that must stay read-only (agent-memory mcp and agent-memory doctor) don't move CLI state.
+    if args.func not in (misc_cmd.mcp_cmd, doctor_cmd.doctor_cmd):
         runtime.move_old_state()
     result = args.func(args)
     raise SystemExit(0 if result is None else result)

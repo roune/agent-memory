@@ -296,12 +296,24 @@ class FirstRunTest(SetupCase):
         self.assertEqual(self.docker.calls[-1][-1], "down")
         self.assertNotIn("-v", self.docker.calls[-1])
         self.assertEqual((self.folder / "data" / "server" / "memories.sqlite").read_text(encoding="utf-8"), "keep")
-        # --status when stopped -> exit 1.
+        # --status when stopped -> exit 1; if another server answers on the port, say so.
         self.docker.answers["ls"] = Ran(0, "[]", "")
-        self.answer = None
+        self.answer = {"status": "ok", "version": PINNED}
         code, out, _ = self.setup(status=True)
         self.assertEqual(code, 1)
-        self.assertIn("health:  unreachable", out)
+        self.assertIn("another server answers", out)
+        # --tail 0 is preserved, negative --tail is rejected, and --follow/--tail without --logs are rejected.
+        code, _out, _ = self.setup(logs=True, tail=0)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.docker.calls[-1][-2:], ["--tail", "0"])
+        self.assertIn("0 or greater", self.refuse(logs=True, tail=-1))
+        self.assertIn("only go with --logs", self.refuse(follow=True))
+        self.assertIn("only go with --logs", self.refuse(tail=10))
+        self.assertIn("doesn't go with", self.refuse(status=True, port=8766))
+        # Unrecorded --name with --status reports not set up cleanly (no "--port required" error).
+        code, out, _ = self.setup(status=True, name="ghost")
+        self.assertEqual(code, 1)
+        self.assertIn("not set up", out)
 
     def test_an_empty_compose_ls_means_no_project_runs(self):
         self.docker.answers["ls"] = Ran(0, "", "")
@@ -713,6 +725,22 @@ class EditorOfferTest(SetupCase):
         self.assertEqual(self.connected, [["cursor", "claude-code"]])
         self.assertIn("agent-memory connect --editor cursor,claude-code", out)
 
+    def test_ephemeral_uvx_run_skips_mcp_offer_without_failing_setup(self):
+        self.deps.interactive = lambda: True
+        self.deps.is_lasting = lambda: False
+        out = self.succeed()
+        self.assertEqual(self.connected, [])
+        self.assertIn("Skipped MCP setup", out)
+        self.assertIn("agent-memory connect --editor cursor,claude-code", out)
+
+    def test_already_connected_editors_are_not_reprompted_on_upgrade_rerun(self):
+        self.deps.interactive = lambda: True
+        self.deps.editor_connected = lambda tool: tool in {"cursor", "claude-code"}
+        out = self.succeed()
+        self.assertEqual(self.connected, [])
+        self.assertIn("already connected", out)
+        self.assertNotIn("agent-memory connect --editor", out)
+
     def test_interactive_pull_streams_when_stream_runner_is_provided(self):
         streamed = []
 
@@ -864,7 +892,13 @@ class WiringTest(SetupCase):
 
     def test_connect_found_editors_runs_connect_editor_for_those_tools_with_prompt(self):
         seen = []
-        with mock.patch.object(agent_memory.commands.routing, "connect_editors", lambda args: seen.append(args) or 0):
+
+        def fake_connect(args):
+            seen.append(args)
+            args._written = True
+            return 0
+
+        with mock.patch.object(agent_memory.commands.routing, "connect_editors", fake_connect):
             self.assertEqual(
                 agent_memory.connect_found_editors(["claude-code", "cursor"]),
                 {"code": 0, "written": True},

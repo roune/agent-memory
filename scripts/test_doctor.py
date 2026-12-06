@@ -59,7 +59,9 @@ class DoctorTest(unittest.TestCase):
     def test_healthy_solo_setup_passes(self):
         server_client.add_default_server("http://127.0.0.1:8765")
         agent_memory.write_identity("personal", "solo", "miguel")
-        agent_memory.write_claude(self.home, Path("/usr/local/bin/agent-memory"))
+        fake_bin = self.root / "agent-memory"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        agent_memory.write_claude(self.home, fake_bin)
 
         class FakeClient:
             def __init__(self, url, token=None, timeout=2.0):
@@ -74,7 +76,7 @@ class DoctorTest(unittest.TestCase):
         with (
             mock.patch.object(server_client, "Client", FakeClient),
             mock.patch.object(agent_memory.editor_hooks, "present_tools", return_value=["claude-code"]),
-            mock.patch.object(editors, "current_entries", return_value={editors.DEFAULT_NAME: {"command": "agent-memory"}}),
+            mock.patch.object(editors, "current_entries", return_value={editors.DEFAULT_NAME: {"command": str(fake_bin)}}),
         ):
             code, out, _ = self.run_doctor()
             self.assertEqual(code, 0, out)
@@ -85,6 +87,68 @@ class DoctorTest(unittest.TestCase):
             data = json.loads(out_j)
             self.assertTrue(data["ok"])
             self.assertEqual(data["issues"], [])
+
+    def test_auth_on_server_and_pi_only_pass_without_local_identity(self):
+        server_client.add_default_server("https://memory.acme.test")
+        fake_bin = self.root / "agent-memory"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        agent_memory.write_pi(self.home, fake_bin)
+
+        class AuthOnClient:
+            def __init__(self, url, token=None, timeout=2.0):
+                self.url = url
+
+            def health(self):
+                return {"status": "ok", "version": agent_memory.cli_version()}
+
+            def whoami(self):
+                return {"auth": "on", "person": "miguel"}
+
+        with (
+            mock.patch.object(server_client, "Client", AuthOnClient),
+            mock.patch.object(agent_memory.editor_hooks, "present_tools", return_value=["pi"]),
+        ):
+            code, out, _ = self.run_doctor()
+        self.assertEqual(code, 0, out)
+        self.assertIn("MCP: n/a", out)
+
+    def test_auth_failure_corrupt_editor_config_and_broken_hook_binary(self):
+        server_client.add_default_server("https://memory.acme.test")
+        # Hook points to a binary that no longer exists.
+        agent_memory.write_claude(self.home, self.root / "deleted-agent-memory")
+
+        class BadAuthClient:
+            def __init__(self, url, token=None, timeout=2.0):
+                self.url = url
+
+            def health(self):
+                return {"status": "ok", "version": agent_memory.cli_version()}
+
+            def whoami(self):
+                raise server_client.ServerError("GET", self.url + "/v1/whoami", 401, {"error": "revoked"})
+
+        with (
+            mock.patch.object(server_client, "Client", BadAuthClient),
+            mock.patch.object(agent_memory.editor_hooks, "present_tools", return_value=["claude-code"]),
+            mock.patch.object(editors, "current_entries", side_effect=editors.EditorError("bad json in ~/.claude.json")),
+        ):
+            code, out, _ = self.run_doctor()
+        self.assertEqual(code, 1)
+        self.assertIn("auth failed", out)
+        self.assertNotIn("ok (v", out)
+        self.assertIn("missing binary", out)
+        self.assertIn("bad json in ~/.claude.json", out)
+
+    def test_doctor_main_does_not_call_move_old_state(self):
+        with (
+            mock.patch.object(sys, "argv", ["agent-memory", "doctor"]),
+            mock.patch.object(agent_memory.runtime, "move_old_state", side_effect=AssertionError("must stay read-only")),
+            mock.patch.object(agent_memory.editor_hooks, "present_tools", return_value=[]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                agent_memory.main()
+            self.assertEqual(ctx.exception.code, 1)
 
     def test_flags_missing_identity_hooks_mcp_and_failed_outbox(self):
         server_client.add_default_server("http://127.0.0.1:8765")

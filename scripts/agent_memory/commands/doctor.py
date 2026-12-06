@@ -6,10 +6,12 @@ Never writes any file or modifies hooks/editor configs.
 """
 
 import json
+import os
 import shlex
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import editors
 import outbox
@@ -88,9 +90,15 @@ def _check_servers():
     names = {url: name for name, url in sorted(routing.servers.items(), reverse=True)}
     signin_warnings = list(signin_client.ending(names))
     issues.extend(signin_warnings)
+    if not routing.routes:
+        first_server = sorted(routing.servers)[0]
+        issues.append(
+            f"No routes configured in servers.toml. Run: agent-memory route set '*' {first_server}"
+        )
     return {
         "configured": True,
         "servers": results,
+        "routes": len(routing.routes),
         "signin_warnings": signin_warnings,
         "error": "",
     }, issues
@@ -117,6 +125,34 @@ def _check_identity(servers_info):
     }, issues
 
 
+def _command_exists(cmd):
+    if not cmd:
+        return False
+    if os.path.sep in cmd:
+        return Path(cmd).is_file()
+    return shutil.which(cmd) is not None
+
+
+def _cursor_hooks_registered(home_dir):
+    path = home_dir / ".cursor" / "hooks.json"
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for entries in hooks.values():
+        if isinstance(entries, list) and any(
+            isinstance(item, dict) and "agent-memory.sh" in str(item.get("command") or "")
+            for item in entries
+        ):
+            return True
+    return False
+
+
 def _check_editors():
     home_dir = runtime.home()
     present = editor_hooks.present_tools()
@@ -124,27 +160,39 @@ def _check_editors():
 
     hooks_installed = []
     hooks_missing = []
+    hooks_broken = []
     for tool in present:
         spec = editor_hooks.HARNESS_BY_NAME.get(tool)
         if spec is None:
             continue
-        if spec.read_commands(home_dir):
-            hooks_installed.append(tool)
-        else:
+        cmds = spec.read_commands(home_dir)
+        cursor_ok = tool != "cursor" or _cursor_hooks_registered(home_dir)
+        if not cmds or not cursor_ok:
             hooks_missing.append(tool)
+        elif not all(_command_exists(cmd) for cmd in cmds):
+            hooks_broken.append(tool)
+        else:
+            hooks_installed.append(tool)
     if hooks_missing:
         issues.append(
             f"Capture hooks not installed for {', '.join(hooks_missing)}. Run: agent-memory install"
+        )
+    if hooks_broken:
+        issues.append(
+            f"Capture hooks point at a missing binary for {', '.join(hooks_broken)}. Run: agent-memory install"
         )
 
     mcp_present = [tool for tool in present if tool not in editors.NO_MCP]
     mcp_connected = []
     mcp_missing = []
+    mcp_errors = {}
     for tool in mcp_present:
         try:
             entries = editors.current_entries(tool, home_dir)
-        except editors.EditorError:
-            entries = {}
+        except (editors.EditorError, OSError) as error:
+            mcp_errors[tool] = str(error)
+            issues.append(f"MCP config for {tool} could not be read: {error}")
+            continue
         if editors.DEFAULT_NAME in entries:
             mcp_connected.append(tool)
         else:
@@ -158,8 +206,11 @@ def _check_editors():
         "detected": present,
         "hooks_installed": hooks_installed,
         "hooks_missing": hooks_missing,
+        "hooks_broken": hooks_broken,
+        "mcp_detected": mcp_present,
         "mcp_connected": mcp_connected,
         "mcp_missing": mcp_missing,
+        "mcp_errors": mcp_errors,
     }, issues
 
 
@@ -209,10 +260,13 @@ def doctor_cmd(args):
         print("Servers:  not configured")
     else:
         for entry in servers_info["servers"]:
-            if entry["reachable"]:
+            if entry["reachable"] and not entry["error"]:
                 ver = entry["version"] or "pre-0.2.0"
                 auth = f", auth={entry['auth']}" if entry["auth"] else ""
                 print(f"Server:   {entry['name']} ({entry['url']}) ok (v{ver}{auth})")
+            elif entry["reachable"]:
+                ver = entry["version"] or "pre-0.2.0"
+                print(f"Server:   {entry['name']} ({entry['url']}) auth failed (v{ver}: {entry['error']})")
             else:
                 print(f"Server:   {entry['name']} ({entry['url']}) unreachable ({entry['error']})")
 
@@ -228,7 +282,10 @@ def doctor_cmd(args):
     detected = editors_info["detected"]
     if detected:
         hooks_str = ", ".join(editors_info["hooks_installed"]) or "none"
-        mcp_str = ", ".join(editors_info["mcp_connected"]) or "none"
+        if not editors_info["mcp_detected"]:
+            mcp_str = "n/a"
+        else:
+            mcp_str = ", ".join(editors_info["mcp_connected"]) or "none"
         print(f"Editors:  detected {', '.join(detected)} (hooks: {hooks_str}; MCP: {mcp_str})")
     else:
         print("Editors:  none detected")

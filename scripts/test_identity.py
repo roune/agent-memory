@@ -55,6 +55,12 @@ class IdentityCommandTest(unittest.TestCase):
                 agent_memory.suggest_identity(),
                 {"org": "personal", "team": "solo", "person": "miguel-porcar"},
             )
+        # Non-ASCII-only git user.name falls back to $USER instead of "me".
+        with mock.patch.object(agent_memory.runtime, "run", return_value="日本語"):
+            self.assertEqual(
+                agent_memory.suggest_identity(),
+                {"org": "personal", "team": "solo", "person": "miguel-porcar"},
+            )
 
     def test_show_empty_then_set_and_partial_update(self):
         with mock.patch.object(agent_memory.runtime, "run", return_value="Miguel"):

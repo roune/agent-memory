@@ -182,21 +182,18 @@ def read_identity():
 
 def _slugify_person(raw):
     text = unicodedata.normalize("NFKD", str(raw or "")).encode("ascii", "ignore").decode("ascii")
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug or "me"
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
 def suggest_identity():
     """Suggested solo-laptop defaults for ~/.config/agent-memory/identity. Never writes."""
-    raw = runtime.run(["git", "config", "--global", "user.name"]) or ""
-    if not raw:
-        raw = os.environ.get("USER") or ""
-    if not raw:
-        try:
-            raw = getpass.getuser()
-        except Exception:
-            raw = ""
-    return {"org": "personal", "team": "solo", "person": _slugify_person(raw)}
+    candidates = [runtime.run(["git", "config", "--global", "user.name"]) or "", os.environ.get("USER") or ""]
+    try:
+        candidates.append(getpass.getuser())
+    except Exception:
+        pass
+    person = next((slug for raw in candidates if (slug := _slugify_person(raw))), "me")
+    return {"org": "personal", "team": "solo", "person": person}
 
 
 def write_identity(org, team, person):
