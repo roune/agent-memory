@@ -463,8 +463,15 @@ def render_bundle(item, status, include_all=False, next_anchor="", index=None):
     )
     if index is not None:
         # The long queue's index row, from what this bundle already worked out: no more git.
-        index.append({"anchor": anchor, "repo": repo_heading(remote, item.get("repo")), "kind": kind,
-                      "text": draft.get("text") or "", "when": item.get("ended_at") or ""})
+        index.append({
+            "anchor": anchor,
+            "tool": item.get("tool") or "",
+            "session_id": item["session_id"],
+            "repo": repo_heading(remote, item.get("repo")),
+            "kind": kind,
+            "text": draft.get("text") or "",
+            "when": item.get("ended_at") or "",
+        })
     # The Approve form's first button is its default, which Enter in a text field clicks. Disabled, it
     # clicks nothing: only the footer's Approve approves, as a stray approve is hard to undo. For a Kind or
     # Domain segment Chrome passes over a disabled button, so review.js stops Enter there.

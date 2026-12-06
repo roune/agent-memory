@@ -49,10 +49,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _form(self):
+    def _form_lists(self):
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length).decode("utf-8")
-        return {key: values[0] for key, values in parse_qs(raw).items()}
+        return parse_qs(raw)
+
+    def _form(self):
+        return {key: values[0] for key, values in self._form_lists().items()}
 
     def _own_origin(self):
         return f"http://127.0.0.1:{self.server.server_port}"
@@ -85,9 +88,53 @@ class ReviewHandler(BaseHTTPRequestHandler):
         include_all = query.get("all", ["0"])[0] == "1"
         done = query.get("done", [""])[0]
         sent_to = query.get("to", [""])[0]
+        count = query.get("n", [""])[0]
         counts = {}
         items = inbox.offered(include_all, counts)
-        self._send(200, render.render_page(items, include_all, view.page_status(), done, sent_to, counts))
+        self._send(200, render.render_page(items, include_all, view.page_status(), done, sent_to, counts, count=count))
+
+    def _handle_bulk_reject(self, form_lists, include_all, back):
+        raw_entries = form_lists.get("bundle") or []
+        matched = []
+        seen = set()
+        for entry in raw_entries:
+            tool, sep, session_id = str(entry).partition(":")
+            if not sep or not session_id:
+                continue
+            key = (tool, session_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                matched.append(inbox.find_bundle(session_id, tool or None))
+            except SystemExit:
+                # Already settled or dropped before this POST arrived: skip idempotently.
+                continue
+        if not matched:
+            self.send_response(303)
+            self.send_header("Location", "/?all=1" if include_all else "/")
+            self.end_headers()
+            return
+        report = delivery.reject_bundles(matched)
+        if report["failed"]:
+            items_html = "".join(
+                f"<li><code>{html.escape(str(b.get('tool') or ''))}:{html.escape(str(b.get('session_id') or ''))}</code>: "
+                f"{html.escape(str(reason))}</li>"
+                for b, reason in report["failed"]
+            )
+            prefix = f"<p>Rejected {report['rejected']} bundle(s), but the rest didn't go through:</p>" if report["rejected"] else ""
+            body = f"{prefix}<ul>{items_html}</ul><p>Failed bundles were kept.</p>"
+            self._send(400, render.error_page("Reject didn't go through", body, back))
+            return
+        done = "bulk-rejected-queued" if report["queued"] else "bulk-rejected"
+        self.send_response(303)
+        location = (
+            f"/?all=1&done={done}&n={report['rejected']}"
+            if include_all
+            else f"/?done={done}&n={report['rejected']}"
+        )
+        self.send_header("Location", location)
+        self.end_headers()
 
     def do_POST(self):
         if not self._host_ok():
@@ -96,13 +143,17 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if not self._same_origin():
             self._send(403, "only the review page itself can approve or reject")
             return
-        form = self._form()
-        session_id = form.get("session_id", "")
+        form_lists = self._form_lists()
+        form = {key: values[0] for key, values in form_lists.items()}
         url = urlparse(self.path)
         query = parse_qs(url.query)
         # The tab the form came from, kept through the redirect and every Back link.
         include_all = query.get("all", [""])[0] == "1"
         back = f"<p><a href='{'/?all=1' if include_all else '/'}'>Back</a></p>"
+        if url.path == "/reject-bulk":
+            self._handle_bulk_reject(form_lists, include_all, back)
+            return
+        session_id = form.get("session_id", "")
         failed = {"/approve": "Approve didn't go through", "/reject": "Reject didn't go through"}.get(url.path, "Not done")
         # The bundle to open at afterwards. http.server doesn't check header values, so only an id goes in Location.
         next_anchor = query.get("next", [""])[0]

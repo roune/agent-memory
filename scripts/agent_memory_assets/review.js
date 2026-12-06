@@ -171,12 +171,78 @@ window.addEventListener("pageshow", function () {
       button.removeAttribute("aria-busy");
     });
   });
+  document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+    form.removeAttribute("data-sending");
+    form.querySelectorAll("button[type=submit]").forEach(function (button) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    });
+    if (form.reviewBulkSync) form.reviewBulkSync();
+  });
   document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
     if (area.reviewLong) area.reviewLong();
   });
   document.querySelectorAll("form[id^='approve-']").forEach(function (form) {
     if (form.reviewShow) form.reviewShow();
     else if (form.reviewRefresh) form.reviewRefresh();
+  });
+});
+
+// Safe bulk-Reject: checkbox selection helpers and confirmation prompts.
+// Works without JS (plain HTML form POST); never touches Approve.
+document.querySelectorAll("form[data-bulk-form]").forEach(function (form) {
+  var helpers = form.querySelector("[data-select-helpers]");
+  var countEl = form.querySelector("[data-selected-count]");
+  var submitBtn = form.querySelector("[data-bulk-submit]");
+  var boxes = Array.from(form.querySelectorAll("input[type=checkbox][name=bundle]"));
+  if (helpers) helpers.hidden = false;
+  var sync = function () {
+    var checked = boxes.filter(function (box) { return box.checked; }).length;
+    if (countEl) countEl.textContent = checked + " selected";
+    if (submitBtn) submitBtn.disabled = checked === 0;
+  };
+  var allBtn = form.querySelector("[data-select-all]");
+  var noneBtn = form.querySelector("[data-select-none]");
+  if (allBtn) {
+    allBtn.addEventListener("click", function () {
+      boxes.forEach(function (box) { box.checked = true; });
+      sync();
+    });
+  }
+  if (noneBtn) {
+    noneBtn.addEventListener("click", function () {
+      boxes.forEach(function (box) { box.checked = false; });
+      sync();
+    });
+  }
+  boxes.forEach(function (box) { box.addEventListener("change", sync); });
+  form.reviewBulkSync = sync;
+  sync();
+});
+
+document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+  form.addEventListener("submit", function (event) {
+    if (form.hasAttribute("data-sending")) {
+      event.preventDefault();
+      return;
+    }
+    var message = form.getAttribute("data-confirm") || "Reject these bundles?";
+    if (form.hasAttribute("data-bulk-form")) {
+      var checked = form.querySelectorAll("input[type=checkbox][name=bundle]:checked").length;
+      if (checked === 0) {
+        event.preventDefault();
+        return;
+      }
+      message = "Reject " + checked + (checked === 1 ? " selected bundle?" : " selected bundles?");
+    }
+    if (!window.confirm(message)) {
+      event.preventDefault();
+      return;
+    }
+    form.setAttribute("data-sending", "");
+    var pressed = event.submitter || form.querySelector("button[type=submit]");
+    if (pressed) pressed.setAttribute("aria-busy", "true");
+    form.querySelectorAll("button[type=submit]").forEach(function (button) { button.disabled = true; });
   });
 });
 

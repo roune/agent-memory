@@ -7,12 +7,13 @@ which renders each bundle's card. Zero HTTP server or socket dependencies.
 import html
 import re
 import shlex
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import agent_memory_assets
 import outbox
 
-from agent_memory import delivery
+from agent_memory import delivery, inbox
 from agent_memory.review_ui import bundle, view
 
 PAGE = """<!DOCTYPE html>
@@ -69,7 +70,11 @@ DONE = {
     "queued": ("warn", "Approved and queued: the server didn't answer. agent-memory sync sends it."),
     "rejected": ("ok", "Rejected."),
     "rejected-queued": ("warn", "Rejected and queued: the server didn't answer. agent-memory sync sends it."),
+    "bulk-rejected": ("ok", "Rejected."),
+    "bulk-rejected-queued": ("warn", "Rejected and queued: the server didn't answer. agent-memory sync sends it."),
 }
+
+STALE_DAYS = 7
 
 
 def connected_text(url, who, also=False):
@@ -205,11 +210,17 @@ def render_notices(status):
     return "\n".join(parts)
 
 
-def done_text(done, sent_to):
+def done_text(done, sent_to, count=""):
     """(kind, text) of what the last Approve or Reject did, or None."""
     if done not in DONE:
         return None
     kind, text = DONE[done]
+    if done in ("bulk-rejected", "bulk-rejected-queued"):
+        n = int(count) if str(count).isdigit() and int(count) > 0 else 0
+        noun = f"{n} bundle" if n == 1 else (f"{n} bundles" if n else "bundles")
+        if done == "bulk-rejected":
+            return kind, f"Rejected {noun}."
+        return kind, f"Rejected {noun}: git rejections queued. agent-memory sync sends them."
     if sent_to and done == "sent":
         text = f"Approved and sent to {sent_to}."
     elif sent_to and done == "queued":
@@ -217,19 +228,19 @@ def done_text(done, sent_to):
     return kind, text
 
 
-def render_done(done, sent_to):
+def render_done(done, sent_to, count=""):
     """The done message: one line in the bar, so it stays in view."""
-    found = done_text(done, sent_to)
+    found = done_text(done, sent_to, count)
     if not found:
         return ""
     kind, text = found
     return f'<p class="done {kind}" role="status">{bundle.icon("check", 16)}{html.escape(text)}</p>'
 
 
-def page_title(done, sent_to):
+def page_title(done, sent_to, count=""):
     """"Approved and queued for team – Review – agent-memory". A page load doesn't announce the done line's
     role="status", and the page opens at the next bundle, past the bar: a screen reader reads the title."""
-    found = done_text(done, sent_to)
+    found = done_text(done, sent_to, count)
     lead = re.split(r"[:.]", found[1], maxsplit=1)[0] + " – " if found else ""
     return html.escape(lead + "Review – agent-memory")
 
@@ -240,7 +251,7 @@ QUEUE_TITLE = "Sessions whose work is on the default branch, plus anything you p
 ALL_TITLE = "Every inbox bundle, including sessions whose work isn't on the default branch yet"
 
 
-def render_bar(status, include_all, counts, done, sent_to):
+def render_bar(status, include_all, counts, done, sent_to, count=""):
     """The product name, the Queue and All inbox tabs, the status chips, and the done message."""
 
     def tab(href, name, title, current, count):
@@ -251,7 +262,7 @@ def render_bar(status, include_all, counts, done, sent_to):
     tabs = tab("/", "Queue", QUEUE_TITLE, not include_all, counts.get("queue")) + tab(
         "/?all=1", "All inbox", ALL_TITLE, include_all, counts.get("all")
     )
-    done_line = render_done(done, sent_to)
+    done_line = render_done(done, sent_to, count)
     return (
         '<header class="bar">\n<div class="container">\n'
         '<h1 class="brand"><span class="mono">agent-memory</span> Review</h1>\n'
@@ -366,10 +377,67 @@ def first_line(text, limit=140):
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
-def render_index(rows):
-    """One row per bundle: kind, repo, the note's first line and when, each linking to its bundle."""
+def _bundle_token(item):
+    return f"{item.get('tool') or ''}:{item['session_id']}"
+
+
+def render_quick_clear(items, include_all, now=None):
+    """Compact bulk-reject forms for stale (>7d) and hidden bundles. Posts exact ids so POST never runs offered()."""
+    moment = now or datetime.now(timezone.utc)
+    cutoff = timedelta(days=STALE_DAYS)
+    stale = [
+        item
+        for item in items
+        if (when := inbox.bundle_time(item)) is not None and (moment - when) >= cutoff
+    ]
+    hidden = [item for item in items if item.get("hidden")] if include_all else []
+    if not stale and not hidden:
+        return ""
+    action = "/reject-bulk?all=1" if include_all else "/reject-bulk"
+
+    def quick_form(form_id, targets, label, confirm_msg):
+        inputs = "".join(
+            f'<input type="hidden" name="bundle" value="{html.escape(_bundle_token(item))}">'
+            for item in targets
+        )
+        return (
+            f'<form id="{form_id}" method="post" action="{action}" data-confirm="{html.escape(confirm_msg)}">'
+            f"{inputs}"
+            f'<button type="submit" class="outline reject">{html.escape(label)}</button>'
+            "</form>"
+        )
+
+    forms = []
+    if len(stale) >= 2:
+        forms.append(
+            quick_form(
+                "quick-clear-stale",
+                stale,
+                f"Reject older than {STALE_DAYS}d ({len(stale)})",
+                f"Reject {len(stale)} bundles older than {STALE_DAYS} days?",
+            )
+        )
+    if len(hidden) >= 2:
+        forms.append(
+            quick_form(
+                "quick-clear-hidden",
+                hidden,
+                f"Reject {len(hidden)} hidden",
+                f"Reject {len(hidden)} hidden bundles?",
+            )
+        )
+    if not forms:
+        return ""
+    return f'<div class="quick-clear" aria-label="Quick reject">{"".join(forms)}</div>'
+
+
+def render_index(rows, include_all=False):
+    """One row per bundle: checkbox for bulk-reject, kind, repo, note's first line and when."""
+    action = "/reject-bulk?all=1" if include_all else "/reject-bulk"
     links = "".join(
-        f'<li><a href="#{row["anchor"]}">'
+        f'<li><input type="checkbox" name="bundle" value="{html.escape(_bundle_token(row))}" '
+        f'aria-label="Select {html.escape(row["repo"])}">'
+        f'<a href="#{row["anchor"]}">'
         f'<span class="kind k-{row["kind"]}"><span class="dot" aria-hidden="true"></span>{bundle.KIND_NAMES[row["kind"]]}</span>'
         f'<span class="repo">{html.escape(row["repo"])}</span>'
         f'<span class="line">{html.escape(first_line(row["text"]))}</span>'
@@ -381,11 +449,20 @@ def render_index(rows):
         '<nav class="index" aria-labelledby="index-h">'
         f'<h2 id="index-h">{len(rows)} bundles</h2>'
         '<p class="keys" data-keys hidden><kbd>j</kbd> and <kbd>k</kbd> move to the next and the previous one.</p>'
-        f"<ol>{links}</ol></nav>"
+        f'<form id="bulk-reject" method="post" action="{action}" data-bulk-form data-confirm="Reject the selected bundles?">'
+        '<div class="index-actions">'
+        '<span class="select-helpers" data-select-helpers hidden>'
+        '<button type="button" class="link-btn" data-select-all>Select all</button>'
+        '<button type="button" class="link-btn" data-select-none>Clear</button>'
+        '<span class="selected-count" data-selected-count>0 selected</span>'
+        "</span>"
+        '<button type="submit" class="outline reject" data-bulk-submit>Reject selected</button>'
+        "</div>"
+        f"<ol>{links}</ol></form></nav>"
     )
 
 
-def render_page(items, include_all, status=None, done="", sent_to="", counts=None):
+def render_page(items, include_all, status=None, done="", sent_to="", counts=None, count="", now=None):
     counts = dict(counts or {})
     if not include_all:
         counts.setdefault("queue", len(items))
@@ -401,14 +478,20 @@ def render_page(items, include_all, status=None, done="", sent_to="", counts=Non
         body = "\n".join(
             bundle.render_bundle(item, status, include_all, anchors[number + 1], rows) for number, item in enumerate(items)
         )
+        prefix = []
+        quick = render_quick_clear(items, include_all, now=now)
+        if quick:
+            prefix.append(quick)
         if len(items) > INDEX_OVER:
-            body = render_index(rows) + "\n" + body
+            prefix.append(render_index(rows, include_all))
+        if prefix:
+            body = "\n".join(prefix) + "\n" + body
     # After the bundles: rendering them asks each server they go to, and the chips show those.
     parts = {
-        "TITLE": page_title(done, sent_to),
+        "TITLE": page_title(done, sent_to, count),
         "STYLES": stylesheet_links(),
         "SCRIPT": script_tag(),
-        "BAR": render_bar(status, include_all, counts, done, sent_to),
+        "BAR": render_bar(status, include_all, counts, done, sent_to, count),
         "NOTICES": render_notices(status),
         "ITEMS": body,
         "ICONS": bundle.ICONS,
