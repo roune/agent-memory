@@ -10,7 +10,13 @@ import sys
 import server_client
 
 from agent_memory import approval, inbox, runtime, session_capture
-from agent_memory.commands import land as land_cmd, login as login_cmd, misc as misc_cmd, routing as routing_cmd
+from agent_memory.commands import (
+    land as land_cmd,
+    login as login_cmd,
+    misc as misc_cmd,
+    routing as routing_cmd,
+    triage as triage_cmd,
+)
 from agent_memory.hooks import editors as editor_hooks
 from agent_memory.review_ui import server as review_server
 
@@ -107,6 +113,28 @@ def build_parser():
     drop_parser.add_argument("session_id")
     drop_parser.add_argument("--tool", choices=["cursor", "claude-code", "codex", "pi", "git", runtime.NOTE_TOOL])
     drop_parser.set_defaults(func=inbox.drop)
+
+    inbox_parser = sub.add_parser("inbox", help="list local inbox bundles with queue/hidden counts")
+    inbox_parser.add_argument("--repo", default="", help="filter by repo id, glob pattern, or folder name")
+    inbox_parser.add_argument(
+        "--tool", default=None, choices=["cursor", "claude-code", "codex", "pi", "git", runtime.NOTE_TOOL]
+    )
+    inbox_parser.add_argument("--older-than", default="", metavar="DUR", help="only bundles older than <n>h or <n>d")
+    inbox_parser.add_argument("--unlanded", action="store_true", help="only bundles hidden from Queue")
+    inbox_parser.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    inbox_parser.set_defaults(func=triage_cmd.inbox_cmd)
+
+    prune_parser = sub.add_parser("prune", help="bulk-reject matching inbox bundles")
+    prune_parser.add_argument("--older-than", default="", metavar="DUR", help="bundles older than <n>h or <n>d")
+    prune_parser.add_argument("--repo", default="", help="filter by repo id, glob pattern, or folder name")
+    prune_parser.add_argument(
+        "--tool", default=None, choices=["cursor", "claude-code", "codex", "pi", "git", runtime.NOTE_TOOL]
+    )
+    prune_parser.add_argument("--unlanded", action="store_true", help="only bundles hidden from Queue")
+    prune_parser.add_argument("--all", dest="all_bundles", action="store_true", help="match every bundle in the inbox")
+    prune_parser.add_argument("--dry-run", action="store_true", help="show what would be rejected without deleting")
+    prune_parser.add_argument("--yes", action="store_true", help="reject without prompting")
+    prune_parser.set_defaults(func=triage_cmd.prune_cmd)
 
     land_parser = sub.add_parser(
         "land",

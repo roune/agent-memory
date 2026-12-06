@@ -132,12 +132,17 @@ document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
   show();
 });
 
-// Enter on a Kind or Domain segment never approves. In a text field Enter clicks the form's
-// first submit button, the disabled one, so nothing happens. A radio isn't a text field,
-// and for one Chrome passes over a disabled button to Approve in the footer.
+// Enter on a Kind/Domain segment or bulk-reject checkbox never submits. In a text field Enter clicks
+// the form's first submit button, the disabled one, so nothing happens. For a radio Chrome passes over
+// a disabled button to Approve, and on an index checkbox Enter could accidentally submit #bulk-reject.
 document.addEventListener("keydown", function (event) {
   var target = event.target;
-  if (event.key === "Enter" && (target.type === "radio" || target.type === "checkbox") && target.form && target.form.id.indexOf("approve-") === 0) {
+  if (
+    event.key === "Enter" &&
+    (target.type === "radio" || target.type === "checkbox") &&
+    target.form &&
+    (target.form.id.indexOf("approve-") === 0 || target.form.hasAttribute("data-bulk-form"))
+  ) {
     event.preventDefault();
   }
 });
@@ -171,6 +176,14 @@ window.addEventListener("pageshow", function () {
       button.removeAttribute("aria-busy");
     });
   });
+  document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+    form.removeAttribute("data-sending");
+    form.querySelectorAll("button[type=submit]").forEach(function (button) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    });
+    if (form.reviewBulkSync) form.reviewBulkSync();
+  });
   document.querySelectorAll("textarea[data-long-chars]").forEach(function (area) {
     if (area.reviewLong) area.reviewLong();
   });
@@ -178,6 +191,97 @@ window.addEventListener("pageshow", function () {
     if (form.reviewShow) form.reviewShow();
     else if (form.reviewRefresh) form.reviewRefresh();
   });
+});
+
+// Safe bulk-Reject: checkbox selection helpers and confirmation prompts.
+// Works without JS (plain HTML form POST); never touches Approve.
+document.querySelectorAll("form[data-bulk-form]").forEach(function (form) {
+  var helpers = form.querySelector("[data-select-helpers]");
+  var countEl = form.querySelector("[data-selected-count]");
+  var submitBtn = form.querySelector("[data-bulk-submit]");
+  var boxes = Array.from(form.querySelectorAll("input[type=checkbox][name=bundle]"));
+  if (helpers) helpers.hidden = false;
+  var sync = function () {
+    var checked = boxes.filter(function (box) { return box.checked; }).length;
+    if (countEl) countEl.textContent = checked + " selected";
+    if (submitBtn) submitBtn.disabled = checked === 0;
+  };
+  var allBtn = form.querySelector("[data-select-all]");
+  var noneBtn = form.querySelector("[data-select-none]");
+  if (allBtn) {
+    allBtn.addEventListener("click", function () {
+      boxes.forEach(function (box) { box.checked = true; });
+      sync();
+    });
+  }
+  if (noneBtn) {
+    noneBtn.addEventListener("click", function () {
+      boxes.forEach(function (box) { box.checked = false; });
+      sync();
+    });
+  }
+  boxes.forEach(function (box) { box.addEventListener("change", sync); });
+  form.reviewBulkSync = sync;
+  sync();
+});
+
+document.querySelectorAll("form[data-confirm]").forEach(function (form) {
+  form.addEventListener("submit", function (event) {
+    if (form.hasAttribute("data-sending")) {
+      event.preventDefault();
+      return;
+    }
+    var message = form.getAttribute("data-confirm") || "Reject these bundles?";
+    if (form.hasAttribute("data-bulk-form")) {
+      var checked = form.querySelectorAll("input[type=checkbox][name=bundle]:checked").length;
+      if (checked === 0) {
+        event.preventDefault();
+        return;
+      }
+      message = "Reject " + checked + (checked === 1 ? " selected bundle?" : " selected bundles?");
+    }
+    if (!window.confirm(message)) {
+      event.preventDefault();
+      return;
+    }
+    form.setAttribute("data-sending", "");
+    var pressed = event.submitter || form.querySelector("button[type=submit]");
+    if (pressed) pressed.setAttribute("aria-busy", "true");
+    form.querySelectorAll("button[type=submit]").forEach(function (button) { button.disabled = true; });
+  });
+});
+
+// Session draft helpers: keep session textareas blank by default so Approve stays deliberate,
+// while letting a person pull in the selected commit message or last agent message to edit.
+document.querySelectorAll("article.bundle").forEach(function (bundle) {
+  var bar = bundle.querySelector("[data-draft-helpers]");
+  var area = bundle.querySelector("textarea[name=text]");
+  if (!bar || !area) return;
+  bar.hidden = false;
+  var fill = function (text) {
+    var cleaned = (text || "").trim();
+    if (!cleaned) return;
+    if (area.value.trim() && area.value.trim() !== cleaned && !window.confirm("Replace the current note text?")) {
+      return;
+    }
+    area.value = cleaned;
+    area.focus();
+    if (area.reviewLong) area.reviewLong();
+  };
+  var commitBtn = bar.querySelector("[data-fill-commit]");
+  if (commitBtn) {
+    commitBtn.addEventListener("click", function () {
+      var picked = bundle.querySelector("input[name=commit]:checked");
+      if (picked) fill(picked.getAttribute("data-commit-text") || "");
+    });
+  }
+  var msgBtn = bar.querySelector("[data-fill-message]");
+  if (msgBtn) {
+    msgBtn.addEventListener("click", function () {
+      var said = bundle.querySelector("blockquote.said");
+      if (said) fill(said.textContent || "");
+    });
+  }
 });
 
 // A long queue: j and k move to the next and the previous bundle, and focus it. No key approves or

@@ -615,6 +615,58 @@ class IndexTest(Page):
         self.assertEqual(self.module.review_render.first_line("\n\n  " + "w" * 200 + "\nsecond"), "w" * 139 + "…")
         self.assertEqual(self.module.review_render.first_line(""), "")
 
+    def test_index_has_bulk_reject_checkboxes_and_no_bulk_approve(self):
+        items = self.bundles(6)
+        page = self.render(items)
+        index = re.search(r'<nav class="index".*?</nav>', page, re.S).group(0)
+        self.assertIn('action="/reject-bulk"', index)
+        self.assertIn('data-bulk-form', index)
+        self.assertNotIn("Approve selected", page)
+        self.assertNotIn("approve-bulk", page)
+        tokens = re.findall(r'<input type="checkbox" name="bundle" value="([^"]+)"', index)
+        self.assertEqual(tokens, [f"git:land-{i}" for i in range(6)])
+
+    def test_quick_clear_renders_stale_and_hidden_forms_with_exact_bundle_tokens(self):
+        now = datetime(2026, 12, 6, 12, 0, 0).astimezone()
+        old1 = self.git_bundle(session_id="old-1", ended_at="2026-11-20T10:00:00+00:00")
+        old2 = self.git_bundle(session_id="old-2", ended_at="2026-11-21T10:00:00+00:00")
+        hid = lambda sid: self.session_bundle(
+            session_id=sid,
+            ended_at="2026-12-06T10:00:00+00:00",
+            hidden={
+                "label": "No files touched",
+                "why": "none",
+                "keep_hint": "Pin it:",
+                "keep": f"agent-memory keep {sid}",
+            },
+        )
+        page = self.module.render_page([old1, old2, hid("hid-1"), hid("hid-2")], include_all=True, now=now)
+        controls = form_controls(page)
+        self.assertEqual(controls.fields.get("quick-clear-stale"), [("bundle", "git:old-1"), ("bundle", "git:old-2")])
+        self.assertEqual(
+            controls.fields.get("quick-clear-hidden"),
+            [("bundle", "claude-code:hid-1"), ("bundle", "claude-code:hid-2")],
+        )
+        self.assertIn("Reject older than 7d (2)", page)
+        self.assertIn("Reject 2 hidden", page)
+        # On Queue (include_all=False), hidden button doesn't show.
+        queue_page = self.module.render_page([old1, old2], include_all=False, now=now)
+        self.assertIn("quick-clear-stale", queue_page)
+        self.assertNotIn("quick-clear-hidden", queue_page)
+        # A single stale bundle doesn't clutter the page with a bulk button.
+        single_page = self.module.render_page([old1], include_all=False, now=now)
+        self.assertNotIn("quick-clear-stale", single_page)
+
+    def test_bulk_rejected_done_line_and_title(self):
+        page = self.module.render_page([], False, done="bulk-rejected", count="4")
+        self.assertIn("<title>Rejected 4 bundles – Review – agent-memory</title>", page)
+        self.assertIn("Rejected 4 bundles.", page)
+        queued = self.module.render_page([], True, done="bulk-rejected-queued", count="2")
+        self.assertIn("Rejected 2 bundles: git rejections queued", queued)
+        # Non-ASCII Unicode digits (e.g. "²") must not raise ValueError.
+        weird = self.module.render_page([], False, done="bulk-rejected", count="²")
+        self.assertIn("Rejected bundles.", weird)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -637,7 +689,36 @@ class ReviewFixesTest(Page):
             anchor = self.anchor(item)
             form = page.split(f'<form id="approve-{anchor}"', 1)[1].split("</form>", 1)[0]
             self.assertRegex(form, r'^[^>]*>\s*<button type="submit" disabled hidden></button>')
-            self.assertEqual(form.count("<button"), 1)
+            # Only that disabled default submit button may submit inside the form; any other button must be type="button".
+            buttons = re.findall(r"<button\b[^>]*>", form)
+            submit_buttons = [tag for tag in buttons if 'type="button"' not in tag]
+            self.assertEqual(len(submit_buttons), 1, buttons)
+
+    def test_session_draft_helpers_keep_textarea_blank_and_skip_git_and_note(self):
+        # Session with commits + last message gets both hidden helpers, while textarea stays blank.
+        session = self.session_bundle(draft={}, last_assistant_message="Root cause was a race.")
+        commits = [{"sha": A, "subject": "Fix race", "body": "Fix race\n\nDetails here.\n\nCo-Authored-By: Bot <b@e.st>"}]
+        with mock.patch.object(self.module.inbox, "candidate_commits", return_value=commits):
+            page = self.render([session])
+        self.assertIn('data-draft-helpers hidden', page)
+        self.assertIn('data-fill-commit', page)
+        self.assertIn('data-fill-message', page)
+        self.assertIn('data-commit-text="Fix race\n\nDetails here."', page)
+        self.assertNotIn("Co-Authored-By", page)
+        self.assertIn(f'id="{self.anchor(session)}-text" name="text" data-long-chars="1800"></textarea>', page)
+
+        # Session with no commits and no last message gets no helper bar.
+        empty_session = self.session_bundle(draft={}, last_assistant_message="")
+        with mock.patch.object(self.module.inbox, "candidate_commits", return_value=[]):
+            empty_page = self.render([empty_session])
+        self.assertNotIn("data-draft-helpers", empty_page)
+
+        # Git and note bundles never render session draft helpers.
+        git_page = self.render([self.git_bundle()])
+        self.assertNotIn("data-draft-helpers", git_page)
+        note_bundle = self.session_bundle(tool="note", last_assistant_message="ignored")
+        note_page = self.render([note_bundle])
+        self.assertNotIn("data-draft-helpers", note_page)
 
     def test_with_auth_off_each_identity_field_carries_what_approve_falls_back_to(self):
         page = self.render([self.session_bundle()])
