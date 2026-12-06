@@ -238,6 +238,22 @@ def capture(args):
     return 0
 
 
+def _session_commit_paths(repo_path, previous_head, current_head, started_at, ended_at):
+    """Files touched by commits made during this session, so committing before SessionEnd doesn't lose paths."""
+    if not repo_path or not current_head:
+        return []
+    listing = ""
+    if previous_head and previous_head != current_head:
+        listing = runtime.run(["git", "diff", "--name-only", f"{previous_head}..{current_head}"], repo_path)
+    if not listing and started_at and (not previous_head or previous_head != current_head):
+        command = ["git", "log", "HEAD", "-n", "20", "--since", started_at]
+        if ended_at:
+            command.extend(["--until", ended_at])
+        command.extend(["--name-only", "--pretty=format:"])
+        listing = runtime.run(command, repo_path)
+    return list(dict.fromkeys(line.strip() for line in listing.splitlines() if line.strip()))
+
+
 def write_capture(args, payload):
     tool = args.tool
     event = args.event or str(payload.get("hook_event_name") or "capture")
@@ -259,7 +275,8 @@ def write_capture(args, payload):
     if repo.capture_disabled(repo_path):
         return
 
-    summary = git_history.git_summary(repo_path) if runtime.run(["git", "rev-parse", "--is-inside-work-tree"], cwd) == "true" else {
+    in_work_tree = runtime.run(["git", "rev-parse", "--is-inside-work-tree"], cwd) == "true"
+    summary = git_history.git_summary(repo_path) if in_work_tree else {
         "branch": "",
         "head": "",
         "status": "",
@@ -269,13 +286,16 @@ def write_capture(args, payload):
     folder = runtime.session_dir(tool, session_id)
     bundle_path = folder / "bundle.json"
     previous = runtime.read_json(bundle_path) if bundle_path.is_file() else {}
+    prev_git = previous.get("git") if isinstance(previous.get("git"), dict) else {}
+    prev_paths = [p for p in (prev_git.get("paths") or []) if isinstance(p, str) and p]
+    prev_head = str(prev_git.get("head") or "")
     transcript = resolve_transcript(payload, repo_path, session_id)
     copy_name = previous.get("transcript_copy")
     if transcript is not None:
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / "transcript"
         same = target.is_file() and target.stat().st_size == transcript.stat().st_size
-        quiet = not summary["status"] and not summary["diff_stat"] and same
+        quiet = not summary["status"] and not summary["diff_stat"] and same and summary["head"] == prev_head
         if quiet and event.lower() not in runtime.END_EVENTS:
             return
         if not same:
@@ -289,6 +309,10 @@ def write_capture(args, payload):
         source = folder / copy_name
     first_at, last_at = transcript_times(source) if source is not None else (None, None)
     started_at, ended_at = session_times(first_at, last_at, previous)
+    commit_paths = (
+        _session_commit_paths(repo_path, prev_head, summary["head"], started_at, ended_at) if in_work_tree else []
+    )
+    summary["paths"] = list(dict.fromkeys([*prev_paths, *summary["paths"], *commit_paths]))
     bundle = {
         "tool": tool,
         "session_id": session_id,

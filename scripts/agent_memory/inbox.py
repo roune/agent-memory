@@ -104,6 +104,10 @@ def candidate_commits(bundle):
 def landed(bundle, branches=None):
     """Commits on the repo's default branch since the session started, touching its paths.
 
+    Sessions that never modified any file (paths == []) stay out of the default
+    queue unless pinned, so read-only Q&A sessions aren't promoted by later
+    unrelated commits.
+
     `git log <branch>` lists only commits reachable from the branch, so each one
     is on it; no per-commit ancestry check is needed. branches caches
     default_branch per repo for one page build.
@@ -111,17 +115,16 @@ def landed(bundle, branches=None):
     repo_path = bundle.get("repo") or ""
     if not repo_path or not Path(repo_path).is_dir():
         return []
+    paths = (bundle.get("git") or {}).get("paths") or []
+    if not paths:
+        return []
     if branches is None:
         branches = {}
     if repo_path not in branches:
         branches[repo_path] = default_branch(repo_path)
     branch = branches[repo_path]
     since = bundle.get("started_at") or ""
-    paths = (bundle.get("git") or {}).get("paths") or []
-    command = ["git", "log", branch, "--since", since, "--pretty=format:%H\t%s"]
-    if paths:
-        command.append("--")
-        command.extend(paths)
+    command = ["git", "log", branch, "--since", since, "--pretty=format:%H\t%s", "--", *paths]
     listing = runtime.run(command, repo_path)
     commits = []
     for line in listing.splitlines():
@@ -167,6 +170,13 @@ def hidden_reason(bundle, branches):
             keep,
             label="Repo folder missing",
             why=f"{repo or 'Its repo'} isn't on this machine, so the queue can't see whether its work landed.",
+        )
+    paths = (bundle.get("git") or {}).get("paths") or []
+    if not paths:
+        return dict(
+            keep,
+            label="No files touched",
+            why="This session didn't modify any files, so the queue hides it.",
         )
     # default_branch names the remote-tracking ref, origin/main: the badge says main.
     branch = branches.get(repo) or default_branch(repo)
