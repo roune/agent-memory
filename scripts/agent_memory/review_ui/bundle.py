@@ -276,8 +276,8 @@ def render_source(item, commits, draft, land_meta):
             checked = " checked" if commit["sha"] == default_sha else ""
             cleaned = git_history.clean_message(commit.get("body") or commit.get("subject") or "")
             rows.append(
-                f'<li><label><input type="radio" name="commit" value="{html.escape(commit["sha"])}"'
-                f' data-commit-text="{html.escape(cleaned)}"{checked}>'
+                f'<li><label><input type="radio" name="commit" data-commit-text="{html.escape(cleaned)}"'
+                f' value="{html.escape(commit["sha"])}"{checked}>'
                 f'<code>{html.escape(commit["sha"][:10])}</code> {html.escape(commit.get("subject") or "")}</label></li>'
             )
         blocks.append(
