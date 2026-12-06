@@ -336,9 +336,13 @@ def connect_editors(args):
     if not args.yes:
         if not sys.stdin.isatty():
             raise SystemExit("re-run in a terminal, or pass --yes (or --print to only print the lines)")
-        answer = input("Write these entries? [y/N] ").strip().lower()
+        try:
+            answer = input("Write these entries? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
         if answer not in {"y", "yes"}:
             print("editor configs left unchanged; no token was minted")
+            args._written = False
             return 0
 
     move_config()
@@ -368,6 +372,8 @@ def connect_editors(args):
         for server, token_id in revoke:
             print(f"  the old {tool} entry's read token stays valid until revoked, on {server}: agent-memory-server token revoke {token_id}")
     print("Restart the editors to pick up the change. Pi keeps capture through its extension and has no MCP entry.")
+    if hasattr(args, "_written"):
+        args._written = True
     return 0
 
 
@@ -671,7 +677,10 @@ def route_show(args):
 
 
 def connect_found_editors(tools):
-    """connect --editor for these tools, as setup's offer runs it: connect shows its diff and asks again."""
-    return connect_editors(
-        argparse.Namespace(editor=",".join(tools), url="", token_stdin=False, mode=None, repo="", print=False, yes=False)
+    """connect --editor for these tools, as setup's offer runs it: prints the exact plan and asks once."""
+    args = argparse.Namespace(
+        editor=",".join(tools), url="", token_stdin=False, mode=None, repo="", print=False, yes=False
     )
+    args._written = False
+    code = connect_editors(args)
+    return {"code": code or 0, "written": bool(args._written) and (code or 0) == 0}

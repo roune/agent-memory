@@ -10,7 +10,13 @@ import sys
 import server_client
 
 from agent_memory import approval, inbox, runtime, session_capture
-from agent_memory.commands import land as land_cmd, login as login_cmd, misc as misc_cmd, routing as routing_cmd
+from agent_memory.commands import (
+    doctor as doctor_cmd,
+    land as land_cmd,
+    login as login_cmd,
+    misc as misc_cmd,
+    routing as routing_cmd,
+)
 from agent_memory.hooks import editors as editor_hooks
 from agent_memory.review_ui import server as review_server
 
@@ -278,7 +284,16 @@ def build_parser():
     setup_parser.add_argument(
         "--no-input", action="store_true", help="never ask; only print the editor commands"
     )
-    setup_parser.add_argument("--print-dir", action="store_true", help="print the server's folder and exit")
+    setup_action = setup_parser.add_mutually_exclusive_group()
+    setup_action.add_argument("--print-dir", action="store_true", help="print the server's folder and exit")
+    setup_action.add_argument(
+        "--list", dest="list_instances", action="store_true", help="list the servers setup runs, and exit"
+    )
+    setup_action.add_argument("--status", action="store_true", help="show container state and /v1/health for this server")
+    setup_action.add_argument("--stop", action="store_true", help="stop this server's containers (keeps data/)")
+    setup_action.add_argument("--logs", action="store_true", help="show logs for this server's containers")
+    setup_parser.add_argument("--follow", action="store_true", help="with --logs: follow log output")
+    setup_parser.add_argument("--tail", type=int, default=None, help="with --logs: lines to show (default: 50)")
     setup_parser.add_argument(
         "--name",
         default="",
@@ -288,10 +303,22 @@ def build_parser():
     setup_parser.add_argument(
         "--port", type=int, default=None, help="with --name: the port it publishes on 127.0.0.1 (required the first time)"
     )
-    setup_parser.add_argument(
-        "--list", dest="list_instances", action="store_true", help="list the servers setup runs, and exit"
-    )
     setup_parser.set_defaults(func=misc_cmd.setup_cmd)
+
+    doctor_parser = sub.add_parser(
+        "doctor", help="check servers, identity, editor hooks, MCP entries, and inbox/outbox health"
+    )
+    doctor_parser.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    doctor_parser.set_defaults(func=doctor_cmd.doctor_cmd)
+
+    identity_parser = sub.add_parser(
+        "identity", help="show or set ~/.config/agent-memory/identity for local (auth-off) servers"
+    )
+    identity_parser.add_argument("--org", default=None, help="organization tag (e.g. personal)")
+    identity_parser.add_argument("--team", default=None, help="team tag (e.g. solo)")
+    identity_parser.add_argument("--person", default=None, help="person tag and document id prefix")
+    identity_parser.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    identity_parser.set_defaults(func=misc_cmd.identity_cmd)
 
     migrate_parser = sub.add_parser("migrate", help="copy the local memories.sqlite to the connected server")
     migrate_parser.add_argument("--dry-run", action="store_true", help="print the counts and send nothing")
@@ -333,8 +360,8 @@ def main():
         raise SystemExit(2)
     parser = build_parser()
     args = parser.parse_args()
-    # A process an editor starts (agent-memory mcp) doesn't move the CLI's files.
-    if args.func is not misc_cmd.mcp_cmd:
+    # Processes that must stay read-only (agent-memory mcp and agent-memory doctor) don't move CLI state.
+    if args.func not in (misc_cmd.mcp_cmd, doctor_cmd.doctor_cmd):
         runtime.move_old_state()
     result = args.func(args)
     raise SystemExit(0 if result is None else result)

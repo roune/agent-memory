@@ -92,6 +92,15 @@ def run_docker(argv, env=None):
     return Ran(done.returncode, done.stdout, done.stderr)
 
 
+def run_docker_stream(argv, env=None):
+    """Interactive runner: inherits stdout/stderr so `docker compose pull` and `logs` stream live."""
+    try:
+        done = subprocess.run(argv, env=env)
+    except OSError as error:
+        return Ran(127, "", str(error))
+    return Ran(done.returncode, "", "")
+
+
 def health_ok(url=URL):
     """True when url's /v1/health answers with JSON."""
     try:
@@ -132,6 +141,7 @@ class Deps:
 
     version: str
     run: Callable = run_docker
+    stream: Callable = None
     which: Callable = shutil.which
     health: Callable = health_ok
     health_answer: Callable = fetch_health
@@ -144,6 +154,11 @@ class Deps:
     present_tools: Callable = lambda: []
     # connect --editor for these tools; returns its exit code.
     connect_editors: Callable = None
+    is_lasting: Callable = None
+    editor_connected: Callable = None
+    read_identity: Callable = None
+    write_identity: Callable = None
+    suggest_identity: Callable = None
     out: Callable = print
 
     def err(self, line):
@@ -270,6 +285,13 @@ def pick_instance(options):
     """The server these options name, or SetupFailed. Checks only the options and the record; writes nothing."""
     name = (getattr(options, "name", "") or "").strip()
     port = getattr(options, "port", None)
+    lifecycle = bool(
+        getattr(options, "status", False)
+        or getattr(options, "stop", False)
+        or getattr(options, "logs", False)
+    )
+    if lifecycle and port is not None:
+        raise SetupFailed("--port doesn't go with --status, --stop, or --logs.")
     if not name:
         if port is not None:
             raise SetupFailed(
@@ -277,7 +299,7 @@ def pick_instance(options):
                 "--port <port> for another server beside it."
             )
         folder, chosen = pick_dir(options.dir)
-        if not options.print_dir:
+        if not options.print_dir and not lifecycle:
             refuse_a_taken_folder("", folder, server_client.setup_record())
         return Instance("", PORT, folder, chosen)
     if name == "default":
@@ -289,10 +311,9 @@ def pick_instance(options):
         )
     record = server_client.setup_record()
     folder, chosen = pick_dir(options.dir, name)
-    instance = Instance(name, port or 0, folder, chosen)
-    if options.print_dir:
-        return instance
     recorded = server_client.recorded_ports(record).get(name)
+    if options.print_dir or lifecycle:
+        return Instance(name, recorded or 0, folder, chosen)
     if port is None:
         if recorded is None:
             raise SetupFailed(f"A new server needs a port: agent-memory setup --name {name} --port <port>.")
@@ -305,7 +326,7 @@ def pick_instance(options):
         if other != name and other_port == port and live(other_folder):
             raise SetupFailed(f"Port {port} is recorded for the server {other}. Pick another one, or run agent-memory setup --list.")
     refuse_a_taken_folder(name, folder, record)
-    instance.port = port
+    instance = Instance(name, port, folder, chosen)
     instance.moved = recorded is not None and recorded != port
     instance.old_port = recorded if instance.moved else 0
     return instance
@@ -684,7 +705,10 @@ def start(instance, deps):
     folder = instance.folder
     image = server_image(folder)
     deps.out(f"Pulling {image} and Qdrant. The first pull can take a few minutes.")
-    pulled = compose(instance, deps, "pull")
+    if deps.stream is not None and deps.interactive():
+        pulled = deps.stream(compose_argv(instance, "pull"), env=compose_env(instance))
+    else:
+        pulled = compose(instance, deps, "pull")
     if pulled.returncode != 0:
         show_output(pulled, deps)
         raise SetupFailed(
@@ -867,44 +891,199 @@ def connect_cli_routes(deps):
     return CliConfig(False, "the CLI's routes don't use this server")
 
 
+def offer_identity(options, deps):
+    """Offer solo-laptop defaults for ~/.config/agent-memory/identity when it is missing or incomplete."""
+    if not (deps.read_identity and deps.write_identity and deps.suggest_identity):
+        return
+    current = deps.read_identity() or {}
+    if current.get("org") and current.get("team") and current.get("person"):
+        return
+    suggested = deps.suggest_identity()
+    org_d = current.get("org") or suggested["org"]
+    team_d = current.get("team") or suggested["team"]
+    person_d = current.get("person") or suggested["person"]
+    hint = (
+        f"agent-memory identity --org {shlex.quote(org_d)} "
+        f"--team {shlex.quote(team_d)} --person {shlex.quote(person_d)}"
+    )
+    lead = (
+        "Local identity (~/.config/agent-memory/identity) is incomplete."
+        if any(current.values())
+        else "No local identity set yet (~/.config/agent-memory/identity)."
+    )
+    if options.no_input or not deps.interactive():
+        deps.out(f"{lead} Set one with: {hint}")
+        return
+    try:
+        answer = deps.ask(
+            f"{lead} Save defaults (org={org_d}, team={team_d}, person={person_d})? [Y/n/edit] "
+        ).strip().lower()
+    except EOFError:
+        answer = "n"
+    if answer in {"", "y", "yes"}:
+        org, team, person = org_d, team_d, person_d
+    elif answer in {"e", "edit"}:
+        try:
+            org = deps.ask(f"Org [{org_d}]: ").strip() or org_d
+            team = deps.ask(f"Team [{team_d}]: ").strip() or team_d
+            person = deps.ask(f"Person [{person_d}]: ").strip() or person_d
+        except EOFError:
+            deps.out(f"Skipped local identity. Set it later with: {hint}")
+            return
+    else:
+        deps.out(f"Skipped local identity. Set it later with: {hint}")
+        return
+    try:
+        path = deps.write_identity(org, team, person)
+    except (ValueError, OSError) as error:
+        deps.err(f"Could not save local identity: {error}. Set it later with: {hint}")
+        return
+    deps.out(f"Saved local identity in {path} (org={org}, team={team}, person={person}).")
+
+
 def offer_editors(found, cli, options, deps):
-    """Ask once whether to add MCP to the editors found. Returns connect's exit code, or 0 when nothing ran."""
+    """Offer to add MCP to the editors found through connect --editor (one confirmation prompt).
+
+    Returns (exit_code, written): exit_code is 0 on success/skip/decline, non-zero on failure;
+    written is True when editor files were updated (or already connected) so next_steps omits the repeat line.
+    """
     if not found:
-        return 0
+        return 0, False
     if not cli.this_server:
         deps.out(f"Setup doesn't offer to add MCP to your editors, because {cli.why_not}.")
-        return 0
+        return 0, False
     if options.no_input or not deps.interactive():
-        return 0
+        return 0, False
+    if deps.is_lasting is not None and not deps.is_lasting():
+        deps.out(
+            "Skipped MCP setup because this copy won't last (e.g. uvx). "
+            f"Install the CLI first, then run: agent-memory connect --editor {','.join(found)}"
+        )
+        return 0, False
+    to_connect = found
+    if deps.editor_connected is not None:
+        to_connect = [tool for tool in found if not deps.editor_connected(tool)]
+        if not to_connect:
+            deps.out(f"MCP is already connected for {', '.join(found)}.")
+            return 0, True
+    # connect --editor prints the exact file paths and read-token plan and asks once before writing.
+    deps.out("")
+    deps.out(f"Found MCP-capable editors: {', '.join(to_connect)}.")
     try:
-        answer = deps.ask(f"Add MCP to {', '.join(found)}? [y/N] ").strip().lower()
-    except EOFError:
-        answer = ""
-    if answer not in {"y", "yes"}:
-        return 0
-    # connect --editor shows what it will write, and asks again.
-    try:
-        code = deps.connect_editors(found)
+        result = deps.connect_editors(to_connect)
     except SystemExit as error:
         if isinstance(error.code, str):
             deps.err(error.code)
-            return 1
-        code = error.code
-    return code or 0
+            return 1, False
+        return (error.code or 0), False
+    if isinstance(result, dict):
+        code = result.get("code") or 0
+        written = bool(result.get("written")) and code == 0
+        return code, written
+    code = result or 0
+    return code, code == 0
 
 
-def next_steps(instance, found, deps):
-    compose = shlex.join(compose_argv(instance))
+def next_steps(instance, found, deps, *, editors_connected=False):
     deps.out("")
     deps.out("Next steps:")
     deps.out("  agent-memory install    # capture hooks for your editors, after a yes")
-    deps.out(f"  agent-memory connect --editor {','.join(found) or 'claude-code,cursor,codex'}    # the read-only MCP tools")
+    if not editors_connected:
+        deps.out(f"  agent-memory connect --editor {','.join(found) or 'claude-code,cursor,codex'}    # the read-only MCP tools")
+    deps.out("  agent-memory doctor     # check servers, identity, hooks, and MCP")
     deps.out("")
-    deps.out(f"Logs:    {compose} logs")
-    deps.out(f"Stop:    {compose} down")
+    deps.out(f"Status:  {instance.command} --status")
+    deps.out(f"Logs:    {instance.command} --logs")
+    deps.out(f"Stop:    {instance.command} --stop")
     deps.out(f"After you upgrade the CLI, run {instance.command} again. It keeps .env and data/.")
     if instance.name:
         deps.out("agent-memory setup --list shows every server setup runs.")
+
+
+def status_instance(instance, deps):
+    """Print container state, /v1/health, version match, and folder for one local setup instance."""
+    label = instance.name or "default"
+    if not live(instance.folder) or instance.port <= 0:
+        where = instance.url if instance.port > 0 else "(no port recorded)"
+        deps.out(f"{label}  {where}  not set up ({instance.folder})")
+        hint = f"{instance.command} --port <port>" if instance.name and instance.port <= 0 else instance.command
+        deps.out(f"Start it with: {hint}")
+        return 1
+    try:
+        check_docker(deps)
+        projects = compose_projects(deps)
+    except SetupFailed as error:
+        deps.err(str(error))
+        return 1
+    own = os.path.realpath(instance.folder / COMPOSE)
+    states = [
+        status
+        for name, status, files in projects
+        if name == instance.project and any(os.path.realpath(path) == own for path in files)
+    ]
+    state = ("running" if is_running(states[0]) else "stopped") if states else "not started"
+    health = deps.health_answer(instance.url)
+    if state != "running":
+        health_line = (
+            f"another server answers on {instance.url}" if health is not None else "unreachable"
+        )
+    elif health is not None:
+        server_ver = health.get("version") or "pre-0.2.0"
+        health_line = f"ok (server {server_ver}, CLI {deps.version})"
+    else:
+        health_line = "unreachable"
+    deps.out(f"{label}  {instance.url}")
+    deps.out(f"  state:   {state}")
+    deps.out(f"  health:  {health_line}")
+    deps.out(f"  folder:  {instance.folder}")
+    warning = (
+        server_client.version_line(health, deps.version, instance.url if instance.name else None)
+        if state == "running" and health
+        else ""
+    )
+    if warning:
+        deps.err(warning)
+    return 0 if state == "running" and health is not None else 1
+
+
+def stop_instance(instance, deps):
+    """Stop one local setup instance with `docker compose down` (never `-v`; data/ is always kept)."""
+    if not live(instance.folder):
+        raise SetupFailed(f"{instance.folder} has no {COMPOSE}. Nothing to stop.")
+    check_docker(deps)
+    stopped = compose(instance, deps, "down")
+    if stopped.returncode != 0:
+        show_output(stopped, deps)
+        raise SetupFailed(f"docker compose down failed for {instance.label}.")
+    deps.out(f"Stopped {instance.label} ({instance.url}). Data in {instance.folder / 'data'} was kept.")
+    return 0
+
+
+def logs_instance(instance, deps, *, follow=False, tail=None):
+    """Show logs for one local setup instance, streaming directly when a stream runner is wired."""
+    lines = 50 if tail is None else int(tail)
+    if lines < 0:
+        raise SetupFailed(f"--tail must be 0 or greater, not {lines}.")
+    if not live(instance.folder):
+        raise SetupFailed(f"{instance.folder} has no {COMPOSE}. Start it first with {instance.command}.")
+    check_docker(deps)
+    args = ["logs", "--tail", str(lines)]
+    if follow:
+        args.append("-f")
+    try:
+        if deps.stream is not None:
+            ran = deps.stream(compose_argv(instance, *args), env=compose_env(instance))
+            if ran.returncode != 0 and ran.stderr:
+                deps.err(ran.stderr.rstrip("\n"))
+        else:
+            ran = compose(instance, deps, *args)
+            if ran.stdout:
+                deps.out(ran.stdout.rstrip("\n"))
+            if ran.stderr:
+                deps.err(ran.stderr.rstrip("\n"))
+    except KeyboardInterrupt:
+        return 0
+    return ran.returncode
 
 
 # --list.
@@ -951,9 +1130,14 @@ def list_instances(deps):
 
 
 def setup(options, deps):
-    """options has dir, force, no_input, print_dir, name, port and list_instances.
+    """options has dir, force, no_input, print_dir, name, port, list_instances, status, stop, logs, follow, tail.
 
     Returns the exit code, or raises SetupFailed."""
+    logs_mode = bool(getattr(options, "logs", False))
+    follow = bool(getattr(options, "follow", False))
+    tail = getattr(options, "tail", None)
+    if (follow or tail is not None) and not logs_mode:
+        raise SetupFailed("--follow and --tail only go with --logs.")
     if getattr(options, "list_instances", False):
         return list_instances(deps)
     instance = pick_instance(options)
@@ -961,6 +1145,12 @@ def setup(options, deps):
     if options.print_dir:
         deps.out(str(folder))
         return 0
+    if getattr(options, "status", False):
+        return status_instance(instance, deps)
+    if getattr(options, "stop", False):
+        return stop_instance(instance, deps)
+    if logs_mode:
+        return logs_instance(instance, deps, follow=follow, tail=tail)
 
     # Checks: nothing is written until all of them pass.
     check_docker(deps)
@@ -986,9 +1176,11 @@ def setup(options, deps):
         deps.err(warning)
 
     cli = connect_named(instance, deps) if instance.name else connect_cli(deps)
+    if not instance.name and cli.this_server:
+        offer_identity(options, deps)
     tools = [tool for tool in deps.present_tools() if tool not in editors.NO_MCP]
-    code = offer_editors(tools, cli, options, deps)
-    next_steps(instance, tools, deps)
+    code, editors_connected = offer_editors(tools, cli, options, deps)
+    next_steps(instance, tools, deps, editors_connected=editors_connected)
     if cli.failed:
         raise SetupFailed(cli.failed)
     if code:

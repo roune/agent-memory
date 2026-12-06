@@ -3,11 +3,16 @@
 Layer 1 of the agent_memory package: depends only on stdlib and runtime.
 """
 
+import getpass
+import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+
+import memory_rules
 
 from agent_memory import runtime
 
@@ -173,6 +178,43 @@ def read_identity():
         elif line.startswith("person"):
             person = line.split("=", 1)[1].strip() if "=" in line else ""
     return {"org": org, "team": team, "person": person}
+
+
+def _slugify_person(raw):
+    text = unicodedata.normalize("NFKD", str(raw or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def suggest_identity():
+    """Suggested solo-laptop defaults for ~/.config/agent-memory/identity. Never writes."""
+    candidates = [runtime.run(["git", "config", "--global", "user.name"]) or "", os.environ.get("USER") or ""]
+    try:
+        candidates.append(getpass.getuser())
+    except Exception:
+        pass
+    person = next((slug for raw in candidates if (slug := _slugify_person(raw))), "me")
+    return {"org": "personal", "team": "solo", "person": person}
+
+
+def write_identity(org, team, person):
+    """Validate and atomically write ~/.config/agent-memory/identity (mode 0600)."""
+    org = str(org or "").strip()
+    team = str(team or "").strip()
+    person = str(person or "").strip()
+    for name, value in (("org", org), ("team", team), ("person", person)):
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"{name} must be a single line")
+    memory_rules.check_identity(org, team, person)
+    path = identity_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    content = f"org = {org}\nteam = {team}\nperson = {person}\n".encode("utf-8")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+    os.chmod(temp, 0o600)
+    os.replace(temp, path)
+    return path
 
 
 def policy_repo_id(repo):

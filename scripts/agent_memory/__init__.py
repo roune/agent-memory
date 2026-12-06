@@ -14,11 +14,14 @@ Modules:
   hooks.git    git hook install/remove/repoint and Cursor hooksPath safety
   hooks.editors  HarnessSpec registry (Cursor, Claude Code, Codex, Pi), install/uninstall/config
   review_ui.view  review page server status, whoami cache, Send to choices, identity summary
+  review_ui.bundle  pure HTML rendering for each bundle card
   review_ui.render  pure HTML rendering for the review page
   review_ui.server  ReviewHandler on 127.0.0.1 and review.json lifecycle
+  commands.doctor  read-only `doctor` diagnostic check
   commands.land  `land` and `git-hook` orchestration
+  commands.login  `login`, `logout`, `setup-token`, and OIDC `--sign-in`
   commands.routing  `list`, `flush`, `sync`, `connect`, `server`, `route`
-  commands.misc  `mcp`, `setup`, `migrate`
+  commands.misc  `identity`, `mcp`, `setup`, `migrate`
   cli          argparse setup and main()
 """
 
@@ -71,8 +74,9 @@ from agent_memory.session_capture import (  # noqa: E402
     write_capture,
 )
 from agent_memory.cli import VersionAction, build_parser, main  # noqa: E402
+from agent_memory.commands.doctor import doctor_cmd  # noqa: E402
 from agent_memory.commands.land import file_hook_group, git_hook, land  # noqa: E402
-from agent_memory.commands.misc import mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
+from agent_memory.commands.misc import identity_cmd, mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
 from agent_memory.commands.routing import (  # noqa: E402
     LIST_FILTERS,
     MCP_LABEL,
@@ -226,6 +230,8 @@ from agent_memory.repo import (  # noqa: E402
     read_identity,
     read_repo_config,
     repo_policy_path,
+    suggest_identity,
+    write_identity,
     write_repo_config,
 )
 from agent_memory.review_ui import (  # noqa: E402
