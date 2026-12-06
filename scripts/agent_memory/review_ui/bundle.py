@@ -306,9 +306,9 @@ def render_note(anchor, kind, draft, files_as, *, show_commit_helper=False, show
     hidden = "" if len(text) > LONG_TEXT_CHARS else " hidden"
     helper_buttons = []
     if show_commit_helper:
-        helper_buttons.append('<button type="button" class="outline secondary" data-fill-commit>Use commit message</button>')
+        helper_buttons.append('<button type="button" class="draft-helper" data-fill-commit>Use commit message</button>')
     if show_message_helper:
-        helper_buttons.append('<button type="button" class="outline secondary" data-fill-message>Copy last agent message</button>')
+        helper_buttons.append('<button type="button" class="draft-helper" data-fill-message>Copy last agent message</button>')
     helpers = (
         f'<div class="draft-helpers" data-draft-helpers hidden>{"".join(helper_buttons)}</div>\n'
         if helper_buttons
@@ -476,13 +476,19 @@ def render_bundle(item, status, include_all=False, next_anchor="", index=None):
     )
     if index is not None:
         # The long queue's index row, from what this bundle already worked out: no more git.
+        snippet = (
+            draft.get("text")
+            or (commits[0].get("subject") if commits else "")
+            or item.get("last_assistant_message")
+            or ""
+        )
         index.append({
             "anchor": anchor,
             "tool": item.get("tool") or "",
             "session_id": item["session_id"],
             "repo": repo_heading(remote, item.get("repo")),
             "kind": kind,
-            "text": draft.get("text") or "",
+            "text": snippet,
             "when": item.get("ended_at") or "",
         })
     # The Approve form's first button is its default, which Enter in a text field clicks. Disabled, it

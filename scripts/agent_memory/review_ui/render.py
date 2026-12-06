@@ -216,7 +216,11 @@ def done_text(done, sent_to, count=""):
         return None
     kind, text = DONE[done]
     if done in ("bulk-rejected", "bulk-rejected-queued"):
-        n = int(count) if str(count).isdigit() and int(count) > 0 else 0
+        try:
+            n = int(str(count)) if str(count).isascii() else 0
+        except (TypeError, ValueError):
+            n = 0
+        n = n if n > 0 else 0
         noun = f"{n} bundle" if n == 1 else (f"{n} bundles" if n else "bundles")
         if done == "bulk-rejected":
             return kind, f"Rejected {noun}."
@@ -384,6 +388,8 @@ def _bundle_token(item):
 def render_quick_clear(items, include_all, now=None):
     """Compact bulk-reject forms for stale (>7d) and hidden bundles. Posts exact ids so POST never runs offered()."""
     moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     cutoff = timedelta(days=STALE_DAYS)
     stale = [
         item
@@ -428,7 +434,7 @@ def render_quick_clear(items, include_all, now=None):
         )
     if not forms:
         return ""
-    return f'<div class="quick-clear" aria-label="Quick reject">{"".join(forms)}</div>'
+    return f'<section class="quick-clear" aria-label="Quick reject">{"".join(forms)}</section>'
 
 
 def render_index(rows, include_all=False):
@@ -436,7 +442,7 @@ def render_index(rows, include_all=False):
     action = "/reject-bulk?all=1" if include_all else "/reject-bulk"
     links = "".join(
         f'<li><input type="checkbox" name="bundle" value="{html.escape(_bundle_token(row))}" '
-        f'aria-label="Select {html.escape(row["repo"])}">'
+        f'aria-label="Select {html.escape(row["repo"])}: {html.escape(first_line(row["text"], 80) or row["session_id"])}">'
         f'<a href="#{row["anchor"]}">'
         f'<span class="kind k-{row["kind"]}"><span class="dot" aria-hidden="true"></span>{bundle.KIND_NAMES[row["kind"]]}</span>'
         f'<span class="repo">{html.escape(row["repo"])}</span>'

@@ -7,6 +7,7 @@ outbox, server_client, runtime, repo).
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import memory_rules
 import outbox
@@ -220,55 +221,85 @@ def reject_bundle(bundle):
     return status
 
 
+def _delete_bundle_dir(bundle):
+    """Delete one bundle directory, treating already-missing as a no-op and raising other OSErrors."""
+    folder = runtime.session_dir(bundle["tool"], bundle["session_id"])
+    try:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+        pass
+
+
 def reject_bundles(bundles):
     """Reject many bundles at once, batching git commit rejections per (server, repo).
 
-    Git bundles whose server refuses (4xx) or isn't configured are kept intact and
-    reported in `failed`. Session and note bundles delete locally without a server.
+    Each POST /v1/rejections batch is capped at STATUS_BATCH (500) SHAs so large
+    backlogs never exceed the server's MAX_SHAS (1000) limit. A git bundle is only
+    deleted after every chunk carrying its SHAs is sent or queued; bundles whose
+    chunk fails (or whose directory cannot be removed) stay intact in `failed`.
     Returns {"rejected": int, "queued": int, "failed": [(bundle, reason), ...]}.
     """
     rejected = 0
     queued = 0
     failed = []
-    git_groups = {}  # (url, remote_id) -> {"bundles": [...], "shas": [...]}
+    git_groups = {}  # (url, remote_id) -> [(bundle, [shas])]
     local_only = []
 
     for bundle in bundles:
         land = bundle.get("land") or {}
         shas = [str(c.get("sha") or "") for c in land.get("commits") or [] if isinstance(c, dict)]
-        shas = [sha for sha in shas if memory_rules.is_sha(sha)]
+        shas = list(dict.fromkeys(sha for sha in shas if memory_rules.is_sha(sha)))
         if bundle.get("tool") == "git" and shas:
-            remote_id = (land.get("remote_repo") or "").strip() or repo.git_remote_repo_id(str(bundle.get("repo") or ""))
-            if not remote_id:
-                failed.append((bundle, "remote repo id is required (origin URL or .agent-memory.toml repo=)"))
-                continue
             try:
+                remote_id = (land.get("remote_repo") or "").strip()
+                if not remote_id:
+                    repo_path = str(bundle.get("repo") or "").strip()
+                    remote_id = repo.git_remote_repo_id(repo_path) if repo_path and Path(repo_path).is_dir() else ""
+                if not remote_id:
+                    raise ValueError("remote repo id is required (origin URL or .agent-memory.toml repo=)")
                 url, _ = server_for(remote_id)
             except (server_client.ConfigError, ValueError, OSError) as error:
                 failed.append((bundle, str(error)))
                 continue
-            group = git_groups.setdefault((url, remote_id), {"bundles": [], "shas": []})
-            group["bundles"].append(bundle)
-            group["shas"].extend(shas)
+            git_groups.setdefault((url, remote_id), []).append((bundle, shas))
         else:
             local_only.append(bundle)
 
-    for (url, remote_id), group in git_groups.items():
-        shas = list(dict.fromkeys(group["shas"]))
-        try:
-            status, _ = deliver(url, "rejection", {"repo": remote_id, "shas": shas})
-        except (Refused, server_client.ConfigError, ValueError, OSError) as error:
-            for bundle in group["bundles"]:
-                failed.append((bundle, str(error)))
-            continue
-        for bundle in group["bundles"]:
-            shutil.rmtree(runtime.session_dir(bundle["tool"], bundle["session_id"]), ignore_errors=True)
-            rejected += 1
+    for (url, remote_id), entries in git_groups.items():
+        all_shas = list(dict.fromkeys(sha for _bundle, b_shas in entries for sha in b_shas))
+        settled_shas = set()
+        queued_shas = set()
+        chunk_error = ""
+        for start in range(0, len(all_shas), STATUS_BATCH):
+            batch = all_shas[start : start + STATUS_BATCH]
+            try:
+                status, _ = deliver(url, "rejection", {"repo": remote_id, "shas": batch})
+            except (Refused, server_client.ConfigError, ValueError, OSError) as error:
+                chunk_error = str(error)
+                break
+            settled_shas.update(batch)
             if status == "queued":
+                queued_shas.update(batch)
+
+        for bundle, b_shas in entries:
+            if not all(sha in settled_shas for sha in b_shas):
+                failed.append((bundle, chunk_error or "rejection batch did not complete"))
+                continue
+            try:
+                _delete_bundle_dir(bundle)
+            except OSError as error:
+                failed.append((bundle, str(error)))
+                continue
+            rejected += 1
+            if any(sha in queued_shas for sha in b_shas):
                 queued += 1
 
     for bundle in local_only:
-        shutil.rmtree(runtime.session_dir(bundle["tool"], bundle["session_id"]), ignore_errors=True)
+        try:
+            _delete_bundle_dir(bundle)
+        except OSError as error:
+            failed.append((bundle, str(error)))
+            continue
         rejected += 1
 
     return {"rejected": rejected, "queued": queued, "failed": failed}

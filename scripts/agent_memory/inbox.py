@@ -225,7 +225,10 @@ def parse_duration(spec):
     if amount <= 0:
         raise ValueError(f"duration must be greater than zero, not {spec!r}")
     unit = match.group(2).lower()
-    return timedelta(days=amount) if unit == "d" else timedelta(hours=amount)
+    try:
+        return timedelta(days=amount) if unit == "d" else timedelta(hours=amount)
+    except OverflowError:
+        raise ValueError(f"duration is too large: {spec!r}") from None
 
 
 def bundle_time(bundle):
@@ -235,31 +238,36 @@ def bundle_time(bundle):
         return None
     try:
         parsed = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
-def bundle_remote_id(bundle):
-    """Normalized remote repo id for a bundle, from land metadata or local origin."""
+def bundle_remote_id(bundle, remotes=None):
+    """Normalized remote repo id for a bundle, from land metadata or local origin (cached per repo_path)."""
     land_meta = bundle.get("land") if isinstance(bundle.get("land"), dict) else {}
     remote = (land_meta.get("remote_repo") or "").strip()
     if remote:
         return remote
     repo_path = str(bundle.get("repo") or "").strip()
-    if repo_path and Path(repo_path).is_dir():
-        return repo.git_remote_repo_id(repo_path)
-    return ""
+    if not repo_path:
+        return ""
+    if remotes is not None and repo_path in remotes:
+        return remotes[repo_path]
+    found = repo.git_remote_repo_id(repo_path) if Path(repo_path).is_dir() else ""
+    if remotes is not None:
+        remotes[repo_path] = found
+    return found
 
 
-def _repo_matches(bundle, pattern):
+def _repo_matches(bundle, pattern, remotes=None):
     """Match pattern against normalized remote id (exact/glob/owner-name) or local repo path/name."""
     needle = str(pattern or "").strip().lower()
     if not needle:
         return True
-    remote = bundle_remote_id(bundle).lower()
+    remote = bundle_remote_id(bundle, remotes=remotes).lower()
     local = str(bundle.get("repo") or "").strip().lower()
     short_remote = remote.split("/", 1)[1] if "/" in remote else remote
     local_name = Path(local).name if local else ""
@@ -269,11 +277,12 @@ def _repo_matches(bundle, pattern):
     return needle in candidates
 
 
-def filter_bundles(items, *, older_than=None, repo_filter=None, tool=None, unlanded_only=False, now=None):
+def filter_bundles(items, *, older_than=None, repo_filter=None, tool=None, unlanded_only=False, now=None, remotes=None):
     """Filter offered bundles by age, repo, tool, and hidden/unlanded state."""
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
+    cache = {} if remotes is None else remotes
     kept = []
     for item in items:
         if unlanded_only and not item.get("hidden"):
@@ -284,7 +293,7 @@ def filter_bundles(items, *, older_than=None, repo_filter=None, tool=None, unlan
             when = bundle_time(item)
             if when is None or (moment - when) < older_than:
                 continue
-        if repo_filter and not _repo_matches(item, repo_filter):
+        if repo_filter and not _repo_matches(item, repo_filter, remotes=cache):
             continue
         kept.append(item)
     return kept

@@ -31,10 +31,13 @@ class DurationAndFilterTest(unittest.TestCase):
     def test_parse_duration(self):
         self.assertEqual(agent_memory.parse_duration("7d"), timedelta(days=7))
         self.assertEqual(agent_memory.parse_duration("24H"), timedelta(hours=24))
-        for bad in ("", "0d", "-3d", "5m", "7days", "abc"):
+        for bad in ("", "0d", "-3d", "5m", "7days", "abc", "999999999999d"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     agent_memory.parse_duration(bad)
+
+    def test_bundle_time_handles_calendar_overflow(self):
+        self.assertIsNone(agent_memory.bundle_time({"ended_at": "0001-01-01T00:00:00+05:00"}))
 
     def test_filter_bundles(self):
         now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
@@ -265,6 +268,44 @@ class TriageCommandsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Rejected 1 bundle(s).", out)
         self.assertEqual(agent_memory.bundles(), [])
+
+    def test_reject_bundles_chunks_over_status_batch_limit(self):
+        server_client.add_default_server("http://127.0.0.1:8765")
+        # 1,100 unique SHAs across 2 bundles must be chunked into <= STATUS_BATCH (500) per POST.
+        shas1 = [f"{i:040x}" for i in range(600)]
+        shas2 = [f"{i:040x}" for i in range(600, 1100)]
+        g1 = self.write_bundle(
+            "git", "g-big-1", ended_at="2026-11-01T00:00:00+00:00", pinned=True,
+            commits=[{"sha": s, "subject": "c"} for s in shas1],
+        )
+        g2 = self.write_bundle(
+            "git", "g-big-2", ended_at="2026-11-02T00:00:00+00:00", pinned=True,
+            commits=[{"sha": s, "subject": "c"} for s in shas2],
+        )
+        batches = []
+
+        def fake_deliver(url, op, body, **kwargs):
+            batches.append(len(body["shas"]))
+            return "sent", {}
+
+        with mock.patch.object(agent_memory.delivery, "deliver", side_effect=fake_deliver):
+            report = agent_memory.reject_bundles([g1, g2])
+        self.assertEqual(report, {"rejected": 2, "queued": 0, "failed": []})
+        self.assertEqual(batches, [500, 500, 100])
+        self.assertEqual(agent_memory.bundles(), [])
+
+    def test_prune_all_and_missing_server_exits_1(self):
+        # No server configured: git bundle fails, session bundle still gets deleted, exit code 1.
+        self.write_bundle(
+            "git", "g-noserver", ended_at="2026-11-01T00:00:00+00:00", pinned=True,
+            commits=[{"sha": SHA_A, "subject": "x"}],
+        )
+        self.write_bundle("claude-code", "s-ok", ended_at="2026-11-01T00:00:00+00:00", pinned=False)
+        code, out, err = self.run_cli(["prune", "--all", "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("Rejected 1 bundle(s).", out)
+        self.assertIn("git:g-noserver", err)
+        self.assertEqual([b["session_id"] for b in agent_memory.bundles()], ["g-noserver"])
 
 
 if __name__ == "__main__":

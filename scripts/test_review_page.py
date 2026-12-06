@@ -663,6 +663,9 @@ class IndexTest(Page):
         self.assertIn("Rejected 4 bundles.", page)
         queued = self.module.render_page([], True, done="bulk-rejected-queued", count="2")
         self.assertIn("Rejected 2 bundles: git rejections queued", queued)
+        # Non-ASCII Unicode digits (e.g. "²") must not raise ValueError.
+        weird = self.module.render_page([], False, done="bulk-rejected", count="²")
+        self.assertIn("Rejected bundles.", weird)
 
 
 if __name__ == "__main__":

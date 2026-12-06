@@ -95,21 +95,30 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def _handle_bulk_reject(self, form_lists, include_all, back):
         raw_entries = form_lists.get("bundle") or []
+        all_bundles = inbox.bundles()
+        by_key = {(item.get("tool") or "", item.get("session_id") or ""): item for item in all_bundles}
+        by_sid = {}
+        for item in all_bundles:
+            sid = item.get("session_id") or ""
+            by_sid.setdefault(sid, []).append(item)
         matched = []
         seen = set()
         for entry in raw_entries:
             tool, sep, session_id = str(entry).partition(":")
             if not sep or not session_id:
                 continue
-            key = (tool, session_id)
+            found = by_key.get((tool, session_id)) if tool else None
+            if found is None and not tool:
+                candidates = by_sid.get(session_id) or []
+                if len(candidates) == 1:
+                    found = candidates[0]
+            if found is None:
+                continue
+            key = (found.get("tool") or "", found.get("session_id") or "")
             if key in seen:
                 continue
             seen.add(key)
-            try:
-                matched.append(inbox.find_bundle(session_id, tool or None))
-            except SystemExit:
-                # Already settled or dropped before this POST arrived: skip idempotently.
-                continue
+            matched.append(found)
         if not matched:
             self.send_response(303)
             self.send_header("Location", "/?all=1" if include_all else "/")
@@ -122,7 +131,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 f"{html.escape(str(reason))}</li>"
                 for b, reason in report["failed"]
             )
-            prefix = f"<p>Rejected {report['rejected']} bundle(s), but the rest didn't go through:</p>" if report["rejected"] else ""
+            if report["rejected"]:
+                queued_note = (
+                    f" ({report['queued']} git rejection(s) queued for agent-memory sync)"
+                    if report["queued"]
+                    else ""
+                )
+                prefix = f"<p>Rejected {report['rejected']} bundle(s){queued_note}, but the rest didn't go through:</p>"
+            else:
+                prefix = ""
             body = f"{prefix}<ul>{items_html}</ul><p>Failed bundles were kept.</p>"
             self._send(400, render.error_page("Reject didn't go through", body, back))
             return

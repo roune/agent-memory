@@ -239,16 +239,34 @@ def capture(args):
 
 
 def _session_commit_paths(repo_path, previous_head, current_head, started_at, ended_at):
-    """Files touched by commits made during this session, so committing before SessionEnd doesn't lose paths."""
+    """Files touched by commits made during this session, so committing before SessionEnd doesn't lose paths.
+
+    Uses `-c core.quotePath=false` so non-ASCII paths aren't C-quoted, and filters
+    by `--no-merges --since <started_at>` so a `git pull` or `git checkout` during
+    a read-only session doesn't attribute unrelated files to this session.
+    """
     if not repo_path or not current_head:
         return []
     listing = ""
     if previous_head and previous_head != current_head:
-        listing = runtime.run(["git", "diff", "--name-only", f"{previous_head}..{current_head}"], repo_path)
-    if not listing and started_at and (not previous_head or previous_head != current_head):
-        command = ["git", "log", "HEAD", "-n", "20", "--since", started_at]
+        command = ["git", "-c", "core.quotePath=false", "log", "--no-merges", f"{previous_head}..{current_head}"]
+        if started_at:
+            command.extend(["--since", started_at])
+        command.extend(["-n", "50", "--name-only", "--pretty=format:"])
+        listing = runtime.run(command, repo_path)
+    elif not previous_head and started_at:
+        command = ["git", "-c", "core.quotePath=false", "log", "--no-merges", "HEAD", "-n", "20", "--since", started_at]
         if ended_at:
-            command.extend(["--until", ended_at])
+            # Allow a small grace window for microsecond truncation or slightly stale transcripts.
+            try:
+                end_dt = datetime.fromisoformat(str(ended_at).replace("Z", "+00:00"))
+                if end_dt.tzinfo is None:
+                    end_dt = end_dt.replace(tzinfo=timezone.utc)
+                now_dt = datetime.now(timezone.utc)
+                if (now_dt - end_dt).total_seconds() > 60:
+                    command.extend(["--until", ended_at])
+            except (ValueError, OverflowError):
+                command.extend(["--until", ended_at])
         command.extend(["--name-only", "--pretty=format:"])
         listing = runtime.run(command, repo_path)
     return list(dict.fromkeys(line.strip() for line in listing.splitlines() if line.strip()))

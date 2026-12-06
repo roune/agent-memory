@@ -132,12 +132,17 @@ document.querySelectorAll("select[data-send-to]").forEach(function (choice) {
   show();
 });
 
-// Enter on a Kind or Domain segment never approves. In a text field Enter clicks the form's
-// first submit button, the disabled one, so nothing happens. A radio isn't a text field,
-// and for one Chrome passes over a disabled button to Approve in the footer.
+// Enter on a Kind/Domain segment or bulk-reject checkbox never submits. In a text field Enter clicks
+// the form's first submit button, the disabled one, so nothing happens. For a radio Chrome passes over
+// a disabled button to Approve, and on an index checkbox Enter could accidentally submit #bulk-reject.
 document.addEventListener("keydown", function (event) {
   var target = event.target;
-  if (event.key === "Enter" && (target.type === "radio" || target.type === "checkbox") && target.form && target.form.id.indexOf("approve-") === 0) {
+  if (
+    event.key === "Enter" &&
+    (target.type === "radio" || target.type === "checkbox") &&
+    target.form &&
+    (target.form.id.indexOf("approve-") === 0 || target.form.hasAttribute("data-bulk-form"))
+  ) {
     event.preventDefault();
   }
 });

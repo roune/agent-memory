@@ -825,6 +825,36 @@ class ReviewRedirectTest(ReviewPageCase):
         self.assertEqual(len(rejection_calls), 1)
         self.assertEqual(set(rejection_calls[0]["body"]["shas"]), {A, B})
 
+    def test_bulk_reject_checks_origin_and_handles_colon_session_id_and_refusal(self):
+        # Bad Origin is refused with 403.
+        self.bundle(session_id="g:colon", shas=(A,))
+        connection = http.client.HTTPConnection("127.0.0.1", self.page.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(
+            "POST",
+            "/reject-bulk",
+            body=urlencode({"bundle": "git:g:colon"}),
+            headers={"Origin": "https://evil.example", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        resp = connection.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(len(agent_memory.bundles()), 1)
+
+        # Session id with ":" resolves and rejects cleanly.
+        status, location, _ = self.post_raw("/reject-bulk", bundle="git:g:colon")
+        self.assertEqual((status, location), (303, "/?done=bulk-rejected&n=1"))
+        self.assertEqual(agent_memory.bundles(), [])
+
+        # 4xx refusal keeps the bundle and renders an error page pointing back to ?all=1.
+        self.bundle(session_id="g-refused", shas=(B,))
+        self.server.fail_path["/v1/rejections"] = (403, {"error": "forbidden"})
+        status, _loc, page = self.post_raw("/reject-bulk?all=1", bundle="git:g-refused")
+        self.assertEqual(status, 400)
+        self.assertIn("Reject didn&#x27;t go through", page)
+        self.assertIn("<a href='/?all=1'>Back</a>", page)
+        self.assertEqual([b["session_id"] for b in agent_memory.bundles()], ["g-refused"])
+
 
 class AuthOnReviewPageTest(ReviewPageTest):
     token = "am_laptop"

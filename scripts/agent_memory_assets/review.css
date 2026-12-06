@@ -638,7 +638,8 @@ blockquote.said {
   display: none;
 }
 
-.draft-helpers button {
+/* Session draft helpers: neutral pill buttons (not Pico .outline.secondary, which sets its own colours at (0,4,0)). */
+.draft-helpers button.draft-helper {
   width: auto;
   margin: 0;
   padding: 0.2rem 0.55rem;
@@ -649,9 +650,9 @@ blockquote.said {
   --pico-background-color: var(--sunken);
 }
 
-.draft-helpers button:is(:hover, :active, :focus) {
-  --pico-color: var(--pico-primary);
-  --pico-border-color: var(--pico-primary);
+.draft-helpers button.draft-helper:is(:hover, :active, :focus) {
+  --pico-color: var(--pico-h1-color);
+  --pico-border-color: var(--pico-muted-color);
   --pico-background-color: var(--surface);
 }
 
@@ -1045,7 +1046,7 @@ nav.index .link-btn {
 }
 
 nav.index .link-btn:hover {
-  color: var(--pico-primary);
+  color: var(--pico-h1-color);
 }
 
 nav.index .index-actions button[type=submit] {

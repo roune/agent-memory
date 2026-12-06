@@ -297,6 +297,56 @@ class CaptureDatesTest(Base):
         )
         self.assertEqual(bundle["git"]["paths"], ["one_turn.py"])
 
+    def test_checkout_during_read_only_session_does_not_add_paths(self):
+        """Switching branches during a read-only Q&A session must not attribute old branch files to the session."""
+        old_env = dict(os.environ, GIT_AUTHOR_DATE="2025-01-01T00:00:00Z", GIT_COMMITTER_DATE="2025-01-01T00:00:00Z")
+        subprocess.run(["git", "checkout", "-q", "-b", "other"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "unrelated.py").write_text("old = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "unrelated.py"], cwd=self.repo, check=True, env=old_env, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "old commit"], cwd=self.repo, check=True, env=old_env, capture_output=True)
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=self.repo, check=True, capture_output=True)
+
+        transcript = self.root / "qa.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-03T10:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-03T10:05:00Z"},
+            ],
+        )
+        payload = {"session_id": "s-qa-co", "cwd": str(self.repo), "transcript_path": str(transcript)}
+        self.capture("claude-code", "Stop", payload)
+        subprocess.run(["git", "checkout", "-q", "other"], cwd=self.repo, check=True, capture_output=True)
+        ended = self.capture("claude-code", "SessionEnd", payload)
+        self.assertEqual(ended["git"]["paths"], [])
+
+    def test_non_ascii_committed_path_is_unquoted_and_lands(self):
+        """Non-ASCII filenames must not be C-quoted by git so landed() matches them."""
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-10-04T10:05:00Z", GIT_COMMITTER_DATE="2026-10-04T10:05:00Z")
+        (self.repo / "café.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "café.py"], cwd=self.repo, check=True, env=env, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add cafe\n\nFull body line."], cwd=self.repo, check=True, env=env, capture_output=True)
+        transcript = self.root / "cafe.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-04T10:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-04T10:10:00Z"},
+            ],
+        )
+        bundle = self.capture(
+            "claude-code",
+            "SessionEnd",
+            {"session_id": "s-cafe", "cwd": str(self.repo), "transcript_path": str(transcript)},
+        )
+        self.assertEqual(bundle["git"]["paths"], ["café.py"])
+        module = load_module("agent_memory_cafe_test")
+        commits = module.candidate_commits(bundle)
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["subject"], "add cafe")
+        self.assertIn("Full body line.", commits[0]["body"])
+        self.assertEqual(len(module.landed(bundle)), 1)
+
 
 class ReviewPageTest(Base):
     def page(self, item):

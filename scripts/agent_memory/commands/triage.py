@@ -26,8 +26,8 @@ def _format_age(when, now):
     return f"{seconds // 86400}d"
 
 
-def _repo_label(bundle):
-    remote = inbox.bundle_remote_id(bundle)
+def _repo_label(bundle, remotes=None):
+    remote = inbox.bundle_remote_id(bundle, remotes=remotes)
     if remote:
         return remote.split("/", 1)[1] if "/" in remote else remote
     local = str(bundle.get("repo") or "").strip()
@@ -55,11 +55,11 @@ def _parse_older_than(value):
         raise SystemExit(f"--older-than: {error}") from None
 
 
-def _row_text(bundle, now):
+def _row_text(bundle, now, remotes=None):
     state = "hidden" if bundle.get("hidden") else "queue"
     age = _format_age(inbox.bundle_time(bundle), now)
     tool = bundle.get("tool") or "?"
-    repo_name = _repo_label(bundle)
+    repo_name = _repo_label(bundle, remotes=remotes)
     sid = bundle.get("session_id") or ""
     text = _snippet(bundle)
     tail = f"  {text}" if text else ""
@@ -70,6 +70,7 @@ def inbox_cmd(args):
     """List local inbox bundles with queue/hidden counts and optional filters."""
     older_than = _parse_older_than(getattr(args, "older_than", ""))
     now = datetime.now(timezone.utc)
+    remotes = {}
     counts = {}
     items = inbox.offered(True, counts)
     matched = inbox.filter_bundles(
@@ -79,6 +80,7 @@ def inbox_cmd(args):
         tool=getattr(args, "tool", None),
         unlanded_only=bool(getattr(args, "unlanded", False)),
         now=now,
+        remotes=remotes,
     )
     if getattr(args, "json_out", False):
         payload = {
@@ -95,7 +97,7 @@ def inbox_cmd(args):
                     "status": "hidden" if item.get("hidden") else "queue",
                     "hidden_label": (item.get("hidden") or {}).get("label", ""),
                     "repo": item.get("repo") or "",
-                    "remote_repo": inbox.bundle_remote_id(item),
+                    "remote_repo": inbox.bundle_remote_id(item, remotes=remotes),
                     "ended_at": item.get("ended_at") or "",
                     "snippet": _snippet(item, limit=120),
                 }
@@ -114,14 +116,14 @@ def inbox_cmd(args):
             print("The inbox is empty.")
         return 0
 
-    by_repo = Counter(_repo_label(item) for item in matched)
+    by_repo = Counter(_repo_label(item, remotes=remotes) for item in matched)
     if len(by_repo) > 1:
         summary = ", ".join(f"{name} ({count})" for name, count in by_repo.most_common())
         print(f"Repos: {summary}")
     if len(matched) != counts.get("all", 0):
         print(f"Showing {len(matched)} matching bundle(s):")
     for item in matched:
-        print(_row_text(item, now))
+        print(_row_text(item, now, remotes=remotes))
     return 0
 
 
@@ -139,6 +141,7 @@ def prune_cmd(args):
         )
 
     now = datetime.now(timezone.utc)
+    remotes = {}
     items = inbox.offered(True)
     matched = inbox.filter_bundles(
         items,
@@ -147,6 +150,7 @@ def prune_cmd(args):
         tool=tool,
         unlanded_only=unlanded_only,
         now=now,
+        remotes=remotes,
     )
     if not matched:
         print("prune: no matching bundles")
@@ -161,7 +165,7 @@ def prune_cmd(args):
         f"({git_count} git, {session_count} session/note)."
     )
     for item in matched[:PREVIEW_LIMIT]:
-        print(_row_text(item, now))
+        print(_row_text(item, now, remotes=remotes))
     if len(matched) > PREVIEW_LIMIT:
         print(f"  … and {len(matched) - PREVIEW_LIMIT} more")
 
