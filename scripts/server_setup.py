@@ -144,6 +144,9 @@ class Deps:
     present_tools: Callable = lambda: []
     # connect --editor for these tools; returns its exit code.
     connect_editors: Callable = None
+    read_identity: Callable = None
+    write_identity: Callable = None
+    suggest_identity: Callable = None
     out: Callable = print
 
     def err(self, line):
@@ -867,6 +870,52 @@ def connect_cli_routes(deps):
     return CliConfig(False, "the CLI's routes don't use this server")
 
 
+def offer_identity(options, deps):
+    """Offer solo-laptop defaults for ~/.config/agent-memory/identity when it is missing or incomplete."""
+    if not (deps.read_identity and deps.write_identity and deps.suggest_identity):
+        return
+    current = deps.read_identity() or {}
+    if current.get("org") and current.get("team") and current.get("person"):
+        return
+    suggested = deps.suggest_identity()
+    org_d = current.get("org") or suggested["org"]
+    team_d = current.get("team") or suggested["team"]
+    person_d = current.get("person") or suggested["person"]
+    hint = (
+        f"agent-memory identity --org {shlex.quote(org_d)} "
+        f"--team {shlex.quote(team_d)} --person {shlex.quote(person_d)}"
+    )
+    if options.no_input or not deps.interactive():
+        deps.out(f"No local identity set yet (~/.config/agent-memory/identity). Set one with: {hint}")
+        return
+    try:
+        answer = deps.ask(
+            f"No local identity set yet (~/.config/agent-memory/identity). "
+            f"Save defaults (org={org_d}, team={team_d}, person={person_d})? [Y/n/edit] "
+        ).strip().lower()
+    except EOFError:
+        answer = "n"
+    if answer in {"", "y", "yes"}:
+        org, team, person = org_d, team_d, person_d
+    elif answer in {"e", "edit"}:
+        try:
+            org = deps.ask(f"Org [{org_d}]: ").strip() or org_d
+            team = deps.ask(f"Team [{team_d}]: ").strip() or team_d
+            person = deps.ask(f"Person [{person_d}]: ").strip() or person_d
+        except EOFError:
+            deps.out(f"Skipped local identity. Set it later with: {hint}")
+            return
+    else:
+        deps.out(f"Skipped local identity. Set it later with: {hint}")
+        return
+    try:
+        path = deps.write_identity(org, team, person)
+    except (ValueError, OSError) as error:
+        deps.err(f"Could not save local identity: {error}. Set it later with: {hint}")
+        return
+    deps.out(f"Saved local identity in {path} (org={org}, team={team}, person={person}).")
+
+
 def offer_editors(found, cli, options, deps):
     """Ask once whether to add MCP to the editors found. Returns connect's exit code, or 0 when nothing ran."""
     if not found:
@@ -986,6 +1035,8 @@ def setup(options, deps):
         deps.err(warning)
 
     cli = connect_named(instance, deps) if instance.name else connect_cli(deps)
+    if not instance.name and cli.this_server:
+        offer_identity(options, deps)
     tools = [tool for tool in deps.present_tools() if tool not in editors.NO_MCP]
     code = offer_editors(tools, cli, options, deps)
     next_steps(instance, tools, deps)

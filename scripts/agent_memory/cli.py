@@ -293,6 +293,15 @@ def build_parser():
     )
     setup_parser.set_defaults(func=misc_cmd.setup_cmd)
 
+    identity_parser = sub.add_parser(
+        "identity", help="show or set ~/.config/agent-memory/identity for local (auth-off) servers"
+    )
+    identity_parser.add_argument("--org", default=None, help="organization tag (e.g. personal)")
+    identity_parser.add_argument("--team", default=None, help="team tag (e.g. solo)")
+    identity_parser.add_argument("--person", default=None, help="person tag and document id prefix")
+    identity_parser.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    identity_parser.set_defaults(func=misc_cmd.identity_cmd)
+
     migrate_parser = sub.add_parser("migrate", help="copy the local memories.sqlite to the connected server")
     migrate_parser.add_argument("--dry-run", action="store_true", help="print the counts and send nothing")
     migrate_parser.set_defaults(func=misc_cmd.migrate_cmd)

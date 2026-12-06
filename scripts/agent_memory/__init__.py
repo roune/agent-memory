@@ -72,7 +72,7 @@ from agent_memory.session_capture import (  # noqa: E402
 )
 from agent_memory.cli import VersionAction, build_parser, main  # noqa: E402
 from agent_memory.commands.land import file_hook_group, git_hook, land  # noqa: E402
-from agent_memory.commands.misc import mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
+from agent_memory.commands.misc import identity_cmd, mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
 from agent_memory.commands.routing import (  # noqa: E402
     LIST_FILTERS,
     MCP_LABEL,
@@ -226,6 +226,8 @@ from agent_memory.repo import (  # noqa: E402
     read_identity,
     read_repo_config,
     repo_policy_path,
+    suggest_identity,
+    write_identity,
     write_repo_config,
 )
 from agent_memory.review_ui import (  # noqa: E402
