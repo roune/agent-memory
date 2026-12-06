@@ -169,19 +169,18 @@ agent-memory setup --list
 - **Where it lives.** The folder is `${XDG_DATA_HOME:-~/.local/share}/agent-memory/server-<name>/`, or the one `--dir` names. The compose project is `agent-memory-server-<name>`. `~/.config/agent-memory/setup` records its folder and port, so a rerun needs only `--name`: `agent-memory setup --name globex`.
 - **A new port.** Pass `--port` again with another number. It rewrites the folder's `.env` and restarts the server there. Every server of the CLI that named the old URL is pointed at the new one.
 - **One folder per server.** Setup refuses a folder another server uses, the default server's included, because two stacks on one `data/` would share Qdrant's storage.
-- **A server you no longer want:** stop it with its `down` command, then delete its folder. Its name and port are free again, and `setup --list` marks it `folder missing`.
+- **A server you no longer want:** stop it with `agent-memory setup --stop --name <name>`, then delete its folder. Its name and port are free again, and `setup --list` marks it `folder missing`.
 - **The port reaches compose two ways.** It is written as `AGENT_MEMORY_PORT` in the folder's `.env`, so a `docker compose` command you run by hand there publishes the same port. Setup also passes it to every `docker compose` call, so an `AGENT_MEMORY_PORT` exported in your shell can't move a server. The default server always gets 8765.
 - **It joins the CLI's servers by its name.** Setup adds it to `~/.config/agent-memory/servers.toml`, and leaves the routes to you: `agent-memory route set 'github.com/globex/*' globex`. A name the CLI already gives another URL is left alone, and setup prints the `server add` command. When a port moves, every server of the CLI that named the old URL is pointed at the new one.
 - **`setup --list`** prints each server: its name, URL, whether its project runs, and its folder.
 - **`--print-dir --name <name>`** prints a named server's folder.
 - **Upgrades:** after you upgrade the CLI, run `agent-memory setup` and `agent-memory setup --name <name>` once for each server.
-- **Logs and stop:** the closing lines give that server's commands, such as `docker compose -p agent-memory-server-globex -f <folder>/compose.yaml logs`.
-
-The commands for logs and for stopping are printed at the end. They look like this, with your folder:
+- **Status, logs, and stop:** the closing lines give that server's commands:
 
 ```
-docker compose -p agent-memory-server -f <folder>/compose.yaml logs
-docker compose -p agent-memory-server -f <folder>/compose.yaml down
+agent-memory setup --status [--name <name>]
+agent-memory setup --logs [--name <name>] [--follow] [--tail N]
+agent-memory setup --stop [--name <name>]
 ```
 
 ### Files Docker can't mount

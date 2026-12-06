@@ -21,7 +21,6 @@ Modules:
   commands.land  `land` and `git-hook` orchestration
   commands.login  `login`, `logout`, `setup-token`, and OIDC `--sign-in`
   commands.routing  `list`, `flush`, `sync`, `connect`, `server`, `route`
-  commands.triage  `inbox` and `prune` backlog triage
   commands.misc  `identity`, `mcp`, `setup`, `migrate`
   cli          argparse setup and main()
 """
