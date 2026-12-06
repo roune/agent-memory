@@ -142,9 +142,19 @@ Then it writes, pulls and starts:
 - **`data/server` and `data/qdrant`** are created before Docker starts, because on Linux Docker would create them owned by root.
 - **It runs** `docker compose pull` and `up -d --no-build` as the project `agent-memory-server`, so its containers stay apart from a clone's. Then it waits up to 120 seconds for `/v1/health`.
 - **`~/.config/agent-memory/servers.toml`** is written when the CLI has no config: the server `default` at `http://127.0.0.1:8765`, and a `*` route to it. A config that already has this server, under any name, is left alone. A `servers.toml` that routes nothing gets this server and a `*` route. Any other config is left alone, and `setup` prints the `server add` and `route set` commands that add this server beside the others, and the `connect --url` command that would send every repo here instead.
-- **It offers the editors.** In a terminal, it asks once whether to run `agent-memory connect --editor` for the editors it found, and `--no-input` skips the question. `connect` shows its diff and asks again.
+- **It offers solo identity defaults.** On the default local server (where auth is off), if `~/.config/agent-memory/identity` is missing or incomplete, `setup` offers to save defaults (`org=personal`, `team=solo`, `person=<user>`) or edit them. You can view or change them any time with `agent-memory identity`.
+- **It offers the editors.** In a terminal, it prints the detected MCP-capable editors and delegates to `agent-memory connect --editor`, which shows its exact plan and asks once before writing. `--no-input` skips both prompts.
 
 `data/server/memories.sqlite` in that folder is the store. Back it up. `setup` never runs `docker compose down -v` and never deletes `data/`. It is safe to run again, and running it again is the upgrade step.
+
+Manage a local server or check your setup with:
+
+```
+agent-memory setup --status            # container state and /v1/health (--name <name> for named stacks)
+agent-memory setup --logs --follow     # stream server and Qdrant logs (--tail N)
+agent-memory setup --stop              # stop containers with `docker compose down` (keeps data/)
+agent-memory doctor                    # read-only check of servers, identity, editor hooks, MCP, and queues
+```
 
 ### Several servers on one machine
 

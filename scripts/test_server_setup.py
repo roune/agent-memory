@@ -263,10 +263,45 @@ class FirstRunTest(SetupCase):
 
     def test_the_final_message_names_the_logs_and_stop_commands(self):
         out = self.succeed()
-        self.assertIn(f"docker compose -p agent-memory-server -f {self.folder / 'compose.yaml'} --project-directory {self.folder} logs", out)
-        self.assertIn(f"docker compose -p agent-memory-server -f {self.folder / 'compose.yaml'} --project-directory {self.folder} down", out)
+        self.assertIn("agent-memory setup --status", out)
+        self.assertIn("agent-memory setup --logs", out)
+        self.assertIn("agent-memory setup --stop", out)
+        self.assertIn("agent-memory doctor", out)
         self.assertIn("agent-memory install", out)
         self.assertNotIn("down -v", out)
+
+    def test_lifecycle_status_stop_and_logs(self):
+        # Set up first so compose.yaml and data/ exist.
+        self.succeed()
+        (self.folder / "data" / "server" / "memories.sqlite").write_text("keep", encoding="utf-8")
+        # --status while running and healthy -> exit 0.
+        self.docker.answers["ls"] = Ran(
+            0,
+            json.dumps([{"Name": "agent-memory-server", "Status": "running(2)", "ConfigFiles": str(self.folder / "compose.yaml")}]),
+            "",
+        )
+        code, out, _ = self.setup(status=True)
+        self.assertEqual(code, 0)
+        self.assertIn("state:   running", out)
+        self.assertIn("health:  ok", out)
+        # --logs calls docker compose logs --tail N [-f].
+        self.docker.answers["logs"] = Ran(0, "server | ready\n", "")
+        code, out, _ = self.setup(logs=True, tail=25, follow=True)
+        self.assertEqual(code, 0)
+        self.assertIn("server | ready", out)
+        self.assertEqual(self.docker.calls[-1][-4:], ["logs", "--tail", "25", "-f"])
+        # --stop runs `docker compose down` without -v and preserves data/.
+        code, out, _ = self.setup(stop=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.docker.calls[-1][-1], "down")
+        self.assertNotIn("-v", self.docker.calls[-1])
+        self.assertEqual((self.folder / "data" / "server" / "memories.sqlite").read_text(encoding="utf-8"), "keep")
+        # --status when stopped -> exit 1.
+        self.docker.answers["ls"] = Ran(0, "[]", "")
+        self.answer = None
+        code, out, _ = self.setup(status=True)
+        self.assertEqual(code, 1)
+        self.assertIn("health:  unreachable", out)
 
     def test_an_empty_compose_ls_means_no_project_runs(self):
         self.docker.answers["ls"] = Ran(0, "", "")
@@ -901,7 +936,8 @@ class NamedServerTest(SetupCase):
         self.assertEqual(self.record(), {"dir.globex": str(self.named), "port.globex": "8766"})
         self.assertIn("The agent-memory server globex is ready at http://127.0.0.1:8766", out)
         self.assertIn("agent-memory setup --name globex again", out)
-        self.assertIn("docker compose -p agent-memory-server-globex", out)
+        self.assertIn("agent-memory setup --name globex --logs", out)
+        self.assertIn("agent-memory setup --name globex --stop", out)
 
     def routing(self):
         return server_setup.server_client.read_routing()

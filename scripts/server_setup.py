@@ -961,18 +961,87 @@ def offer_editors(found, cli, options, deps):
 
 
 def next_steps(instance, found, deps, *, editors_connected=False):
-    compose = shlex.join(compose_argv(instance))
     deps.out("")
     deps.out("Next steps:")
     deps.out("  agent-memory install    # capture hooks for your editors, after a yes")
     if not editors_connected:
         deps.out(f"  agent-memory connect --editor {','.join(found) or 'claude-code,cursor,codex'}    # the read-only MCP tools")
+    deps.out("  agent-memory doctor     # check servers, identity, hooks, and MCP")
     deps.out("")
-    deps.out(f"Logs:    {compose} logs")
-    deps.out(f"Stop:    {compose} down")
+    deps.out(f"Status:  {instance.command} --status")
+    deps.out(f"Logs:    {instance.command} --logs")
+    deps.out(f"Stop:    {instance.command} --stop")
     deps.out(f"After you upgrade the CLI, run {instance.command} again. It keeps .env and data/.")
     if instance.name:
         deps.out("agent-memory setup --list shows every server setup runs.")
+
+
+def status_instance(instance, deps):
+    """Print container state, /v1/health, version match, and folder for one local setup instance."""
+    label = instance.name or "default"
+    if not live(instance.folder):
+        deps.out(f"{label}  {instance.url}  not set up ({instance.folder})")
+        deps.out(f"Start it with: {instance.command}")
+        return 1
+    try:
+        check_docker(deps)
+        projects = compose_projects(deps)
+    except SetupFailed as error:
+        deps.err(str(error))
+        return 1
+    own = os.path.realpath(instance.folder / COMPOSE)
+    states = [
+        status
+        for name, status, files in projects
+        if name == instance.project and any(os.path.realpath(path) == own for path in files)
+    ]
+    state = ("running" if is_running(states[0]) else "stopped") if states else "not started"
+    health = deps.health_answer(instance.url)
+    if health is not None:
+        server_ver = health.get("version") or "pre-0.2.0"
+        health_line = f"ok (server {server_ver}, CLI {deps.version})"
+    else:
+        health_line = "unreachable"
+    deps.out(f"{label}  {instance.url}")
+    deps.out(f"  state:   {state}")
+    deps.out(f"  health:  {health_line}")
+    deps.out(f"  folder:  {instance.folder}")
+    warning = server_client.version_line(health, deps.version, instance.url if instance.name else None) if health else ""
+    if warning:
+        deps.err(warning)
+    return 0 if state == "running" and health is not None else 1
+
+
+def stop_instance(instance, deps):
+    """Stop one local setup instance with `docker compose down` (never `-v`; data/ is always kept)."""
+    if not live(instance.folder):
+        raise SetupFailed(f"{instance.folder} has no {COMPOSE}. Nothing to stop.")
+    check_docker(deps)
+    stopped = compose(instance, deps, "down")
+    if stopped.returncode != 0:
+        show_output(stopped, deps)
+        raise SetupFailed(f"docker compose down failed for {instance.label}.")
+    deps.out(f"Stopped {instance.label} ({instance.url}). Data in {instance.folder / 'data'} was kept.")
+    return 0
+
+
+def logs_instance(instance, deps, *, follow=False, tail=50):
+    """Show logs for one local setup instance, streaming directly when a stream runner is wired."""
+    if not live(instance.folder):
+        raise SetupFailed(f"{instance.folder} has no {COMPOSE}. Start it first with {instance.command}.")
+    check_docker(deps)
+    args = ["logs", "--tail", str(max(1, int(tail)))]
+    if follow:
+        args.append("-f")
+    if deps.stream is not None:
+        ran = deps.stream(compose_argv(instance, *args), env=compose_env(instance))
+    else:
+        ran = compose(instance, deps, *args)
+        if ran.stdout:
+            deps.out(ran.stdout.rstrip("\n"))
+        if ran.stderr:
+            deps.err(ran.stderr.rstrip("\n"))
+    return ran.returncode
 
 
 # --list.
@@ -1019,7 +1088,7 @@ def list_instances(deps):
 
 
 def setup(options, deps):
-    """options has dir, force, no_input, print_dir, name, port and list_instances.
+    """options has dir, force, no_input, print_dir, name, port, list_instances, status, stop, logs, follow, tail.
 
     Returns the exit code, or raises SetupFailed."""
     if getattr(options, "list_instances", False):
@@ -1029,6 +1098,17 @@ def setup(options, deps):
     if options.print_dir:
         deps.out(str(folder))
         return 0
+    if getattr(options, "status", False):
+        return status_instance(instance, deps)
+    if getattr(options, "stop", False):
+        return stop_instance(instance, deps)
+    if getattr(options, "logs", False):
+        return logs_instance(
+            instance,
+            deps,
+            follow=bool(getattr(options, "follow", False)),
+            tail=getattr(options, "tail", 50) or 50,
+        )
 
     # Checks: nothing is written until all of them pass.
     check_docker(deps)

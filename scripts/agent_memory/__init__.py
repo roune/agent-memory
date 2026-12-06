@@ -71,6 +71,7 @@ from agent_memory.session_capture import (  # noqa: E402
     write_capture,
 )
 from agent_memory.cli import VersionAction, build_parser, main  # noqa: E402
+from agent_memory.commands.doctor import doctor_cmd  # noqa: E402
 from agent_memory.commands.land import file_hook_group, git_hook, land  # noqa: E402
 from agent_memory.commands.misc import identity_cmd, mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
 from agent_memory.commands.routing import (  # noqa: E402

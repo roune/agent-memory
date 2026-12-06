@@ -39,6 +39,7 @@ LAYERS = {
     "agent_memory.commands.routing": 4,
     "agent_memory.commands.misc": 4,
     "agent_memory.commands.login": 4,
+    "agent_memory.commands.doctor": 4,
     "agent_memory.cli": 4,
 }
 
@@ -65,8 +66,10 @@ ALLOWED_SAME_LAYER = {
     ("agent_memory.commands", "agent_memory.commands.misc"),
     ("agent_memory.commands.misc", "agent_memory.commands.routing"),
     ("agent_memory.commands", "agent_memory.commands.login"),
+    ("agent_memory.commands", "agent_memory.commands.doctor"),
     ("agent_memory.commands.login", "agent_memory.commands.routing"),
     ("agent_memory.cli", "agent_memory.commands.login"),
+    ("agent_memory.cli", "agent_memory.commands.doctor"),
     ("agent_memory.cli", "agent_memory.review_ui.server"),
     ("agent_memory.cli", "agent_memory.commands.land"),
     ("agent_memory.cli", "agent_memory.commands.routing"),

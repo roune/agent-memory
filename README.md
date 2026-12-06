@@ -27,11 +27,11 @@ Automatically dumping raw session transcripts into a vector database isn't the a
 
 ```sh
 brew install roune/tap/agent-memory                 # or: uv tool install roune-agent-memory / pipx install roune-agent-memory
-agent-memory setup                                  # start the local server and Qdrant in Docker
+agent-memory setup                                  # start local server + Qdrant, set solo identity, offer MCP
 agent-memory install --git-repo /path/to/repo       # install editor hooks, plus git hooks for one repo
 agent-memory land /path/to/repo --since 2026-01-01  # backfill recent git history, grouped by PR
 agent-memory review                                 # open the local review UI to approve or reject drafts
-agent-memory connect --editor claude-code           # connect read-only MCP tools (claude-code, cursor, codex)
+agent-memory doctor                                 # verify server, identity, hooks, and MCP wiring
 ```
 
 - Pick a `--since` date before the repo's first commit to backfill its history (or pass a number of hours; default is `24`).
@@ -150,6 +150,9 @@ agent-memory review                                                # open the re
 agent-memory note --session-id my-note --kind learning --domain code --text "what to keep"
 agent-memory keep <session-id>                                     # pin a captured session into the default Queue
 agent-memory drop <session-id>                                     # discard a bundle from the inbox
+agent-memory identity                                              # show or set ~/.config/agent-memory/identity
+agent-memory doctor                                                # check servers, identity, editor hooks, MCP, and queues
+agent-memory setup --status                                        # check local Docker server state (--logs, --stop)
 agent-memory list --repo github.com/owner/name                     # list approved memories (--team, --org, --since, --server)
 agent-memory list --team platform --since 2026-11-01T00:00:00+00:00
 agent-memory list --org acme --since 2026-11-01T00:00:00+00:00
