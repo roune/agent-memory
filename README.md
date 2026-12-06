@@ -27,15 +27,15 @@ Automatically dumping raw session transcripts into a vector database isn't the a
 
 ```sh
 brew install roune/tap/agent-memory                 # or: uv tool install roune-agent-memory / pipx install roune-agent-memory
-agent-memory setup                                  # start the local server and Qdrant in Docker
+agent-memory setup                                  # start local server + Qdrant, offer solo identity & MCP
 agent-memory install --git-repo /path/to/repo       # install editor hooks, plus git hooks for one repo
 agent-memory land /path/to/repo --since 2026-01-01  # backfill recent git history, grouped by PR
 agent-memory review                                 # open the local review UI to approve or reject drafts
-agent-memory connect --editor claude-code           # connect read-only MCP tools (claude-code, cursor, codex)
 ```
 
 - Pick a `--since` date before the repo's first commit to backfill its history (or pass a number of hours; default is `24`).
-- `--editor` accepts a comma-separated list such as `claude-code,cursor,codex`. Pi supports capture hooks only and has no MCP entry.
+- Skipped the MCP prompt during `setup`? Run `agent-memory connect --editor claude-code,cursor,codex` anytime (Pi supports capture hooks only and has no MCP entry).
+- Run `agent-memory doctor` anytime to verify your server, identity, hooks, and MCP wiring.
 - From a clone of this repo, replace the first two commands with `./scripts/install` and `./scripts/setup`.
 - Need `uv`, `pipx`, `mise`, or the standalone install script? See [Installation options](#installation-options).
 
@@ -156,6 +156,14 @@ agent-memory drop <session-id>                                     # discard a s
 agent-memory list --repo github.com/owner/name                     # list approved memories (--team, --org, --since, --server)
 agent-memory list --team platform --since 2026-11-01T00:00:00+00:00
 agent-memory list --org acme --since 2026-11-01T00:00:00+00:00
+```
+
+### Local server & diagnostics
+
+```sh
+agent-memory setup --status                                        # check local Docker server state (--logs, --stop)
+agent-memory identity                                              # show or set ~/.config/agent-memory/identity
+agent-memory doctor                                                # read-only check of servers, identity, hooks, MCP, and queues
 agent-memory uninstall                                             # remove editor hooks and MCP entries added by this tool
 ```
 
@@ -181,7 +189,7 @@ agent-memory sync --resolve <item> drop                            # 409 conflic
 <details>
 <summary><strong>Details: review behavior, outbox conflict handling, git hooks, and reindexing</strong></summary>
 
-- **Review queue, triage & identity:** On the review page, **Queue** shows sessions whose modified files landed on the default branch plus pinned items; **All inbox** shows the rest (including read-only Q&A sessions marked `No files touched`) with reasons and pin controls. Over five bundles, an index lists them with checkboxes for safe bulk **Reject** and `j`/`k` move between cards; quick-clear buttons also bulk-reject stale (>7d) or hidden bundles (and `agent-memory prune` does the same from the CLI, batching git commit rejections to the server or `outbox/` so `land` won't re-offer them, whereas `drop` deletes locally). **Approve** stays strictly one-by-one: session notes start blank with optional buttons to copy the selected commit message or last agent message for editing. Approve requires a remote repo id (from `origin` or `repo` in `.agent-memory.toml`), and a `change` note requires the commit(s) it explains. With auth off (local setup), `org`, `team`, and `person` come from the form or `~/.config/agent-memory/identity`; with auth on, your token sets `person` and `/v1/whoami` supplies allowed orgs and teams. When a repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them; git bundles and commit-backed memories always go to the home server.
+- **Review queue, triage & identity:** On the review page, **Queue** shows sessions whose modified files landed on the default branch plus pinned items; **All inbox** shows the rest (including read-only Q&A sessions marked `No files touched`) with reasons and pin controls. Over five bundles, an index lists them with checkboxes for safe bulk **Reject** and `j`/`k` move between cards; quick-clear buttons also bulk-reject stale (>7d) or hidden bundles (and `agent-memory prune` does the same from the CLI, batching git commit rejections to the server or `outbox/` so `land` won't re-offer them, whereas `drop` deletes locally). **Approve** stays strictly one-by-one: session notes start blank with optional buttons to copy the selected commit message or last agent message for editing. Approve requires a remote repo id (from `origin` or `repo` in `.agent-memory.toml`), and a `change` note requires the commit(s) it explains. With auth off (local setup), `org`, `team`, and `person` come from the form or `~/.config/agent-memory/identity` (manage with `agent-memory identity`); with auth on, your token sets `person` and `/v1/whoami` supplies allowed orgs and teams. When a repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them; git bundles and commit-backed memories always go to the home server.
 - **Server responses on Approve:**
   - `201` (or `200` for an identical resend): stored and inbox bundle deleted.
   - Unreachable or `5xx`: queued in `outbox/` and inbox bundle deleted.
@@ -224,7 +232,7 @@ agent-memory setup                                  # starts server + Qdrant, wr
 agent-memory install                                # asks before adding hooks for Cursor, Claude Code, Codex, and Pi
 ```
 
-`agent-memory setup` writes the release's `compose.yaml` to `~/.local/share/agent-memory/server/` (`--dir` overrides), pulls `ghcr.io/roune/agent-memory-server` and Qdrant, starts them on loopback (`127.0.0.1:8765`, local auth off), waits for `/v1/health`, and creates `~/.config/agent-memory/servers.toml` if none exists. After upgrading the CLI, run `agent-memory setup` again to upgrade the server while keeping your data.
+`agent-memory setup` writes the release's `compose.yaml` to `~/.local/share/agent-memory/server/` (`--dir` overrides), pulls `ghcr.io/roune/agent-memory-server` and Qdrant, starts them on loopback (`127.0.0.1:8765`, local auth off), waits for `/v1/health`, creates `~/.config/agent-memory/servers.toml` if none exists, and offers solo identity defaults and MCP wiring in a terminal (`--no-input` skips prompts). Manage the local containers with `agent-memory setup --status`, `--logs`, and `--stop`, and run `agent-memory setup` again after upgrading the CLI to upgrade the server while keeping your data.
 
 <details>
 <summary><strong>More install methods, hook flags, clone development, and local state paths</strong></summary>

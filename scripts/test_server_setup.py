@@ -263,10 +263,57 @@ class FirstRunTest(SetupCase):
 
     def test_the_final_message_names_the_logs_and_stop_commands(self):
         out = self.succeed()
-        self.assertIn(f"docker compose -p agent-memory-server -f {self.folder / 'compose.yaml'} --project-directory {self.folder} logs", out)
-        self.assertIn(f"docker compose -p agent-memory-server -f {self.folder / 'compose.yaml'} --project-directory {self.folder} down", out)
+        self.assertIn("agent-memory setup --status", out)
+        self.assertIn("agent-memory setup --logs", out)
+        self.assertIn("agent-memory setup --stop", out)
+        self.assertIn("agent-memory doctor", out)
         self.assertIn("agent-memory install", out)
         self.assertNotIn("down -v", out)
+
+    def test_lifecycle_status_stop_and_logs(self):
+        # Set up first so compose.yaml and data/ exist.
+        self.succeed()
+        (self.folder / "data" / "server" / "memories.sqlite").write_text("keep", encoding="utf-8")
+        # --status while running and healthy -> exit 0.
+        self.docker.answers["ls"] = Ran(
+            0,
+            json.dumps([{"Name": "agent-memory-server", "Status": "running(2)", "ConfigFiles": str(self.folder / "compose.yaml")}]),
+            "",
+        )
+        code, out, _ = self.setup(status=True)
+        self.assertEqual(code, 0)
+        self.assertIn("state:   running", out)
+        self.assertIn("health:  ok", out)
+        # --logs calls docker compose logs --tail N [-f].
+        self.docker.answers["logs"] = Ran(0, "server | ready\n", "")
+        code, out, _ = self.setup(logs=True, tail=25, follow=True)
+        self.assertEqual(code, 0)
+        self.assertIn("server | ready", out)
+        self.assertEqual(self.docker.calls[-1][-4:], ["logs", "--tail", "25", "-f"])
+        # --stop runs `docker compose down` without -v and preserves data/.
+        code, out, _ = self.setup(stop=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.docker.calls[-1][-1], "down")
+        self.assertNotIn("-v", self.docker.calls[-1])
+        self.assertEqual((self.folder / "data" / "server" / "memories.sqlite").read_text(encoding="utf-8"), "keep")
+        # --status when stopped -> exit 1; if another server answers on the port, say so.
+        self.docker.answers["ls"] = Ran(0, "[]", "")
+        self.answer = {"status": "ok", "version": PINNED}
+        code, out, _ = self.setup(status=True)
+        self.assertEqual(code, 1)
+        self.assertIn("another server answers", out)
+        # --tail 0 is preserved, negative --tail is rejected, and --follow/--tail without --logs are rejected.
+        code, _out, _ = self.setup(logs=True, tail=0)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.docker.calls[-1][-2:], ["--tail", "0"])
+        self.assertIn("0 or greater", self.refuse(logs=True, tail=-1))
+        self.assertIn("only go with --logs", self.refuse(follow=True))
+        self.assertIn("only go with --logs", self.refuse(tail=10))
+        self.assertIn("doesn't go with", self.refuse(status=True, port=8766))
+        # Unrecorded --name with --status reports not set up cleanly (no "--port required" error).
+        code, out, _ = self.setup(status=True, name="ghost")
+        self.assertEqual(code, 1)
+        self.assertIn("not set up", out)
 
     def test_an_empty_compose_ls_means_no_project_runs(self):
         self.docker.answers["ls"] = Ran(0, "", "")
@@ -662,27 +709,59 @@ class EditorOfferTest(SetupCase):
         self.assertIn("agent-memory connect --editor cursor,claude-code", out)
         self.assertNotIn("pi", out.split("connect --editor", 1)[1].splitlines()[0])
 
-    def test_in_a_terminal_no_runs_nothing(self):
+    def test_in_a_terminal_delegates_directly_to_connect_for_one_prompt(self):
         self.deps.interactive = lambda: True
-        self.answers = ["n"]
-        self.succeed()
-        self.assertEqual(self.asked, ["Add MCP to cursor, claude-code? [y/N] "])
-        self.assertEqual(self.connected, [])
-
-    def test_enter_and_eof_mean_no(self):
-        self.deps.interactive = lambda: True
-        self.answers = [""]
-        self.succeed()
-        self.answers = []
-        self.succeed()
-        self.assertEqual(len(self.asked), 2)
-        self.assertEqual(self.connected, [])
-
-    def test_yes_connects_the_editors_found_minus_pi(self):
-        self.deps.interactive = lambda: True
-        self.answers = ["y"]
-        self.succeed()
+        out = self.succeed()
+        # No double prompt: setup doesn't pre-ask before connect --editor shows its diff and asks once.
+        self.assertEqual(self.asked, [])
         self.assertEqual(self.connected, [["cursor", "claude-code"]])
+        # Since connect wrote the entries, next steps doesn't repeat the connect --editor command.
+        self.assertNotIn("agent-memory connect --editor", out)
+
+    def test_declining_inside_connect_keeps_connect_command_in_next_steps(self):
+        self.deps.interactive = lambda: True
+        self.deps.connect_editors = lambda tools: (self.connected.append(list(tools)), {"code": 0, "written": False})[1]
+        out = self.succeed()
+        self.assertEqual(self.connected, [["cursor", "claude-code"]])
+        self.assertIn("agent-memory connect --editor cursor,claude-code", out)
+
+    def test_ephemeral_uvx_run_skips_mcp_offer_without_failing_setup(self):
+        self.deps.interactive = lambda: True
+        self.deps.is_lasting = lambda: False
+        out = self.succeed()
+        self.assertEqual(self.connected, [])
+        self.assertIn("Skipped MCP setup", out)
+        self.assertIn("agent-memory connect --editor cursor,claude-code", out)
+
+    def test_already_connected_editors_are_not_reprompted_on_upgrade_rerun(self):
+        self.deps.interactive = lambda: True
+        self.deps.editor_connected = lambda tool: tool in {"cursor", "claude-code"}
+        out = self.succeed()
+        self.assertEqual(self.connected, [])
+        self.assertIn("already connected", out)
+        self.assertNotIn("agent-memory connect --editor", out)
+
+    def test_interactive_pull_streams_when_stream_runner_is_provided(self):
+        streamed = []
+
+        def fake_stream(argv, env=None):
+            streamed.append(list(argv))
+            return Ran(0, "", "")
+
+        self.deps.interactive = lambda: True
+        self.deps.stream = fake_stream
+        self.succeed(no_input=True)
+        self.assertEqual(len(streamed), 1)
+        self.assertEqual(streamed[0][-1], "pull")
+        self.assertNotIn("pull", self.docker.kinds())
+
+    def test_non_interactive_pull_uses_captured_runner(self):
+        streamed = []
+        self.deps.interactive = lambda: False
+        self.deps.stream = lambda argv, env=None: (streamed.append(list(argv)), Ran(0, "", ""))[1]
+        self.succeed()
+        self.assertEqual(streamed, [])
+        self.assertIn("pull", self.docker.kinds())
 
     def test_no_input_never_asks(self):
         self.deps.interactive = lambda: True
@@ -802,9 +881,7 @@ class EditorFilesTest(SetupCase):
         self.deps.interactive = lambda: True
         with mock.patch.object(agent_memory.runtime, "HOME", self.home):
             self.deps.present_tools = agent_memory.present_tools
-            for answer in ("y", "n", ""):
-                self.answers = [answer]
-                self.succeed()
+            self.succeed()
         self.assertEqual(state(), before)
         self.assertEqual(self.connected, [["cursor", "claude-code", "codex"]])
         self.assertFalse((self.home / ".codex" / "config.toml").exists())
@@ -813,10 +890,19 @@ class EditorFilesTest(SetupCase):
 class WiringTest(SetupCase):
     """The thin subcommand in agent_memory.py."""
 
-    def test_a_yes_runs_connect_editor_for_those_tools_which_asks_again(self):
+    def test_connect_found_editors_runs_connect_editor_for_those_tools_with_prompt(self):
         seen = []
-        with mock.patch.object(agent_memory.commands.routing, "connect_editors", lambda args: seen.append(args) or 0):
-            self.assertEqual(agent_memory.connect_found_editors(["claude-code", "cursor"]), 0)
+
+        def fake_connect(args):
+            seen.append(args)
+            args._written = True
+            return 0
+
+        with mock.patch.object(agent_memory.commands.routing, "connect_editors", fake_connect):
+            self.assertEqual(
+                agent_memory.connect_found_editors(["claude-code", "cursor"]),
+                {"code": 0, "written": True},
+            )
         (args,) = seen
         self.assertEqual(args.editor, "claude-code,cursor")
         self.assertFalse(args.yes)
@@ -884,7 +970,8 @@ class NamedServerTest(SetupCase):
         self.assertEqual(self.record(), {"dir.globex": str(self.named), "port.globex": "8766"})
         self.assertIn("The agent-memory server globex is ready at http://127.0.0.1:8766", out)
         self.assertIn("agent-memory setup --name globex again", out)
-        self.assertIn("docker compose -p agent-memory-server-globex", out)
+        self.assertIn("agent-memory setup --name globex --logs", out)
+        self.assertIn("agent-memory setup --name globex --stop", out)
 
     def routing(self):
         return server_setup.server_client.read_routing()
