@@ -339,6 +339,7 @@ def connect_editors(args):
         answer = input("Write these entries? [y/N] ").strip().lower()
         if answer not in {"y", "yes"}:
             print("editor configs left unchanged; no token was minted")
+            args._written = False
             return 0
 
     move_config()
@@ -671,7 +672,10 @@ def route_show(args):
 
 
 def connect_found_editors(tools):
-    """connect --editor for these tools, as setup's offer runs it: connect shows its diff and asks again."""
-    return connect_editors(
-        argparse.Namespace(editor=",".join(tools), url="", token_stdin=False, mode=None, repo="", print=False, yes=False)
+    """connect --editor for these tools, as setup's offer runs it: prints the exact plan and asks once."""
+    args = argparse.Namespace(
+        editor=",".join(tools), url="", token_stdin=False, mode=None, repo="", print=False, yes=False
     )
+    args._written = True
+    code = connect_editors(args)
+    return {"code": code or 0, "written": bool(args._written) and (code or 0) == 0}

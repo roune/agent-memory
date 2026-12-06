@@ -92,6 +92,15 @@ def run_docker(argv, env=None):
     return Ran(done.returncode, done.stdout, done.stderr)
 
 
+def run_docker_stream(argv, env=None):
+    """Interactive runner: inherits stdout/stderr so `docker compose pull` and `logs` stream live."""
+    try:
+        done = subprocess.run(argv, env=env)
+    except OSError as error:
+        return Ran(127, "", str(error))
+    return Ran(done.returncode, "", "")
+
+
 def health_ok(url=URL):
     """True when url's /v1/health answers with JSON."""
     try:
@@ -132,6 +141,7 @@ class Deps:
 
     version: str
     run: Callable = run_docker
+    stream: Callable = None
     which: Callable = shutil.which
     health: Callable = health_ok
     health_answer: Callable = fetch_health
@@ -687,7 +697,10 @@ def start(instance, deps):
     folder = instance.folder
     image = server_image(folder)
     deps.out(f"Pulling {image} and Qdrant. The first pull can take a few minutes.")
-    pulled = compose(instance, deps, "pull")
+    if deps.stream is not None and deps.interactive():
+        pulled = deps.stream(compose_argv(instance, "pull"), env=compose_env(instance))
+    else:
+        pulled = compose(instance, deps, "pull")
     if pulled.returncode != 0:
         show_output(pulled, deps)
         raise SetupFailed(
@@ -917,37 +930,43 @@ def offer_identity(options, deps):
 
 
 def offer_editors(found, cli, options, deps):
-    """Ask once whether to add MCP to the editors found. Returns connect's exit code, or 0 when nothing ran."""
+    """Offer to add MCP to the editors found through connect --editor (one confirmation prompt).
+
+    Returns (exit_code, written): exit_code is 0 on success/skip/decline, non-zero on failure;
+    written is True when editor files were actually updated so next_steps can omit the repeat line.
+    """
     if not found:
-        return 0
+        return 0, False
     if not cli.this_server:
         deps.out(f"Setup doesn't offer to add MCP to your editors, because {cli.why_not}.")
-        return 0
+        return 0, False
     if options.no_input or not deps.interactive():
-        return 0
+        return 0, False
+    # connect --editor prints the exact file paths and read-token plan and asks once before writing.
+    deps.out("")
+    deps.out(f"Found MCP-capable editors: {', '.join(found)}.")
     try:
-        answer = deps.ask(f"Add MCP to {', '.join(found)}? [y/N] ").strip().lower()
-    except EOFError:
-        answer = ""
-    if answer not in {"y", "yes"}:
-        return 0
-    # connect --editor shows what it will write, and asks again.
-    try:
-        code = deps.connect_editors(found)
+        result = deps.connect_editors(found)
     except SystemExit as error:
         if isinstance(error.code, str):
             deps.err(error.code)
-            return 1
-        code = error.code
-    return code or 0
+            return 1, False
+        return (error.code or 0), False
+    if isinstance(result, dict):
+        code = result.get("code") or 0
+        written = bool(result.get("written")) and code == 0
+        return code, written
+    code = result or 0
+    return code, code == 0
 
 
-def next_steps(instance, found, deps):
+def next_steps(instance, found, deps, *, editors_connected=False):
     compose = shlex.join(compose_argv(instance))
     deps.out("")
     deps.out("Next steps:")
     deps.out("  agent-memory install    # capture hooks for your editors, after a yes")
-    deps.out(f"  agent-memory connect --editor {','.join(found) or 'claude-code,cursor,codex'}    # the read-only MCP tools")
+    if not editors_connected:
+        deps.out(f"  agent-memory connect --editor {','.join(found) or 'claude-code,cursor,codex'}    # the read-only MCP tools")
     deps.out("")
     deps.out(f"Logs:    {compose} logs")
     deps.out(f"Stop:    {compose} down")
@@ -1038,8 +1057,8 @@ def setup(options, deps):
     if not instance.name and cli.this_server:
         offer_identity(options, deps)
     tools = [tool for tool in deps.present_tools() if tool not in editors.NO_MCP]
-    code = offer_editors(tools, cli, options, deps)
-    next_steps(instance, tools, deps)
+    code, editors_connected = offer_editors(tools, cli, options, deps)
+    next_steps(instance, tools, deps, editors_connected=editors_connected)
     if cli.failed:
         raise SetupFailed(cli.failed)
     if code:

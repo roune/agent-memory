@@ -662,27 +662,43 @@ class EditorOfferTest(SetupCase):
         self.assertIn("agent-memory connect --editor cursor,claude-code", out)
         self.assertNotIn("pi", out.split("connect --editor", 1)[1].splitlines()[0])
 
-    def test_in_a_terminal_no_runs_nothing(self):
+    def test_in_a_terminal_delegates_directly_to_connect_for_one_prompt(self):
         self.deps.interactive = lambda: True
-        self.answers = ["n"]
-        self.succeed()
-        self.assertEqual(self.asked, ["Add MCP to cursor, claude-code? [y/N] "])
-        self.assertEqual(self.connected, [])
-
-    def test_enter_and_eof_mean_no(self):
-        self.deps.interactive = lambda: True
-        self.answers = [""]
-        self.succeed()
-        self.answers = []
-        self.succeed()
-        self.assertEqual(len(self.asked), 2)
-        self.assertEqual(self.connected, [])
-
-    def test_yes_connects_the_editors_found_minus_pi(self):
-        self.deps.interactive = lambda: True
-        self.answers = ["y"]
-        self.succeed()
+        out = self.succeed()
+        # No double prompt: setup doesn't pre-ask before connect --editor shows its diff and asks once.
+        self.assertEqual(self.asked, [])
         self.assertEqual(self.connected, [["cursor", "claude-code"]])
+        # Since connect wrote the entries, next steps doesn't repeat the connect --editor command.
+        self.assertNotIn("agent-memory connect --editor", out)
+
+    def test_declining_inside_connect_keeps_connect_command_in_next_steps(self):
+        self.deps.interactive = lambda: True
+        self.deps.connect_editors = lambda tools: (self.connected.append(list(tools)), {"code": 0, "written": False})[1]
+        out = self.succeed()
+        self.assertEqual(self.connected, [["cursor", "claude-code"]])
+        self.assertIn("agent-memory connect --editor cursor,claude-code", out)
+
+    def test_interactive_pull_streams_when_stream_runner_is_provided(self):
+        streamed = []
+
+        def fake_stream(argv, env=None):
+            streamed.append(list(argv))
+            return Ran(0, "", "")
+
+        self.deps.interactive = lambda: True
+        self.deps.stream = fake_stream
+        self.succeed(no_input=True)
+        self.assertEqual(len(streamed), 1)
+        self.assertEqual(streamed[0][-1], "pull")
+        self.assertNotIn("pull", self.docker.kinds())
+
+    def test_non_interactive_pull_uses_captured_runner(self):
+        streamed = []
+        self.deps.interactive = lambda: False
+        self.deps.stream = lambda argv, env=None: (streamed.append(list(argv)), Ran(0, "", ""))[1]
+        self.succeed()
+        self.assertEqual(streamed, [])
+        self.assertIn("pull", self.docker.kinds())
 
     def test_no_input_never_asks(self):
         self.deps.interactive = lambda: True
@@ -802,9 +818,7 @@ class EditorFilesTest(SetupCase):
         self.deps.interactive = lambda: True
         with mock.patch.object(agent_memory.runtime, "HOME", self.home):
             self.deps.present_tools = agent_memory.present_tools
-            for answer in ("y", "n", ""):
-                self.answers = [answer]
-                self.succeed()
+            self.succeed()
         self.assertEqual(state(), before)
         self.assertEqual(self.connected, [["cursor", "claude-code", "codex"]])
         self.assertFalse((self.home / ".codex" / "config.toml").exists())
@@ -813,10 +827,13 @@ class EditorFilesTest(SetupCase):
 class WiringTest(SetupCase):
     """The thin subcommand in agent_memory.py."""
 
-    def test_a_yes_runs_connect_editor_for_those_tools_which_asks_again(self):
+    def test_connect_found_editors_runs_connect_editor_for_those_tools_with_prompt(self):
         seen = []
         with mock.patch.object(agent_memory.commands.routing, "connect_editors", lambda args: seen.append(args) or 0):
-            self.assertEqual(agent_memory.connect_found_editors(["claude-code", "cursor"]), 0)
+            self.assertEqual(
+                agent_memory.connect_found_editors(["claude-code", "cursor"]),
+                {"code": 0, "written": True},
+            )
         (args,) = seen
         self.assertEqual(args.editor, "claude-code,cursor")
         self.assertFalse(args.yes)

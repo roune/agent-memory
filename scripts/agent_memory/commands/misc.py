@@ -76,6 +76,7 @@ def setup_cmd(args):
 
     deps = server_setup.Deps(
         version=runtime.cli_version(),
+        stream=server_setup.run_docker_stream,
         present_tools=editor_hooks.present_tools,
         connect_editors=routing.connect_found_editors,
         read_identity=repo.read_identity,
