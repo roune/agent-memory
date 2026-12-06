@@ -147,9 +147,12 @@ See [docs/server.md](docs/server.md) for API routes, authentication, browser rul
 
 ```sh
 agent-memory review                                                # open the review page (or focus it if already running)
+agent-memory inbox                                                 # list local inbox bundles with Queue/Hidden counts
+agent-memory prune --older-than 7d --dry-run                       # preview bulk-rejecting stale bundles (pass --yes to run)
+agent-memory prune --unlanded                                      # bulk-reject bundles hidden from Queue (prompts first)
 agent-memory note --session-id my-note --kind learning --domain code --text "what to keep"
 agent-memory keep <session-id>                                     # pin a captured session into the default Queue
-agent-memory drop <session-id>                                     # discard a bundle from the inbox
+agent-memory drop <session-id>                                     # discard a single bundle locally from the inbox
 agent-memory list --repo github.com/owner/name                     # list approved memories (--team, --org, --since, --server)
 agent-memory list --team platform --since 2026-11-01T00:00:00+00:00
 agent-memory list --org acme --since 2026-11-01T00:00:00+00:00
@@ -186,7 +189,7 @@ agent-memory sync --resolve <item> drop                            # 409 conflic
 <details>
 <summary><strong>Details: review behavior, outbox conflict handling, git hooks, and reindexing</strong></summary>
 
-- **Review queue & identity:** On the review page, **Queue** shows sessions whose work is on the default branch plus pinned items; **All inbox** shows the rest with reasons and pin controls. Over five bundles, an index lists them and `j`/`k` move between them (only the buttons approve or reject). Approve requires a remote repo id (from `origin` or `repo` in `.agent-memory.toml`), and a `change` note requires the commit(s) it explains. With auth off (local setup), `org`, `team`, and `person` come from the form or `~/.config/agent-memory/identity` (manage with `agent-memory identity`); with auth on, your token sets `person` and `/v1/whoami` supplies allowed orgs and teams. When a repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them; git bundles and commit-backed memories always go to the home server.
+- **Review queue, triage & identity:** On the review page, **Queue** shows sessions whose modified files landed on the default branch plus pinned items; **All inbox** shows the rest (including read-only Q&A sessions marked `No files touched`) with reasons and pin controls. Over five bundles, an index lists them with checkboxes for safe bulk **Reject** and `j`/`k` move between cards; quick-clear buttons also bulk-reject stale (>7d) or hidden bundles (and `agent-memory prune` does the same from the CLI, batching git commit rejections to the server or `outbox/` so `land` won't re-offer them, whereas `drop` deletes locally). **Approve** stays strictly one-by-one: session notes start blank with optional buttons to copy the selected commit message or last agent message for editing. Approve requires a remote repo id (from `origin` or `repo` in `.agent-memory.toml`), and a `change` note requires the commit(s) it explains. With auth off (local setup), `org`, `team`, and `person` come from the form or `~/.config/agent-memory/identity` (manage with `agent-memory identity`); with auth on, your token sets `person` and `/v1/whoami` supplies allowed orgs and teams. When a repo's route reads other servers (`agent-memory route set … --read`), a session or `note` bundle gets a **Send to** choice among them; git bundles and commit-backed memories always go to the home server.
 - **Server responses on Approve:**
   - `201` (or `200` for an identical resend): stored and inbox bundle deleted.
   - Unreachable or `5xx`: queued in `outbox/` and inbox bundle deleted.

@@ -4,12 +4,17 @@ Layer 2 of the agent_memory package: depends only on stdlib and Layer 1
 (runtime, repo).
 """
 
+import fnmatch
 import json
+import re
 import shlex
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent_memory import runtime
+from agent_memory import repo, runtime
+
+_DURATION_RE = re.compile(r"^(\d+)([hd])$", re.IGNORECASE)
 
 
 def bundles():
@@ -81,7 +86,7 @@ def candidate_commits(bundle):
         return []
     since = bundle.get("started_at") or ""
     paths = (bundle.get("git") or {}).get("paths") or []
-    command = ["git", "log", "--all", "-n", "20", "--pretty=format:%H\t%s"]
+    command = ["git", "log", "--all", "-n", "20", "--pretty=format:%H%x1f%s%x1f%B%x1e"]
     if since:
         command.extend(["--since", since])
     if paths:
@@ -90,19 +95,29 @@ def candidate_commits(bundle):
     listing = runtime.run(command, repo_path)
     commits = []
     seen = set()
-    for line in listing.splitlines():
-        if "\t" not in line:
+    for record in listing.split("\x1e"):
+        record = record.strip("\n\r")
+        if "\x1f" not in record:
             continue
-        sha, subject = line.split("\t", 1)
-        if sha in seen:
+        parts = record.split("\x1f", 2)
+        if len(parts) < 2:
+            continue
+        sha = parts[0].strip()
+        subject = parts[1].strip()
+        body = parts[2].strip() if len(parts) > 2 else subject
+        if not sha or sha in seen:
             continue
         seen.add(sha)
-        commits.append({"sha": sha, "subject": subject})
+        commits.append({"sha": sha, "subject": subject, "body": body})
     return commits
 
 
 def landed(bundle, branches=None):
     """Commits on the repo's default branch since the session started, touching its paths.
+
+    Sessions that never modified any file (paths == []) stay out of the default
+    queue unless pinned, so read-only Q&A sessions aren't promoted by later
+    unrelated commits.
 
     `git log <branch>` lists only commits reachable from the branch, so each one
     is on it; no per-commit ancestry check is needed. branches caches
@@ -111,17 +126,16 @@ def landed(bundle, branches=None):
     repo_path = bundle.get("repo") or ""
     if not repo_path or not Path(repo_path).is_dir():
         return []
+    paths = (bundle.get("git") or {}).get("paths") or []
+    if not paths:
+        return []
     if branches is None:
         branches = {}
     if repo_path not in branches:
         branches[repo_path] = default_branch(repo_path)
     branch = branches[repo_path]
     since = bundle.get("started_at") or ""
-    paths = (bundle.get("git") or {}).get("paths") or []
-    command = ["git", "log", branch, "--since", since, "--pretty=format:%H\t%s"]
-    if paths:
-        command.append("--")
-        command.extend(paths)
+    command = ["git", "log", branch, "--since", since, "--pretty=format:%H\t%s", "--", *paths]
     listing = runtime.run(command, repo_path)
     commits = []
     for line in listing.splitlines():
@@ -168,6 +182,13 @@ def hidden_reason(bundle, branches):
             label="Repo folder missing",
             why=f"{repo or 'Its repo'} isn't on this machine, so the queue can't see whether its work landed.",
         )
+    paths = (bundle.get("git") or {}).get("paths") or []
+    if not paths:
+        return dict(
+            keep,
+            label="No files touched",
+            why="This session didn't modify any files, so the queue hides it.",
+        )
     # default_branch names the remote-tracking ref, origin/main: the badge says main.
     branch = branches.get(repo) or default_branch(repo)
     if branch.startswith("origin/"):
@@ -192,3 +213,87 @@ def drop(args):
     folder = runtime.session_dir(bundle["tool"], bundle["session_id"])
     shutil.rmtree(folder)
     print(f"dropped {args.session_id}")
+
+
+def parse_duration(spec):
+    """Parse a positive duration like '7d' or '24h' into a timedelta, or raise ValueError."""
+    text = str(spec or "").strip()
+    match = _DURATION_RE.match(text)
+    if not match:
+        raise ValueError(f"duration must look like 7d or 24h, not {spec!r}")
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ValueError(f"duration must be greater than zero, not {spec!r}")
+    unit = match.group(2).lower()
+    try:
+        return timedelta(days=amount) if unit == "d" else timedelta(hours=amount)
+    except OverflowError:
+        raise ValueError(f"duration is too large: {spec!r}") from None
+
+
+def bundle_time(bundle):
+    """Best-effort UTC timestamp of a bundle (ended_at, else started_at), or None."""
+    raw = bundle.get("ended_at") or bundle.get("started_at") or ""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def bundle_remote_id(bundle, remotes=None):
+    """Normalized remote repo id for a bundle, from land metadata or local origin (cached per repo_path)."""
+    land_meta = bundle.get("land") if isinstance(bundle.get("land"), dict) else {}
+    remote = (land_meta.get("remote_repo") or "").strip()
+    if remote:
+        return remote
+    repo_path = str(bundle.get("repo") or "").strip()
+    if not repo_path:
+        return ""
+    if remotes is not None and repo_path in remotes:
+        return remotes[repo_path]
+    found = repo.git_remote_repo_id(repo_path) if Path(repo_path).is_dir() else ""
+    if remotes is not None:
+        remotes[repo_path] = found
+    return found
+
+
+def _repo_matches(bundle, pattern, remotes=None):
+    """Match pattern against normalized remote id (exact/glob/owner-name) or local repo path/name."""
+    needle = str(pattern or "").strip().lower()
+    if not needle:
+        return True
+    remote = bundle_remote_id(bundle, remotes=remotes).lower()
+    local = str(bundle.get("repo") or "").strip().lower()
+    short_remote = remote.split("/", 1)[1] if "/" in remote else remote
+    local_name = Path(local).name if local else ""
+    candidates = [value for value in (remote, short_remote, local, local_name) if value]
+    if any(ch in needle for ch in "*?["):
+        return any(fnmatch.fnmatchcase(value, needle) for value in candidates)
+    return needle in candidates
+
+
+def filter_bundles(items, *, older_than=None, repo_filter=None, tool=None, unlanded_only=False, now=None, remotes=None):
+    """Filter offered bundles by age, repo, tool, and hidden/unlanded state."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    cache = {} if remotes is None else remotes
+    kept = []
+    for item in items:
+        if unlanded_only and not item.get("hidden"):
+            continue
+        if tool and (item.get("tool") or "") != tool:
+            continue
+        if older_than is not None:
+            when = bundle_time(item)
+            if when is None or (moment - when) < older_than:
+                continue
+        if repo_filter and not _repo_matches(item, repo_filter, remotes=cache):
+            continue
+        kept.append(item)
+    return kept
