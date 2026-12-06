@@ -220,6 +220,60 @@ def reject_bundle(bundle):
     return status
 
 
+def reject_bundles(bundles):
+    """Reject many bundles at once, batching git commit rejections per (server, repo).
+
+    Git bundles whose server refuses (4xx) or isn't configured are kept intact and
+    reported in `failed`. Session and note bundles delete locally without a server.
+    Returns {"rejected": int, "queued": int, "failed": [(bundle, reason), ...]}.
+    """
+    rejected = 0
+    queued = 0
+    failed = []
+    git_groups = {}  # (url, remote_id) -> {"bundles": [...], "shas": [...]}
+    local_only = []
+
+    for bundle in bundles:
+        land = bundle.get("land") or {}
+        shas = [str(c.get("sha") or "") for c in land.get("commits") or [] if isinstance(c, dict)]
+        shas = [sha for sha in shas if memory_rules.is_sha(sha)]
+        if bundle.get("tool") == "git" and shas:
+            remote_id = (land.get("remote_repo") or "").strip() or repo.git_remote_repo_id(str(bundle.get("repo") or ""))
+            if not remote_id:
+                failed.append((bundle, "remote repo id is required (origin URL or .agent-memory.toml repo=)"))
+                continue
+            try:
+                url, _ = server_for(remote_id)
+            except (server_client.ConfigError, ValueError, OSError) as error:
+                failed.append((bundle, str(error)))
+                continue
+            group = git_groups.setdefault((url, remote_id), {"bundles": [], "shas": []})
+            group["bundles"].append(bundle)
+            group["shas"].extend(shas)
+        else:
+            local_only.append(bundle)
+
+    for (url, remote_id), group in git_groups.items():
+        shas = list(dict.fromkeys(group["shas"]))
+        try:
+            status, _ = deliver(url, "rejection", {"repo": remote_id, "shas": shas})
+        except (Refused, server_client.ConfigError, ValueError, OSError) as error:
+            for bundle in group["bundles"]:
+                failed.append((bundle, str(error)))
+            continue
+        for bundle in group["bundles"]:
+            shutil.rmtree(runtime.session_dir(bundle["tool"], bundle["session_id"]), ignore_errors=True)
+            rejected += 1
+            if status == "queued":
+                queued += 1
+
+    for bundle in local_only:
+        shutil.rmtree(runtime.session_dir(bundle["tool"], bundle["session_id"]), ignore_errors=True)
+        rejected += 1
+
+    return {"rejected": rejected, "queued": queued, "failed": failed}
+
+
 def describe_caller(who):
     if who.get("auth") == "off":
         return "auth is off, so identity comes from ~/.config/agent-memory/identity"

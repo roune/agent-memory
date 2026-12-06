@@ -4,12 +4,17 @@ Layer 2 of the agent_memory package: depends only on stdlib and Layer 1
 (runtime, repo).
 """
 
+import fnmatch
 import json
+import re
 import shlex
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent_memory import runtime
+from agent_memory import repo, runtime
+
+_DURATION_RE = re.compile(r"^(\d+)([hd])$", re.IGNORECASE)
 
 
 def bundles():
@@ -202,3 +207,78 @@ def drop(args):
     folder = runtime.session_dir(bundle["tool"], bundle["session_id"])
     shutil.rmtree(folder)
     print(f"dropped {args.session_id}")
+
+
+def parse_duration(spec):
+    """Parse a positive duration like '7d' or '24h' into a timedelta, or raise ValueError."""
+    text = str(spec or "").strip()
+    match = _DURATION_RE.match(text)
+    if not match:
+        raise ValueError(f"duration must look like 7d or 24h, not {spec!r}")
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ValueError(f"duration must be greater than zero, not {spec!r}")
+    unit = match.group(2).lower()
+    return timedelta(days=amount) if unit == "d" else timedelta(hours=amount)
+
+
+def bundle_time(bundle):
+    """Best-effort UTC timestamp of a bundle (ended_at, else started_at), or None."""
+    raw = bundle.get("ended_at") or bundle.get("started_at") or ""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def bundle_remote_id(bundle):
+    """Normalized remote repo id for a bundle, from land metadata or local origin."""
+    land_meta = bundle.get("land") if isinstance(bundle.get("land"), dict) else {}
+    remote = (land_meta.get("remote_repo") or "").strip()
+    if remote:
+        return remote
+    repo_path = str(bundle.get("repo") or "").strip()
+    if repo_path and Path(repo_path).is_dir():
+        return repo.git_remote_repo_id(repo_path)
+    return ""
+
+
+def _repo_matches(bundle, pattern):
+    """Match pattern against normalized remote id (exact/glob/owner-name) or local repo path/name."""
+    needle = str(pattern or "").strip().lower()
+    if not needle:
+        return True
+    remote = bundle_remote_id(bundle).lower()
+    local = str(bundle.get("repo") or "").strip().lower()
+    short_remote = remote.split("/", 1)[1] if "/" in remote else remote
+    local_name = Path(local).name if local else ""
+    candidates = [value for value in (remote, short_remote, local, local_name) if value]
+    if any(ch in needle for ch in "*?["):
+        return any(fnmatch.fnmatchcase(value, needle) for value in candidates)
+    return needle in candidates
+
+
+def filter_bundles(items, *, older_than=None, repo_filter=None, tool=None, unlanded_only=False, now=None):
+    """Filter offered bundles by age, repo, tool, and hidden/unlanded state."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    kept = []
+    for item in items:
+        if unlanded_only and not item.get("hidden"):
+            continue
+        if tool and (item.get("tool") or "") != tool:
+            continue
+        if older_than is not None:
+            when = bundle_time(item)
+            if when is None or (moment - when) < older_than:
+                continue
+        if repo_filter and not _repo_matches(item, repo_filter):
+            continue
+        kept.append(item)
+    return kept
