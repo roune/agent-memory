@@ -14,10 +14,12 @@ Modules:
   hooks.git    git hook install/remove/repoint and Cursor hooksPath safety
   hooks.editors  HarnessSpec registry (Cursor, Claude Code, Codex, Pi), install/uninstall/config
   review_ui.view  review page server status, whoami cache, Send to choices, identity summary
+  review_ui.bundle  pure HTML rendering for each bundle card
   review_ui.render  pure HTML rendering for the review page
   review_ui.server  ReviewHandler on 127.0.0.1 and review.json lifecycle
   commands.land  `land` and `git-hook` orchestration
   commands.routing  `list`, `flush`, `sync`, `connect`, `server`, `route`
+  commands.triage  `inbox` and `prune` backlog triage
   commands.misc  `mcp`, `setup`, `migrate`
   cli          argparse setup and main()
 """
