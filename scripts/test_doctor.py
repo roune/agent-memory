@@ -125,7 +125,7 @@ class DoctorTest(unittest.TestCase):
                 return {"status": "ok", "version": agent_memory.cli_version()}
 
             def whoami(self):
-                raise server_client.ServerError("GET", self.url + "/v1/whoami", 401, {"error": "revoked"})
+                raise server_client.ServerError(401, "revoked", {"error": "revoked"}, url=self.url)
 
         with (
             mock.patch.object(server_client, "Client", BadAuthClient),
