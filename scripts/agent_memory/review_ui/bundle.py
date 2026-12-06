@@ -15,7 +15,7 @@ from pathlib import Path
 import memory_rules
 import server_client
 
-from agent_memory import approval, inbox, repo, runtime
+from agent_memory import approval, git_history, inbox, repo, runtime
 from agent_memory.review_ui import view
 
 
@@ -274,8 +274,10 @@ def render_source(item, commits, draft, land_meta):
         rows = []
         for commit in commits:
             checked = " checked" if commit["sha"] == default_sha else ""
+            cleaned = git_history.clean_message(commit.get("body") or commit.get("subject") or "")
             rows.append(
-                f'<li><label><input type="radio" name="commit" value="{html.escape(commit["sha"])}"{checked}>'
+                f'<li><label><input type="radio" name="commit" data-commit-text="{html.escape(cleaned)}"'
+                f' value="{html.escape(commit["sha"])}"{checked}>'
                 f'<code>{html.escape(commit["sha"][:10])}</code> {html.escape(commit.get("subject") or "")}</label></li>'
             )
         blocks.append(
@@ -296,16 +298,27 @@ def render_source(item, commits, draft, land_meta):
     return "\n".join(f"<div>{block}</div>" if not block.startswith("<div>") else block for block in blocks)
 
 
-def render_note(anchor, kind, draft, files_as):
+def render_note(anchor, kind, draft, files_as, *, show_commit_helper=False, show_message_helper=False):
     """The note Approve keeps: its label follows Kind, and "Files as" shows the id Approve writes."""
     text = draft.get("text") or ""
     # Rendered for every form, and hidden while the text is short. The
     # page script follows the textarea; without JS it shows the load state.
     hidden = "" if len(text) > LONG_TEXT_CHARS else " hidden"
+    helper_buttons = []
+    if show_commit_helper:
+        helper_buttons.append('<button type="button" class="draft-helper" data-fill-commit>Use commit message</button>')
+    if show_message_helper:
+        helper_buttons.append('<button type="button" class="draft-helper" data-fill-message>Copy last agent message</button>')
+    helpers = (
+        f'<div class="draft-helpers" data-draft-helpers hidden>{"".join(helper_buttons)}</div>\n'
+        if helper_buttons
+        else ""
+    )
     return (
         '<div class="note">\n'
         f'<header><label for="{anchor}-text" data-note-label>{NOTE_LABELS.get(kind, "Keep this text")}</label>'
         f'<span class="files">Files as <code data-files-as>{html.escape(files_as)}</code></span></header>\n'
+        f"{helpers}"
         f'<textarea id="{anchor}-text" name="text" data-long-chars="{LONG_TEXT_CHARS}">{html.escape(text)}</textarea>\n'
         "</div>\n"
         f'<p class="long" data-long-note aria-live="polite"{hidden}>This text is long. '
@@ -463,11 +476,27 @@ def render_bundle(item, status, include_all=False, next_anchor="", index=None):
     )
     if index is not None:
         # The long queue's index row, from what this bundle already worked out: no more git.
-        index.append({"anchor": anchor, "repo": repo_heading(remote, item.get("repo")), "kind": kind,
-                      "text": draft.get("text") or "", "when": item.get("ended_at") or ""})
+        snippet = (
+            draft.get("text")
+            or (commits[0].get("subject") if commits else "")
+            or item.get("last_assistant_message")
+            or ""
+        )
+        index.append({
+            "anchor": anchor,
+            "tool": item.get("tool") or "",
+            "session_id": item["session_id"],
+            "repo": repo_heading(remote, item.get("repo")),
+            "kind": kind,
+            "text": snippet,
+            "when": item.get("ended_at") or "",
+        })
     # The Approve form's first button is its default, which Enter in a text field clicks. Disabled, it
     # clicks nothing: only the footer's Approve approves, as a stray approve is hard to undo. For a Kind or
     # Domain segment Chrome passes over a disabled button, so review.js stops Enter there.
+    is_session = item.get("tool") not in ("git", approval.NOTE_TOOL)
+    show_commit_helper = is_session and bool(commits)
+    show_message_helper = is_session and bool((item.get("last_assistant_message") or "").strip())
     return f"""<article class="bundle" id="{anchor}" aria-labelledby="{anchor}-h">
 {render_header(item, anchor, remote)}
 <form id="approve-{anchor}" method="post" action="{form_action("/approve", include_all, next_anchor)}">
@@ -477,7 +506,7 @@ def render_bundle(item, status, include_all=False, next_anchor="", index=None):
 <div class="sheet">
 <div class="source">
 {render_source(item, commits, draft, land_meta)}
-{render_note(anchor, kind, draft, files_as)}
+{render_note(anchor, kind, draft, files_as, show_commit_helper=show_commit_helper, show_message_helper=show_message_helper)}
 </div>
 <div class="side">
 {segmented(anchor, "kind", "Kind", KIND_NAMES, kind, () if commits else ("change",), "" if commits else NO_CHANGE)}

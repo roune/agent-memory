@@ -253,6 +253,100 @@ class CaptureDatesTest(Base):
         self.assertEqual(module.transcript_times(path), (None, None))
         self.assertEqual(module.transcript_times(self.root / "missing.jsonl"), (None, None))
 
+    def test_paths_accumulate_across_stop_and_commit_before_session_end(self):
+        """A session that edits a file, gets captured on Stop, then commits before SessionEnd keeps its paths."""
+        transcript = self.root / "work.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-01T09:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-01T09:05:00Z"},
+            ],
+        )
+        payload = {"session_id": "s-accum", "cwd": str(self.repo), "transcript_path": str(transcript)}
+        (self.repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        first = self.capture("claude-code", "Stop", payload)
+        self.assertIn("feature.py", first["git"]["paths"])
+        # Now commit the file and also add a second file in the same commit; working tree is clean on SessionEnd.
+        (self.repo / "extra.py").write_text("y = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "feature.py", "extra.py"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add feature"], cwd=self.repo, check=True, capture_output=True)
+        ended = self.capture("claude-code", "SessionEnd", payload)
+        self.assertEqual(ended["git"]["status"], "")
+        self.assertIn("feature.py", ended["git"]["paths"])
+        self.assertIn("extra.py", ended["git"]["paths"])
+
+    def test_single_turn_commit_before_first_capture_records_committed_paths(self):
+        """A session that edits and commits before its first Stop hook still captures the committed file paths."""
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-10-02T10:05:00Z", GIT_COMMITTER_DATE="2026-10-02T10:05:00Z")
+        (self.repo / "one_turn.py").write_text("z = 3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "one_turn.py"], cwd=self.repo, check=True, env=env, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "one turn"], cwd=self.repo, check=True, env=env, capture_output=True)
+        transcript = self.root / "oneturn.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-02T10:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-02T10:10:00Z"},
+            ],
+        )
+        bundle = self.capture(
+            "claude-code",
+            "SessionEnd",
+            {"session_id": "s-one", "cwd": str(self.repo), "transcript_path": str(transcript)},
+        )
+        self.assertEqual(bundle["git"]["paths"], ["one_turn.py"])
+
+    def test_checkout_during_read_only_session_does_not_add_paths(self):
+        """Switching branches during a read-only Q&A session must not attribute old branch files to the session."""
+        old_env = dict(os.environ, GIT_AUTHOR_DATE="2025-01-01T00:00:00Z", GIT_COMMITTER_DATE="2025-01-01T00:00:00Z")
+        subprocess.run(["git", "checkout", "-q", "-b", "other"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "unrelated.py").write_text("old = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "unrelated.py"], cwd=self.repo, check=True, env=old_env, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "old commit"], cwd=self.repo, check=True, env=old_env, capture_output=True)
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=self.repo, check=True, capture_output=True)
+
+        transcript = self.root / "qa.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-03T10:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-03T10:05:00Z"},
+            ],
+        )
+        payload = {"session_id": "s-qa-co", "cwd": str(self.repo), "transcript_path": str(transcript)}
+        self.capture("claude-code", "Stop", payload)
+        subprocess.run(["git", "checkout", "-q", "other"], cwd=self.repo, check=True, capture_output=True)
+        ended = self.capture("claude-code", "SessionEnd", payload)
+        self.assertEqual(ended["git"]["paths"], [])
+
+    def test_non_ascii_committed_path_is_unquoted_and_lands(self):
+        """Non-ASCII filenames must not be C-quoted by git so landed() matches them."""
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-10-04T10:05:00Z", GIT_COMMITTER_DATE="2026-10-04T10:05:00Z")
+        (self.repo / "café.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "café.py"], cwd=self.repo, check=True, env=env, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add cafe\n\nFull body line."], cwd=self.repo, check=True, env=env, capture_output=True)
+        transcript = self.root / "cafe.jsonl"
+        write_jsonl(
+            transcript,
+            [
+                {"type": "user", "timestamp": "2026-10-04T10:00:00Z"},
+                {"type": "assistant", "timestamp": "2026-10-04T10:10:00Z"},
+            ],
+        )
+        bundle = self.capture(
+            "claude-code",
+            "SessionEnd",
+            {"session_id": "s-cafe", "cwd": str(self.repo), "transcript_path": str(transcript)},
+        )
+        self.assertEqual(bundle["git"]["paths"], ["café.py"])
+        module = load_module("agent_memory_cafe_test")
+        commits = module.candidate_commits(bundle)
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["subject"], "add cafe")
+        self.assertIn("Full body line.", commits[0]["body"])
+        self.assertEqual(len(module.landed(bundle)), 1)
+
 
 class ReviewPageTest(Base):
     def page(self, item):
@@ -352,13 +446,16 @@ class ReviewQueueGitCallsTest(Base):
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
 
-    def commit(self, message, when):
+    def commit(self, message, when, filename="app.py"):
         env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        target = self.repo / filename
+        target.write_text(f"{message}\n", encoding="utf-8")
+        subprocess.run(["git", "add", filename], cwd=self.repo, env=env, check=True, capture_output=True)
         subprocess.run(
-            ["git", "commit", "-q", "--allow-empty", "-m", message], cwd=self.repo, env=env, check=True, capture_output=True
+            ["git", "commit", "-q", "-m", message], cwd=self.repo, env=env, check=True, capture_output=True
         )
 
-    def file(self, session_id, pinned, started_at="2000-01-01T00:00:00+00:00"):
+    def file(self, session_id, pinned, started_at="2000-01-01T00:00:00+00:00", paths=("app.py",)):
         bundle = {
             "tool": "claude-code",
             "session_id": session_id,
@@ -366,7 +463,7 @@ class ReviewQueueGitCallsTest(Base):
             "started_at": started_at,
             "ended_at": started_at,
             "pinned": pinned,
-            "git": {"paths": []},
+            "git": {"paths": list(paths)},
             "draft": {"kind": "learning", "domain": "code", "text": "t"},
         }
         folder = self.store / "inbox" / "claude-code" / session_id
@@ -467,6 +564,20 @@ class ReviewQueueGitCallsTest(Base):
         [bundle] = module.bundles()
         self.assertEqual(module.landed(bundle), [])
         self.assertEqual([c["subject"] for c in module.candidate_commits(bundle)], ["only on feature"])
+
+    def test_read_only_session_with_no_paths_stays_out_of_queue_without_git(self):
+        # Even though main has commits after 2000-01-01, a session that touched no files stays hidden.
+        self.file("qa-only", pinned=False, started_at="2000-01-01T00:00:00+00:00", paths=())
+        shown, calls = self.offered()
+        self.assertEqual(shown, [])
+        self.assertEqual(calls, [])
+        module = load_module("agent_memory_readonly_hidden_test")
+        counts = {}
+        [item] = module.offered(True, counts)
+        self.assertEqual(counts, {"queue": 0, "all": 1})
+        self.assertEqual(item["hidden"]["label"], "No files touched")
+        self.assertIn("didn't modify any files", item["hidden"]["why"])
+        self.assertEqual(item["hidden"]["keep"], "agent-memory keep qa-only --tool claude-code")
 
 
 def free_port():

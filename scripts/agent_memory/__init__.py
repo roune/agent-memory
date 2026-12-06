@@ -14,10 +14,12 @@ Modules:
   hooks.git    git hook install/remove/repoint and Cursor hooksPath safety
   hooks.editors  HarnessSpec registry (Cursor, Claude Code, Codex, Pi), install/uninstall/config
   review_ui.view  review page server status, whoami cache, Send to choices, identity summary
+  review_ui.bundle  pure HTML rendering for each bundle card
   review_ui.render  pure HTML rendering for the review page
   review_ui.server  ReviewHandler on 127.0.0.1 and review.json lifecycle
   commands.land  `land` and `git-hook` orchestration
   commands.routing  `list`, `flush`, `sync`, `connect`, `server`, `route`
+  commands.triage  `inbox` and `prune` backlog triage
   commands.misc  `mcp`, `setup`, `migrate`
   cli          argparse setup and main()
 """
@@ -73,6 +75,7 @@ from agent_memory.session_capture import (  # noqa: E402
 from agent_memory.cli import VersionAction, build_parser, main  # noqa: E402
 from agent_memory.commands.land import file_hook_group, git_hook, land  # noqa: E402
 from agent_memory.commands.misc import mcp_cmd, migrate_cmd, setup_cmd  # noqa: E402
+from agent_memory.commands.triage import inbox_cmd, prune_cmd  # noqa: E402
 from agent_memory.commands.routing import (  # noqa: E402
     LIST_FILTERS,
     MCP_LABEL,
@@ -112,6 +115,7 @@ from agent_memory.delivery import (  # noqa: E402
     deliver,
     describe_caller,
     reject_bundle,
+    reject_bundles,
     reset_legacy_warnings,
     server_config,
     server_for,
@@ -200,15 +204,19 @@ from agent_memory.hooks.git import (  # noqa: E402
     write_git_hooks_record,
 )
 from agent_memory.inbox import (  # noqa: E402
+    bundle_remote_id,
+    bundle_time,
     bundles,
     candidate_commits,
     default_branch,
     drop,
+    filter_bundles,
     find_bundle,
     keep,
     landed,
     local_default_branch,
     offered,
+    parse_duration,
 )
 from agent_memory.repo import (  # noqa: E402
     Identity,
