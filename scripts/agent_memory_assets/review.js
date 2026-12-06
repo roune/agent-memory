@@ -246,6 +246,39 @@ document.querySelectorAll("form[data-confirm]").forEach(function (form) {
   });
 });
 
+// Session draft helpers: keep session textareas blank by default so Approve stays deliberate,
+// while letting a person pull in the selected commit message or last agent message to edit.
+document.querySelectorAll("article.bundle").forEach(function (bundle) {
+  var bar = bundle.querySelector("[data-draft-helpers]");
+  var area = bundle.querySelector("textarea[name=text]");
+  if (!bar || !area) return;
+  bar.hidden = false;
+  var fill = function (text) {
+    var cleaned = (text || "").trim();
+    if (!cleaned) return;
+    if (area.value.trim() && area.value.trim() !== cleaned && !window.confirm("Replace the current note text?")) {
+      return;
+    }
+    area.value = cleaned;
+    area.focus();
+    if (area.reviewLong) area.reviewLong();
+  };
+  var commitBtn = bar.querySelector("[data-fill-commit]");
+  if (commitBtn) {
+    commitBtn.addEventListener("click", function () {
+      var picked = bundle.querySelector("input[name=commit]:checked");
+      if (picked) fill(picked.getAttribute("data-commit-text") || "");
+    });
+  }
+  var msgBtn = bar.querySelector("[data-fill-message]");
+  if (msgBtn) {
+    msgBtn.addEventListener("click", function () {
+      var said = bundle.querySelector("blockquote.said");
+      if (said) fill(said.textContent || "");
+    });
+  }
+});
+
 // A long queue: j and k move to the next and the previous bundle, and focus it. No key approves or
 // rejects. They do nothing while focus is in a field or anything editable, or with a modifier held,
 // so a "j" typed in the note never jumps away.

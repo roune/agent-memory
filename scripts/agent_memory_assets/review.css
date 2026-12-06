@@ -627,6 +627,34 @@ blockquote.said {
   color: var(--pico-color);
 }
 
+.draft-helpers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.45rem 0.75rem 0;
+}
+
+.draft-helpers[hidden] {
+  display: none;
+}
+
+.draft-helpers button {
+  width: auto;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  font-size: var(--t-xs);
+  font-weight: 500;
+  --pico-color: var(--pico-h2-color);
+  --pico-border-color: var(--line);
+  --pico-background-color: var(--sunken);
+}
+
+.draft-helpers button:is(:hover, :active, :focus) {
+  --pico-color: var(--pico-primary);
+  --pico-border-color: var(--pico-primary);
+  --pico-background-color: var(--surface);
+}
+
 /* Pico's textarea rule is (0,1,1), and its :focus rule draws a ring the .note draws instead. */
 .note textarea,
 .note textarea:focus {

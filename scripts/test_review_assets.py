@@ -183,6 +183,13 @@ class ReviewScriptTest(unittest.TestCase):
         # new Date(y, m, d) reads a year below 100 as 19xx.
         self.assertNotIn("new Date(when.getFullYear()", script)
 
+    def test_session_draft_helpers_wire_commit_and_message_and_update_long_note(self):
+        script = (ASSETS / "review.js").read_text(encoding="utf-8")
+        self.assertIn("[data-draft-helpers]", script)
+        self.assertIn("[data-fill-commit]", script)
+        self.assertIn("[data-fill-message]", script)
+        self.assertIn("area.reviewLong()", script)
+
 
 class FocusRingTest(unittest.TestCase):
     def test_the_segmented_focus_ring_passes_three_to_one(self):

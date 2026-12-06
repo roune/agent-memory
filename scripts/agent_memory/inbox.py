@@ -86,7 +86,7 @@ def candidate_commits(bundle):
         return []
     since = bundle.get("started_at") or ""
     paths = (bundle.get("git") or {}).get("paths") or []
-    command = ["git", "log", "--all", "-n", "20", "--pretty=format:%H\t%s"]
+    command = ["git", "log", "--all", "-n", "20", "--pretty=format:%H%x1f%s%x1f%B%x1e"]
     if since:
         command.extend(["--since", since])
     if paths:
@@ -95,14 +95,20 @@ def candidate_commits(bundle):
     listing = runtime.run(command, repo_path)
     commits = []
     seen = set()
-    for line in listing.splitlines():
-        if "\t" not in line:
+    for record in listing.split("\x1e"):
+        record = record.strip("\n\r")
+        if "\x1f" not in record:
             continue
-        sha, subject = line.split("\t", 1)
-        if sha in seen:
+        parts = record.split("\x1f", 2)
+        if len(parts) < 2:
+            continue
+        sha = parts[0].strip()
+        subject = parts[1].strip()
+        body = parts[2].strip() if len(parts) > 2 else subject
+        if not sha or sha in seen:
             continue
         seen.add(sha)
-        commits.append({"sha": sha, "subject": subject})
+        commits.append({"sha": sha, "subject": subject, "body": body})
     return commits
 
 
